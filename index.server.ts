@@ -44,6 +44,7 @@ import {
   restartRunRpc,
   setRunPriorityRpc,
   resetBurnRateRpc,
+  setLimitSwitchRpc,
   setRunQuotaExemptRpc,
   recoverManagerRpc,
   retryStepRpc,
@@ -274,6 +275,7 @@ export default function contribute(server: PluginServerContext) {
     const { erased, at } = await runtime.resetBurnRates(input, "the Burn rate limiting tab");
     return { erased, at };
   });
+  handle(setLimitSwitchRpc, async ({ projectId, kind, off }) => runtime.setLimitSwitch(projectId, kind, off, kind === "burnRate" ? "the Burn rate limiting tab" : "the Off hours tab"));
   handle(setRunQuotaExemptRpc, async ({ runId, exempt, applyToChildren }) => {
     const result = await runtime.setRunQuotaExempt(runId, exempt, applyToChildren, "the Runs view");
     return { quotaExempt: result.run.quotaExempt, inheritChildExempt: result.run.inheritChildExempt, from: result.from, changed: result.changed, cascaded: result.cascaded };

@@ -78,6 +78,7 @@ import { holdsBlock, planAdmissions, slotHolders } from "../shared/slots";
 import { DEFAULT_MANAGER_RECOVERY, DEFAULT_RATE_LIMITS, readManagerRecoveryConfig, readQuotaLimitsLayer, resolveQuotaLimits, type ManagerRecoveryConfig, type QuotaLimitsLayer, type RateLimitsConfig } from "./config";
 import { buildQuotaLimitation } from "./quota-limitation";
 import type { QuotaBurnRate, QuotaLimitation } from "../shared/quota-limitation";
+import { LimitSwitches, withSwitches, type LimitSwitchKind } from "./limit-switches";
 import { candidateCost, CostHistory, type Erased, type StepNeed, exhaustionVerdict, planPace, type Admitted as AdmittedRun, orderCandidates, planHeadroom, windowKey, ZERO_COST_POINTS, type Candidate as RateCandidate, type PlanContext } from "./rate-budget";
 import { gateWaiting, limitVerdict, parentIds, priorityViewOf, QuotaPacer, runPriority, runProviders, usedPct, type HoldVerdict, type ReadChange } from "./rate-limit";
 import { pluginDataDir } from "./data-dir";
@@ -698,6 +699,8 @@ export class Runtime {
   private readonly usageAnnounced = new Map<string, { since: string; reason: string }>();
   /** What steps cost in quota per playbook, measured from the usage readings (ADR 2026-11-20-dynamic-rate-limits); kept in a file. */
   private readonly costs = new CostHistory(path.join(pluginDataDir(), "rate-history.json"));
+  /** The limits switched off per project from the Burn rate limiting and Off hours tabs (ADR 2026-12-01-project-limit-switches); kept in a file. */
+  private readonly limitSwitches = new LimitSwitches(path.join(pluginDataDir(), "limit-switches.json"));
   /** Quota that started work has yet to use, per run: est − spent counts against the headroom until the readings catch up. */
   /** Runs whose reservation was released at a gate: null while they wait, the instant they came back after. In memory (a restart forgets the precedence, not the release). */
   private readonly gateReleasedRuns = new Map<string, number | null>();
@@ -1224,7 +1227,7 @@ export class Runtime {
         this.wardenPrSeen.set(projectId, now);
         const runs = this.store.list().filter((run) => run.projectId === projectId && !run.archivedAt);
         const { prs, failedRepos, rulesets } = await this.wardenPrRead(project.root, setting.checks, runs, projectId);
-        const candidates = prCandidates(prs, runs, setting.checks, now, rulesets, setting.closedHours !== undefined ? setting.closedHours : (await this.userQuotaLayer()).quota?.closedHours ?? null);
+        const candidates = prCandidates(prs, runs, setting.checks, now, rulesets, this.limitSwitches.isOff(projectId, "offHours") ? null : setting.closedHours !== undefined ? setting.closedHours : (await this.userQuotaLayer()).quota?.closedHours ?? null);
         const iso = new Date(now).toISOString();
         const existing = await store.read(projectId);
         const { next, report } = diffFindings(existing, candidates, iso, setting.cooldownMs);
@@ -2352,7 +2355,21 @@ export class Runtime {
    * Uses the layer read by the last `userQuotaLayer()`.
    */
   private limitsOf(run: Run): RateLimitsConfig {
-    return resolveQuotaLimits(this.rateConfig?.value, run.playbook.quotaLimits);
+    return withSwitches(resolveQuotaLimits(this.rateConfig?.value, run.playbook.quotaLimits), this.limitSwitches.state(run.projectId));
+  }
+
+  /**
+   * Switches a project's burn rate limiting or off hours off, or back on (ADR 2026-12-01-project-limit-switches). It overrides what resolves; the
+   * playbook defaults and config.yaml are not edited. Applied at once: the runs are looked at again, so a run held by the limit is released.
+   */
+  async setLimitSwitch(projectId: string, kind: LimitSwitchKind, off: boolean, by: string): Promise<{ changed: boolean; off: boolean }> {
+    const changed = this.limitSwitches.set(projectId, kind, off);
+    if (changed) {
+      await this.limitSwitches.save();
+      console.log(`[playbooks] ${kind === "burnRate" ? "burn rate limiting" : "off hours"} ${off ? "switched off" : "switched back on"} for project ${projectId} by ${by}`);
+      await this.tick();
+    }
+    return { changed, off };
   }
 
   /** Steps being started right now (agent created, attempt not yet running), other than `exceptKey`: they count against the step limit. */
@@ -2879,7 +2896,7 @@ export class Runtime {
             if (!set.repos.includes(entry.repo)) set.repos.push(entry.repo);
             sets.set(key, set);
           }
-          return { projectId, label: workspace.projectDisplayName || path.basename(workspace.projectRootPath), unitCost, burnRates, sets: sets.size > 0 ? [...sets.values()] : [{ repos: [], config: user }] };
+          return { projectId, disabled: this.limitSwitches.state(projectId), label: workspace.projectDisplayName || path.basename(workspace.projectRootPath), unitCost, burnRates, sets: sets.size > 0 ? [...sets.values()] : [{ repos: [], config: user }] };
         }),
     );
     this.refreshAdmittedNeeds();

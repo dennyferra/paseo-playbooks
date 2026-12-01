@@ -310,6 +310,13 @@ export const analyticsStateRpc = defineRpc({
   output: AnalyticsSchema,
 });
 
+/** Switches a project's burn rate limiting or off hours off, or back on, from their tabs (ADR 2026-12-01-project-limit-switches). Idempotent. */
+export const setLimitSwitchRpc = defineRpc({
+  name: "quota.set_limit_switch",
+  input: z.object({ projectId: z.string().min(1), kind: z.enum(["burnRate", "offHours"]), off: z.boolean() }),
+  output: z.object({ changed: z.boolean(), off: z.boolean() }),
+});
+
 /** The Burn rate limiting tab: the resolved limits per project, and per provider its usage windows, allowed-so-far values, reservations, headroom, held runs and exhausted marks. */
 export const quotaLimitationRpc = defineRpc({
   name: "quota.limitation",
