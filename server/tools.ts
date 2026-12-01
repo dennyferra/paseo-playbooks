@@ -1,5 +1,6 @@
 import { SlowIndex, slowEntries, slowEntry } from "./slow";
 import { elapsedMs, type SlowInfo } from "../shared/slow";
+import { attemptWaitedMs, runWaitedMs } from "../shared/wait";
 import { checkSubscriptionScope } from "./bus";
 import { defineAgentTool, type AgentToolDefinition, type AgentToolResult } from "@getpaseo/plugin/server";
 import { askHumanText, choicesOfGate, describeCondition, GATE_SUMMARY_MAX, waitsForHuman } from "../shared/gates";
@@ -152,12 +153,14 @@ function attemptModels(attempts: Run["steps"][string]["attempts"]) {
 type StepAttempt = Run["steps"][string]["attempts"][number];
 
 /** One attempt's start, end and duration (ISO and ms); `live` while it still runs (the duration is then the time so far). Reuses shared/slow's elapsedMs. */
-function attemptTimes(attempt: StepAttempt, now: number): { startedAt?: string; endedAt?: string; live?: true; durationMs?: number } {
+function attemptTimes(attempt: StepAttempt, now: number): { startedAt?: string; endedAt?: string; live?: true; durationMs?: number; waitedMs?: number } {
   const startedAt = attempt.startedAt || null;
   if (!startedAt) return {};
   const endedAt = attempt.endedAt ?? null;
-  const durationMs = elapsedMs({ status: "running", startedAt, endedAt }, now);
-  return { startedAt, ...(endedAt ? { endedAt } : { live: true }), ...(durationMs === null ? {} : { durationMs }) };
+  // Time in a dependency wait is not work (ADR 2026-12-01-dependency-wait-timers): durationMs leaves it out and `waitedMs` reports it.
+  const waitedMs = Math.round(attemptWaitedMs(attempt, now));
+  const durationMs = elapsedMs({ status: "running", startedAt, endedAt, waitedMs }, now);
+  return { startedAt, ...(endedAt ? { endedAt } : { live: true }), ...(durationMs === null ? {} : { durationMs }), ...(waitedMs > 0 ? { waitedMs } : {}) };
 }
 
 /** A step's times: the current (last) attempt's, plus `totalMs` across attempts when it was retried; the full view lists every attempt. Absent when the step has none recorded. */
@@ -180,8 +183,9 @@ function stepTimes(state: Run["steps"][string], full: boolean, now: number) {
 function runTimes(run: Run, now: number) {
   const startedAt = run.createdAt;
   const end = isTerminal(run.status) ? run.history.findLast((event) => event.type === "run_completed" || event.type === "run_failed" || event.type === "run_canceled")?.at : undefined;
-  const durationMs = elapsedMs({ status: "running", startedAt, endedAt: end ?? null }, now);
-  return { startedAt, ...(end ? { endedAt: end } : {}), ...(durationMs === null ? {} : { durationMs }) };
+  const waitedMs = Math.round(runWaitedMs(run, end ? Date.parse(end) : now));
+  const durationMs = elapsedMs({ status: "running", startedAt, endedAt: end ?? null, waitedMs }, now);
+  return { startedAt, ...(end ? { endedAt: end } : {}), ...(durationMs === null ? {} : { durationMs }), ...(waitedMs > 0 ? { waitedMs } : {}) };
 }
 
 /** Why rate limiting holds the run's new steps (`rateHold`, absent when it does not: additive): kind, reason, provider, window, since and retryAt. The plugin lifts it by itself. */
@@ -836,7 +840,7 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
     defineAgentTool({
       name: "get_run",
       description:
-        'Show a run\'s state. Read-only on a run you do not manage (any run id works); the tools that change it refuse it. Without runId, your active (or latest) run. view "compact" (default): per step its status, outcome, attempts, turn end and the start of its summary, plus gates, loops and after-tasks. view "full": every step\'s definition, full report, outputs and summary, the run inputs and the gates in full (e.g. for a retro brief). steps limits either view to those steps. Each step has startedAt, endedAt (ISO; endedAt absent while it runs), durationMs and, while it still runs, live: true (durationMs is then the time so far); a retried step shows its current attempt plus totalMs across attempts (view full also attemptTimes per attempt). The run has startedAt, endedAt, durationMs the same way. While rate limiting (provider quota headroom, optional step or playbook caps) holds new steps of the run, `rateHold` {kind, reason, provider, window, since, retryAt, estimatedCost, headroom, position, priority} says why (kind headroom: the quota headroom does not cover the estimated cost yet; kind pace: the run was admitted but the pace no longer allows this many runs, so it is paused between steps and resumes by priority then age; position 1 is next in the queue by priority, then age), and `rateNote` warns that a provider the run uses reports no usage so its work is not paced and until when; running steps are not interrupted and the plugin resumes the run by itself (do not start, retry or restart anything). The open findings of the warden, when it is on, are in `warden` (check, subject, detail, since, reportedAt). A step slower than usual (the attention triangle of the panel) has `slow` {elapsedMs, baselineMs, factor, ratio, samples, running}; `slowSteps` lists them.',
+        'Show a run\'s state. Read-only on a run you do not manage (any run id works); the tools that change it refuse it. Without runId, your active (or latest) run. view "compact" (default): per step its status, outcome, attempts, turn end and the start of its summary, plus gates, loops and after-tasks. view "full": every step\'s definition, full report, outputs and summary, the run inputs and the gates in full (e.g. for a retro brief). steps limits either view to those steps. Each step has startedAt, endedAt (ISO; endedAt absent while it runs), durationMs and, while it still runs, live: true (durationMs is then the time so far); a retried step shows its current attempt plus totalMs across attempts (view full also attemptTimes per attempt). The run has startedAt, endedAt, durationMs the same way. Time spent in a dependency wait (waiting on other PRs or runs) is left out of every durationMs; `waitedMs` says how long it was. While rate limiting (provider quota headroom, optional step or playbook caps) holds new steps of the run, `rateHold` {kind, reason, provider, window, since, retryAt, estimatedCost, headroom, position, priority} says why (kind headroom: the quota headroom does not cover the estimated cost yet; kind pace: the run was admitted but the pace no longer allows this many runs, so it is paused between steps and resumes by priority then age; position 1 is next in the queue by priority, then age), and `rateNote` warns that a provider the run uses reports no usage so its work is not paced and until when; running steps are not interrupted and the plugin resumes the run by itself (do not start, retry or restart anything). The open findings of the warden, when it is on, are in `warden` (check, subject, detail, since, reportedAt). A step slower than usual (the attention triangle of the panel) has `slow` {elapsedMs, baselineMs, factor, ratio, samples, running}; `slowSteps` lists them.',
       input: z.object({
         runId: IdArg.optional(),
         view: z.enum(["compact", "full"]).default("compact").describe('"compact" (default) or "full" (reports, outputs, inputs, gate details)'),

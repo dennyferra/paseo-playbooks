@@ -6,13 +6,14 @@ import { AccessibilityInfo, Animated, Pressable, Text, View } from "react-native
 import { Button, GateActions } from "./sheet";
 import { startAfterTaskRpc } from "../shared/contracts";
 import { askChoices, waitsForHuman } from "../shared/gates";
-import { blockStats, blockStatus, collapseNodes, EMPTY_COLLAPSE, isCollapsed, markSeen, toggled, type BlockStats, type BlockStatus, type CollapseState } from "../shared/collapse";
+import { blockStats, blockStatus, blockWaitedMs, collapseNodes, EMPTY_COLLAPSE, isCollapsed, markSeen, toggled, type BlockStats, type BlockStatus, type CollapseState } from "../shared/collapse";
 import { clearOfHeaders, frameRects, HEADER_H, layerHeadroom, type Box, type FrameRect } from "../shared/frames";
 import { END, layerOf, layoutGraph, START, withTerminals } from "../shared/graph";
 import { blockersText, isTerminal, type AfterTask, type Playbook, type Run, type Step } from "../shared/types";
 import { activeStep, assignLanes, badgeText, groupLoops, loopText, relatedLoops, visibleAttempts, type LoopEdge, type LoopGroup } from "./loops";
 import { conditionText } from "../shared/labels";
 import { runningFor } from "../shared/elapsed";
+import { attemptWaitedMs, stepWaitedMs } from "../shared/wait";
 import { formatSlowDuration, type SlowInfo } from "../shared/slow";
 import { messages } from "./i18n";
 import type { Tr } from "./tr";
@@ -134,7 +135,7 @@ function Dag(props: GraphProps & { steps: Step[]; terminals: boolean; available:
         prefix,
         blockStats(prefix, ids, (id) => {
           const state = run?.steps[id];
-          return state ? { status: state.status, startedAt: state.attempts.map((attempt) => attempt.startedAt) } : undefined;
+          return state ? { status: state.status, startedAt: state.attempts.map((attempt) => attempt.startedAt), waitedMs: stepWaitedMs(state), waitingSince: state.status === "running" ? state.attempts.at(-1)?.dependencyWait?.since ?? null : null } : undefined;
         }),
       ]),
     );
@@ -734,7 +735,7 @@ function GroupNode(props: {
   const { t } = useTranslation(messages);
   const status = blockStatus(stats);
   const now = useNow();
-  const elapsed = status === "running" ? runningFor(stats.startedAt, now) : null;
+  const elapsed = status === "running" ? runningFor(stats.startedAt, now, blockWaitedMs(stats, now)) : null;
   const color =
     status === "failed" ? semanticColor(theme, "failed") : status === "running" ? semanticColor(theme, "running") : status === "waiting" ? semanticColor(theme, "waiting") : status === "completed" ? semanticColor(theme, "done") : theme.colors.border;
   const summary = [t(`graph.block.${status}`), t("graph.block.progress", { done: stats.done, count: stats.total }), elapsed].filter(Boolean).join(" · ");
@@ -948,7 +949,7 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
   const stateLabel = nodeState === "definition" ? "" : decidingRole ? t("graph.node.roleDeciding", { role: decidingRole }) : t(`graph.state.${nodeState}`);
   // The current attempt's elapsed time while it runs; a gate waiting on a human is not running.
   const now = useNow();
-  const elapsed = (nodeState === "running" || nodeState === "needs_permission") && !pendingGate ? runningFor(latest?.startedAt, now) : null;
+  const elapsed = (nodeState === "running" || nodeState === "needs_permission") && !pendingGate ? runningFor(latest?.startedAt, now, latest ? attemptWaitedMs(latest, now) : 0) : null;
   const slowText = (info: SlowInfo) => t("graph.node.slowDetail", { elapsed: formatSlowDuration(info.elapsedMs), ratio: info.ratio.toFixed(1), baseline: formatSlowDuration(info.baselineMs) });
   const onPress = () => (latestAgent ? props.onOpenAgent(latestAgent) : props.onOpenSheet(step.id));
   const isHighlighted = highlighted === step.id || props.loopTarget;
