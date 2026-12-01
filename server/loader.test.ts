@@ -82,6 +82,28 @@ describe("loadPlaybooks", () => {
     expect(entries.find((entry) => entry.id === "bad")?.errors.join("\n")).toMatch(/workspace\.title uses "\{tickt\}" but the playbook declares no such input/);
   });
 
+  it("reads workspace.metadata (defaults merged under the playbook's keys) and refuses a non-JSON, a non-string key or an oversized one", async () => {
+    const step = "steps:\n  - id: a\n    role: { name: investigator, prompt: go }\n";
+    const big = Array.from({ length: 21 }, (_, i) => `k${i}: 1`).join(", ");
+    const dir = await workspace({
+      "defaults/main.yaml": 'workspace: { metadata: { a: 1, b: "x" } }\n',
+      "own.yaml": `workspace: { metadata: { "k.x": { id: "s", on: true }, b: "y" } }\n${step}`,
+      "plain.yaml": step,
+      "typo.yaml": `workspace: { metadatas: { a: 1 } }\n${step}`,
+      "many.yaml": `workspace: { metadata: { ${big} } }\n${step}`,
+      "huge.yaml": `workspace: { metadata: { a: "${"x".repeat(5000)}" } }\n${step}`,
+      "list.yaml": `workspace: { metadata: [1] }\n${step}`,
+    });
+    const { entries } = await loadPlaybooks(dir);
+    const get = (id: string) => entries.find((entry) => entry.id === id)!;
+    expect(get("own").playbook?.workspace.metadata).toEqual({ a: 1, b: "y", "k.x": { id: "s", on: true } });
+    expect(get("plain").playbook?.workspace.metadata).toEqual({ a: 1, b: "x" });
+    expect(get("typo").errors.join("\n")).toMatch(/metadatas/);
+    expect(get("many").errors.join("\n")).toMatch(/at most 20 keys/);
+    expect(get("huge").errors.join("\n")).toMatch(/at most 4096 bytes/);
+    expect(get("list").errors.length).toBeGreaterThan(0);
+  });
+
   it("reports when no folder exists", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "playbooks-"));
     temps.push(dir);

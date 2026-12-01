@@ -455,6 +455,9 @@ const RawAfterSchema = RawStepSchema.extend({
     needs: z.unknown().optional(),
   });
 
+const MAX_WORKSPACE_METADATA_KEYS = 20;
+const MAX_WORKSPACE_METADATA_BYTES = 4096;
+
 /** What happens to the workspace a run created for itself (`start_playbook` with `newWorkspace`). */
 const RawWorkspaceSchema = z
   .object({
@@ -467,6 +470,12 @@ const RawWorkspaceSchema = z
     /** Archive the workspace of a run that completed or was canceled this long after it ended (a duration such as 6h), or `never`. Default 6h. */
     /** Title of the workspace a run creates for itself: text with `{input}` placeholders filled from the run's inputs, e.g. `Ship {ticket}`. Without it: `<playbook title>: <first input>`. */
     title: z.string().min(1).optional(),
+    /** Metadata passed to the workspace creation (`metadata` of `workspaces.create`), for plugins that read it, e.g. `kubernetes-sandbox.execution`. String keys, JSON values, static (no templates). At most 20 keys and 4 KB of JSON. */
+    metadata: z
+      .record(z.string().min(1), z.json())
+      .refine((value) => Object.keys(value).length <= MAX_WORKSPACE_METADATA_KEYS, { message: `workspace.metadata has at most ${MAX_WORKSPACE_METADATA_KEYS} keys` })
+      .refine((value) => JSON.stringify(value).length <= MAX_WORKSPACE_METADATA_BYTES, { message: `workspace.metadata is at most ${MAX_WORKSPACE_METADATA_BYTES} bytes of JSON` })
+      .optional(),
     archive_after: z.string().refine((value) => value === "never" || parseDuration(value) !== null, { message: "archive_after must be a duration such as 6h or 30m, or never" }).optional(),
   })
   .strict();
@@ -2739,6 +2748,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
       archiveWithRun: pb.workspace?.archive_with_run ?? defaults.workspace?.archive_with_run ?? true,
       archiveAfterMs: archiveAfterMs(pb.workspace?.archive_after ?? defaults.workspace?.archive_after),
       title: pb.workspace?.title ?? defaults.workspace?.title ?? null,
+      metadata: { ...(defaults.workspace?.metadata ?? {}), ...(pb.workspace?.metadata ?? {}) },
     },
     isolation,
     permissions: { onRequest: pb.permissions?.on_request ?? defaults.permissions?.on_request ?? DEFAULT_PERMISSION_POLICY },
