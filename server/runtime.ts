@@ -420,6 +420,8 @@ function silenceDue(step: Step, attempt: Attempt, activeAt: number): number | nu
 const FAILED_RETENTION_MS = 24 * 60 * 60 * 1000;
 /** Used fraction of the volume from which failed runs' worktrees are removed early (the 85% guard of the pr playbooks). */
 const DISK_PRESSURE = 0.85;
+/** Idle daemon: how often the cleanup phases run with no run active. */
+const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
 /** Stale sessions reloaded at once after a plugin update: the daemon calls back into the plugin for each. */
 const RELOAD_CONCURRENCY = 4;
 
@@ -529,7 +531,7 @@ export class Runtime {
 
   constructor(
     private readonly store: RunStore,
-    private readonly options: { dataDir?: string; debounceMs?: number; pollMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a Sidekick subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number } = {},
+    private readonly options: { dataDir?: string; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a Sidekick subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number } = {},
   ) {
     const dir = options.dataDir ?? path.dirname(store.dir);
     this.worktreesDir = path.join(dir, "worktrees");
@@ -657,6 +659,11 @@ export class Runtime {
       }, 15_000);
       (this.limitTimer as unknown as { unref?: () => void }).unref?.();
     }
+    if (!this.cleanupTimer) {
+      // Idle daemon: nothing else ticks, so the cleanup phases (kept worktrees, aged workspaces) run on a slow timer (ADR 2026-12-01-cleanup-violation-keeps-and-timer).
+      this.cleanupTimer = setInterval(() => void this.tick().catch((error) => console.error("[playbooks] periodic cleanup tick failed:", errorText(error))), this.options.cleanupIntervalMs ?? CLEANUP_INTERVAL_MS);
+      (this.cleanupTimer as unknown as { unref?: () => void }).unref?.();
+    }
     return this.reconciled;
   }
 
@@ -712,6 +719,7 @@ export class Runtime {
   private readonly warnedUnreported = new Set<string>();
   private rateConfig: { at: number; value: QuotaLimitsLayer } | null = null;
   private limitTimer: ReturnType<typeof setInterval> | null = null;
+  private cleanupTimer: ReturnType<typeof setInterval> | null = null;
   /** Usage skips already written to a run's log (`run|target|window|reset`), so a skip is logged once. */
   private readonly usageLogged = new Set<string>();
   /** Workspace lookups by id: one fetch of the daemon's list serves every id (the SDK's `ref().refresh()` fetched it per call). */
@@ -750,6 +758,10 @@ export class Runtime {
     this.sessions.stop();
     if (this.eventsTimer) clearInterval(this.eventsTimer);
     this.eventsTimer = null;
+    if (this.limitTimer) clearInterval(this.limitTimer);
+    this.limitTimer = null;
+    if (this.cleanupTimer) clearInterval(this.cleanupTimer);
+    this.cleanupTimer = null;
     for (const timer of [...this.timers.values(), ...this.watches.values()]) clearTimeout(timer);
     this.timers.clear();
     this.watches.clear();
@@ -1926,20 +1938,22 @@ export class Runtime {
     for (const candidate of this.store.list()) {
       const wt = candidate.worktree;
       if (!wt || !isTerminal(candidate.status) || isActive(candidate)) continue;
-      // A worktree kept for a failure is looked at again: it goes once the retention window has passed or the disk is under pressure. Any other kept one stays.
-      if (wt.state === "kept" && wt.keptFor !== "failed") continue;
+      // A worktree kept for a failure or an isolation violation is looked at again; any other kept one stays.
+      if (wt.state === "kept" && wt.keptFor !== "failed" && wt.keptFor !== "violation") continue;
       if (wt.state === "removed") continue;
       if (!this.cleanupBackoff.ready(candidate.id)) continue;
       const retained = candidate.status === "failed" && candidate.playbook.workspace.keepFailed;
-      if (wt.state === "kept" && !this.failedRetentionOver(candidate) && !(await underPressure())) continue;
+      // A failure keep goes once the retention window has passed or the disk is under pressure; a violation keep is checked at every sweep.
+      if (wt.state === "kept" && wt.keptFor === "failed" && !this.failedRetentionOver(candidate) && !(await underPressure())) continue;
       try {
         if (await this.runAgentsBusy(candidate)) continue;
         // Another active run still works in this very worktree: it is not ours to delete.
         if (this.store.list().some((other) => other.id !== candidate.id && isActive(other) && other.worktree && other.worktree.state !== "removed" && other.worktree.path === wt.path)) continue;
         const expired = retained && (this.failedRetentionOver(candidate) || (await underPressure()));
-        const keep = await this.worktreeKeepReason(candidate, wt, expired);
+        // Under disk pressure a violation keep no longer holds the worktree (a dirty one still does).
+        const keep = await this.worktreeKeepReason(candidate, wt, expired, wt.keptFor === "violation" && (await underPressure()));
         if (keep) {
-          if (keep.purgeScratch) await purgeScratch(this.worktreesDir, wt.path).catch((error) => console.error(`[playbooks] could not purge the scratch directories of ${candidate.id}:`, errorText(error)));
+          await purgeScratch(this.worktreesDir, wt.path).catch((error) => console.error(`[playbooks] could not purge the scratch directories of ${candidate.id}:`, errorText(error)));
           if (wt.state === "kept" && (wt.keptFor ?? null) === (keep.keptFor ?? null)) continue;
           await this.store.mutate(candidate.id, (run) => {
             run.worktree = { ...wt, state: "kept", keptFor: keep.keptFor ?? null };
@@ -1996,15 +2010,20 @@ export class Runtime {
     return Date.now() - Date.parse(ended) >= (this.options.failedRetentionMs ?? FAILED_RETENTION_MS);
   }
 
-  private async worktreeKeepReason(run: Run, wt: RunWorktree, expired = false): Promise<{ reason: string; violation?: string; keptFor?: "failed"; purgeScratch?: boolean } | null> {
-    if (run.status === "failed" && run.playbook.workspace.keepFailed && !expired) return { reason: `the run failed and workspace.keep_failed is true (removed ${Math.round((this.options.failedRetentionMs ?? FAILED_RETENTION_MS) / 3_600_000)}h after the failure, or earlier when the disk is under pressure)`, keptFor: "failed" };
-    if (wt.workspaceSnapshot) {
+  private async worktreeKeepReason(run: Run, wt: RunWorktree, expired = false, skipViolation = false): Promise<{ reason: string; violation?: string; keptFor?: "failed" | "violation" } | null> {
+    // A worktree already kept for a violation is checked first, so a repaired checkout releases it even when the run is also a retained failure.
+    if (wt.keptFor === "violation" && !skipViolation && wt.workspaceSnapshot) {
       const violation = await checkoutViolationSince(run.workspaceDir, wt.workspaceSnapshot);
-      if (violation) return { reason: "the original workspace checkout changed during the run", violation };
+      if (violation) return { reason: "the original workspace checkout changed during the run (checked again at every sweep; the worktree goes once it is repaired or the disk is under pressure)", violation, keptFor: "violation" };
+    }
+    if (run.status === "failed" && run.playbook.workspace.keepFailed && !expired) return { reason: `the run failed and workspace.keep_failed is true (removed ${Math.round((this.options.failedRetentionMs ?? FAILED_RETENTION_MS) / 3_600_000)}h after the failure, or earlier when the disk is under pressure)`, keptFor: "failed" };
+    if (wt.workspaceSnapshot && !skipViolation && wt.keptFor !== "violation") {
+      const violation = await checkoutViolationSince(run.workspaceDir, wt.workspaceSnapshot);
+      if (violation) return { reason: "the original workspace checkout changed during the run (checked again at every sweep; the worktree goes once it is repaired or the disk is under pressure)", violation, keptFor: "violation" };
     }
     if (existsSync(wt.path)) {
       const dirty = await dirtyPaths(wt.path, wt.linked);
-      if (dirty.length > 0) return { reason: `it has uncommitted changes (${dirty.slice(0, 5).join(", ")}${dirty.length > 5 ? ", …" : ""}); remove it by hand once they are saved; its .cache and .tmp were deleted`, purgeScratch: true };
+      if (dirty.length > 0) return { reason: `it has uncommitted changes (${dirty.slice(0, 5).join(", ")}${dirty.length > 5 ? ", …" : ""}); remove it by hand once they are saved`, keptFor: undefined };
     }
     return null;
   }
