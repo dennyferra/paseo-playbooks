@@ -818,6 +818,22 @@ steps:
       expect(errors).toMatch(/step "g": script.wake_on\[0\]: filter "olderThanMinutes" is only for subscribe_events/);
     });
 
+    it("loads script.interpreter and refuses an empty one", async () => {
+      const files = {
+        "scripts/run.py": "print(1)\n",
+        "ok.yaml": "steps:\n  - id: a\n    script: { run: run.py, interpreter: python }\n  - id: b\n    needs: [a]\n    script: { run: run.py }\n",
+        "empty.yaml": "steps:\n  - id: a\n    script: { run: run.py, interpreter: '' }\n",
+      };
+      const dir = await workspace(files);
+      await chmod(path.join(dir, ".paseo/plugins/playbooks/scripts/run.py"), 0o755);
+      const result = await loadPlaybooks(dir);
+      const ok = result.entries.find((candidate) => candidate.id === "ok")!;
+      expect(ok.errors).toEqual([]);
+      expect(ok.playbook!.steps.find((step) => step.id === "a")!.interpreter).toBe("python");
+      expect(ok.playbook!.steps.find((step) => step.id === "b")!.interpreter).toBeUndefined();
+      expect(result.entries.find((candidate) => candidate.id === "empty")!.errors.join("\n")).toMatch(/steps.0.script.interpreter/);
+    });
+
     it("refuses an unknown key or a missing required field in a block", async () => {
       expect(await errorsOf({ "pb.yaml": "steps:\n  - id: a\n    role: { name: reviewer, promt: hi }\n" })).toEqual([
         '.paseo/plugins/playbooks/pb.yaml: steps.0.role: Unrecognized key: "promt"',

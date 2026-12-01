@@ -367,6 +367,8 @@ export const StepSchema = z.object({
   settle: z.object({ output: z.string(), effects: z.record(z.string(), z.enum(["continue", "requeue"])).default({}) }).optional(),
   /** Script steps: rerun the script this often while it exits with SCRIPT_NOT_YET. Unset = run it once. */
   pollMs: z.number().int().positive().optional(),
+  /** Script steps, Windows only: the program that runs the script (`script.interpreter`). Unset = chosen by extension. */
+  interpreter: z.string().min(1).optional(),
   /** Script steps: events that run a check at once instead of waiting for the next poll (`poll` stays the safety net). */
   wakeOn: WakeOnSchema.optional(),
   needs: z.array(z.string()),

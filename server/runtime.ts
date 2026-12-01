@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
+import { scriptLaunch } from "./script-launch";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -4139,7 +4140,8 @@ export class Runtime {
           done({ code: null, signal: null }, `script file not found: ${scriptFile} (workspace ${dir}, head ${sha}); the workspace checkout may be behind origin or the path is wrong`));
         return;
       }
-      const child = spawn(scriptFile, [], {
+      const launch = scriptLaunch(scriptFile, { platform: process.platform, interpreter: step.interpreter, env: process.env, exists: existsSync });
+      const child = spawn(launch.command, launch.args, {
         cwd: engine.workDir(run),
         env: scriptEnv(run, stepId, attempt, this.scriptFeedback.get(attemptId) ?? null),
         stdio: ["ignore", "pipe", "pipe"],
@@ -4401,7 +4403,8 @@ export class Runtime {
       }
       if (!existsSync(pipeline.workspaceDir)) return finish({ kind: "failed", message: `the pipeline's workspace ${pipeline.workspaceDir} does not exist` });
       if (!existsSync(file)) return finish({ kind: "failed", message: `${stage.admit.script} not found in the pipeline's workspace ${pipeline.workspaceDir}` });
-      const child = spawn(file, [], {
+      const launch = scriptLaunch(file, { platform: process.platform, env: process.env, exists: existsSync });
+      const child = spawn(launch.command, launch.args, {
         cwd: pipeline.workspaceDir,
         env: {
           ...process.env,

@@ -373,6 +373,7 @@ several lines:
 | `gate.choices` | The buttons, in order. Each key is an outcome, with `label`, `comment: none \| optional \| required` and `color: primary \| neutral \| success \| warning \| danger` (theme colours; default primary for the first, neutral for the others). Without `choices`, the default Reject is `danger`. |
 | `script.run` | Required: an executable of `scripts/` (see "Script steps"). |
 | `script.poll` | Rerun the script this often (`30s`, `1m`) while it exits with 75. |
+| `script.interpreter` | Windows only: the program that runs the script, given its path (`bash`, `python`). Default by extension: `.sh` and extensionless files through Git for Windows' bash, `.ps1` PowerShell, `.cmd`/`.bat` cmd.exe, `.exe` directly. Ignored elsewhere. |
 | `script.wake_on` | Needs `poll`. A list of `{ types: [<event type or glob>…], filter: { <payload field>: <value> } }`: a matching bus event (the types of `subscribe_events`; `filter` matches payload fields by equality) runs a check at once instead of waiting for the poll, which stays as the safety net. See "Script steps". |
 | `queue.admit` | On a singleton's stage, inside `queue:`: `{ script: admit_x.sh, poll: 10m, wake_on: [...] }` (`poll` required, `wake_on` as for scripts). The plugin runs the script on the stage's waiting jobs and it says which may join. See "Admission on a stage's queue". |
 | `playbook.name` | Required: a playbook of the same folder (see "Sub-playbooks"). |
