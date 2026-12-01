@@ -85,6 +85,11 @@ import { candidateCost, CostHistory, type Erased, type StepNeed, exhaustionVerdi
 import { gateWaiting, limitVerdict, parentIds, priorityViewOf, QuotaPacer, runPriority, runProviders, usedPct, type HoldVerdict, type ReadChange } from "./rate-limit";
 import { pluginDataDir } from "./data-dir";
 
+/** `workspace.metadata` as the `metadata` option of workspace creation; nothing when the playbook sets none. */
+function workspaceMetadata(playbook: Playbook): { metadata?: NonNullable<Parameters<PaseoApi["workspaces"]["create"]>[0]["metadata"]> } {
+  return Object.keys(playbook.workspace.metadata).length > 0 ? { metadata: { ...playbook.workspace.metadata } } : {};
+}
+
 export class UserError extends Error {}
 
 /** Characters of rationale `dismiss_finding` needs: a reason, not a word. */
@@ -3703,6 +3708,7 @@ export class Runtime {
     const branch = worktreeBranch(playbook.id, id);
     const created = await this.createWorkspace({
       title: playbook.title,
+      ...workspaceMetadata(playbook),
       source: { kind: "worktree", cwd: sourceDir, action: "branch-off", branchName: branch, ...(ref ? { refName: ref } : {}) },
     });
     const workspace = await this.lookupWorkspace(created.id);
@@ -7468,6 +7474,7 @@ export class Runtime {
     const base = (await currentRef(workspaceDir)) ?? undefined;
     const created = await this.createWorkspace({
       title: workspaceTitle(playbook.title, inputs, workspaceName, playbook.workspace.title),
+      ...workspaceMetadata(playbook),
       source: { kind: "worktree", cwd: workspaceDir, action: "branch-off", branchName: branch, ...(base ? { refName: base } : {}) },
     });
     this.addReservation(created.id, { runId, projectId, branch, playbook, inputs, created: true, ...(child ? { parent: child.parent } : {}), ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt: true } : {}) });
