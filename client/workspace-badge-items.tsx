@@ -92,7 +92,7 @@ function StateBadgeItem(props: PluginWorkspaceRowBadgeItemProps & { store: Badge
   const hostItem = useHostItemBefore(props.workspaceId);
   const dot = useLeadingDot(props.store, props.workspaceId, "playbook-state", state !== null) && hostItem;
   if (!badges || !state) return null;
-  const label = t(`shell.badge.stateWord.${state.kind}`);
+  const label = state.role ?? t(`shell.badge.stateWord.${state.kind}`);
   const accessibilityLabel = t("shell.badge.runLabel", { playbook: badges.run.playbook, state: t(`shell.badge.stateFull.${badges.run.state}`), done: badges.run.done, total: badges.run.total });
   return <Badge theme={props.theme} tone={state.tone} rowTone={badges.rowTone} icon={state.icon} label={label} accessibilityLabel={accessibilityLabel} dot={dot} />;
 }

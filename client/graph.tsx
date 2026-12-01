@@ -900,10 +900,11 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
   const reduceMotion = useReduceMotion();
   let nodeState: NodeState = run ? state?.status ?? "pending" : "definition";
   if (nodeState === "running" && live?.attention === "permission") nodeState = "needs_permission";
-  const color = nodeColor(theme, nodeState);
   const dimmed = nodeState === "pending" || nodeState === "skipped";
   const isGate = step.kind === "gate";
   const pendingGate = run?.gates.find((gate) => gate.status === "pending" && gate.stepId === step.id);
+  const decidingRole = pendingGate && !waitsForHuman(pendingGate) && pendingGate.decider?.by === "role" ? pendingGate.decider.role : null;
+  const color = decidingRole ? theme.colors.foregroundMuted : nodeColor(theme, nodeState);
   const role = step.role ? playbook.roles[step.role] : undefined;
   const pulse = useRef(new Animated.Value(1)).current;
   useEffect(() => {
@@ -941,7 +942,8 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
         : `${role?.title ?? step.role}${role?.readonly ? ` · ${t("graph.node.readonly")}` : ""}`) + condition;
   // A hand-off's job once handed off (its run does not follow it any further).
   const jobLine = isFanout && state?.fanout ? engineText(t, state.fanout) : isHandoff ? (latest?.job ? t("graph.node.handedOff", { target: step.handoff ?? "", job: latest.job.jobId }) : nodeState === "running" ? latest?.lastMessage ?? null : null) : latest?.waiting && nodeState === "running" ? t("graph.node.waitingTokens", { when: new Date(latest.waiting.until).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) }) : null;
-  const stateLabel = nodeState === "definition" ? "" : t(`graph.state.${nodeState}`);
+  // A gate a role decides is not waiting for a human (not in Needs you): "<role> deciding", neutral.
+  const stateLabel = nodeState === "definition" ? "" : decidingRole ? t("graph.node.roleDeciding", { role: decidingRole }) : t(`graph.state.${nodeState}`);
   // The current attempt's elapsed time while it runs; a gate waiting on a human is not running.
   const now = useNow();
   const elapsed = (nodeState === "running" || nodeState === "needs_permission") && !pendingGate ? runningFor(latest?.startedAt, now) : null;
@@ -1044,8 +1046,6 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
           <View style={{ paddingHorizontal: 8, paddingBottom: 8 }}>
             <GateActions theme={theme} run={run} gate={pendingGate} hostLabel={props.hostLabel} />
           </View>
-        ) : pendingGate ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, paddingHorizontal: 8, paddingBottom: 8 }}>{t("graph.node.advisorDeciding")}</Text>
         ) : null}
         {attempts.length > 1 ? (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, paddingHorizontal: 8, paddingBottom: 6 }}>
