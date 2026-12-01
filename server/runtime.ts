@@ -13,7 +13,8 @@ import type { AdmissionStatus, RunPriorityView, ScriptOutput, UsageReading } fro
 import type { DismissedFinding, GateWaitCondition } from "../shared/types";
 import { dismissRefusal, findingSignature, normalizeFindingFile, normalizeFindingText, normalizePr } from "./findings";
 import type { AgentSettings, AgentTarget, Attempt, DependencyBlocker, FanoutChild as FanoutChildState, PoolPass as PoolPassState, Gate, Job, Playbook, Run, RunDefinition, RunWorktree, Step, VarValue, WardenFinding } from "../shared/types";
-import { addUsage, DependencyBlockerSchema, isUnavailableHold, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_PERMISSION_POLICY, workspaceKeptUntil } from "../shared/types";
+import { addUsage, DependencyBlockerSchema, isUnavailableHold, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_PERMISSION_POLICY, runDependencyWait, workspaceKeptUntil } from "../shared/types";
+import { attemptWaitedMs, closeAttemptWait } from "../shared/wait";
 import { UsageLedger } from "./usage-ledger";
 import { type UsageRow, UsageLogWriter, USAGE_DIR } from "./usage-log";
 import { analyze, LOW_CONFIDENCE_MS, LOW_CONFIDENCE_STEPS, type Analytics } from "../shared/analytics";
@@ -587,6 +588,8 @@ export class Runtime {
     store.onChange((before, after) => {
       const running = (run: Run) => Object.values(run.steps).filter((state) => state.status === "running").length;
       if (isActive(before) && !isActive(after)) this.wakeDependents(after.id);
+      // A run entering or leaving a dependency wait gives back or takes a place in the playbook cap (rate-limit.ts admittedRunIds).
+      if ((runDependencyWait(before) === null) !== (runDependencyWait(after) === null)) this.kickLimits();
       if ((isActive(before) && !isActive(after)) || (!before.archivedAt && after.archivedAt) || running(after) < running(before) || before.priorityOverride !== after.priorityOverride) this.kickLimits();
     });
     // Script steps with `wake_on` (script-wake.ts logic below): an internal listener, not an agent subscription.
@@ -4213,6 +4216,7 @@ export class Runtime {
     if (!run) return this.stopScript(attemptId);
     const step = engine.stepDef(run, stepId);
     const nextAt = result === "not_yet" ? new Date(Date.now() + step.pollMs!).toISOString() : null;
+    const before = run.steps[stepId]?.attempts.at(-1)?.dependencyWait != null;
     const current = await this.store.mutate(runId, (run) => {
       const attempt = run.steps[stepId]?.attempts.at(-1);
       if (attempt?.agentId !== attemptId || run.steps[stepId]!.status !== "running") return false;
@@ -4221,10 +4225,13 @@ export class Runtime {
       attempt.lastMessage = output || null;
       // A "not yet" of a dependency wait that names blockers: the step shows as waiting, on them. No blocker named (or any other result) = not waiting.
       const at = nowIso();
-      attempt.dependencyWait = blockers && blockers.length > 0 ? { since: attempt.dependencyWait?.since ?? at, checkedAt: at, blockers } : null;
+      if (blockers && blockers.length > 0) attempt.dependencyWait = { since: attempt.dependencyWait?.since ?? at, checkedAt: at, blockers };
+      else closeAttemptWait(attempt, at);
       return true;
     });
     if (!current) return this.stopScript(attemptId);
+    // The step's timeout leaves a dependency wait out: it is not armed while waiting, and counts from the wait's end plus what was waited.
+    if (Boolean(before) !== Boolean(this.store.get(runId)?.steps[stepId]?.attempts.at(-1)?.dependencyWait)) this.armTimeout(this.store.get(runId)!, stepId);
     if (result === "not_yet") {
       const slot = this.scripts.get(attemptId);
       if (!slot) return;
@@ -4255,7 +4262,7 @@ export class Runtime {
       const attempt = run.steps[stepId]?.attempts.at(-1);
       if (attempt?.agentId !== attemptId || run.steps[stepId]!.status !== "running") return;
       attempt.nextCheckAt = null;
-      attempt.dependencyWait = null;
+      closeAttemptWait(attempt, nowIso());
       // A bad outcome or outputs line is the script's failure, not a reason to hang or to throw.
       engine.recordAutomaticReport(run, attemptId, result, nowIso());
       engine.endTurn(run, attemptId, { turnEnd, lastMessage: attempt.lastMessage, now: nowIso() });
@@ -6486,7 +6493,9 @@ export class Runtime {
     this.armWatch(run, stepId, Date.parse(attempt.reopenedAt ?? attempt.startedAt));
     const timeoutMs = attemptTimeoutMs(step, attempt);
     if (!timeoutMs) return;
-    const due = Date.parse(attempt.reopenedAt ?? attempt.startedAt) + timeoutMs - Date.now();
+    // Waiting on other PRs or runs is not the step taking long: no timer while it waits, and the waits that are over push the deadline back.
+    if (attempt.dependencyWait) return;
+    const due = Date.parse(attempt.reopenedAt ?? attempt.startedAt) + timeoutMs + attemptWaitedMs(attempt) - Date.now();
     const timer = setTimeout(() => void this.onTimeout(run.id, stepId, attempt.agentId, timeoutMs), Math.max(0, due));
     (timer as unknown as { unref?: () => void }).unref?.();
     this.timers.set(attempt.agentId, timer);
@@ -6572,6 +6581,9 @@ export class Runtime {
     const run = this.store.get(runId);
     const attempt = run?.steps[stepId]?.attempts.at(-1);
     if (!run || attempt?.agentId !== agentId || run.steps[stepId]!.status !== "running") return;
+    // In a dependency wait, or earlier than its deadline once the waits are left out: not timed out (the wait's end arms it again).
+    if (attempt.dependencyWait) return;
+    if (Date.parse(attempt.reopenedAt ?? attempt.startedAt) + timeoutMs + attemptWaitedMs(attempt) - Date.now() > 1000) return this.armTimeout(run, stepId);
     if (isHandoffAttempt(agentId)) {
       await this.withdrawHandoff(runId, agentId, `its hand-off step timed out after ${Math.round(timeoutMs / 60000)} min`);
       await this.finishHandoff(runId, stepId, agentId, { outcome: "failure", summary: `timed out after ${Math.round(timeoutMs / 60000)} min waiting for its job`, outputs: {} });

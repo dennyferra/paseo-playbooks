@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { stepTiming } from "./slow";
+import { stepWaitedMs } from "./wait";
 
 /** Plain values that inputs and outputs carry. */
 export const VarValueSchema = z.union([z.string(), z.number(), z.boolean()]);
@@ -797,6 +798,8 @@ export const AttemptSchema = z.object({
   nextCheckAt: z.string().nullable().default(null),
   /** Script steps with `script.wait`: set while the last check said "not yet" (the blockers it reported); null otherwise. */
   dependencyWait: DependencyWaitSchema.nullable().default(null),
+  /** Script steps with `script.wait`: ms this attempt spent in dependency waits that are over (the open one is `dependencyWait.since` to now). Timers and durations leave it out. */
+  waitedMs: z.number().min(0).default(0),
   /** Hand-off steps: the job this attempt handed off, and the singleton run that holds it. */
   job: z.object({ runId: z.string(), jobId: z.string() }).nullable().default(null),
   /** Hand-off steps: the job passed every stage, so a failure here is never retried (its work shipped). */
@@ -1274,6 +1277,10 @@ export const RunSchema = z.object({
   pausedAt: z.string().nullable().default(null),
   /** Set while rate limiting holds the run's new steps (limits or quota pacing); null otherwise. */
   rateHold: RateHoldSchema.nullable().default(null),
+  /** Ms the run spent in dependency waits that are over (see `runDependencyWait`); its duration leaves them out. Kept by the store (shared/wait.ts). */
+  waitedMs: z.number().min(0).default(0),
+  /** When the run's current dependency wait began; null while it is not waiting. */
+  waitingSince: z.string().nullable().default(null),
   /** A warning about pacing, set while a provider the run uses reports no usage (so its work is not paced); null otherwise. */
   rateNote: z.string().nullable().default(null),
   /** The priority `start_playbook` gave this run, overriding the playbook's `quota_limit.priority`; null = the playbook's. */
@@ -1441,7 +1448,7 @@ export const RunSummarySchema = z.object({
   /** Pacing warning (a used provider reports no usage), when there is one. */
   rateNote: z.string().nullable().default(null),
   /** Each step's status, and when its work started and ended (for the slow-step warning). */
-  steps: z.record(z.string(), z.object({ status: StepStatusSchema, startedAt: z.string().nullable().default(null), endedAt: z.string().nullable().default(null), dependencyWait: z.boolean().default(false) })),
+  steps: z.record(z.string(), z.object({ status: StepStatusSchema, startedAt: z.string().nullable().default(null), endedAt: z.string().nullable().default(null), dependencyWait: z.boolean().default(false), waitedMs: z.number().min(0).default(0) })),
   /** Set while the run only waits on other PRs or runs (see `runDependencyWait`); null otherwise. */
   dependencyWait: RunDependencyWaitSchema.nullable().default(null),
   /** Open gates only (the decided ones are in the full run). */
@@ -1504,7 +1511,7 @@ export function summarizeRun(run: Run, quotaPriority: RunPriorityView | null = n
     pausedAt: run.pausedAt,
     rateHold: run.rateHold,
     rateNote: run.rateNote,
-    steps: Object.fromEntries(Object.entries(run.steps).map(([stepId, step]) => [stepId, { status: step.status, ...stepTiming(step), dependencyWait: step.attempts?.at(-1)?.dependencyWait != null && step.status === "running" }])),
+    steps: Object.fromEntries(Object.entries(run.steps).map(([stepId, step]) => [stepId, { status: step.status, ...stepTiming(step), dependencyWait: step.attempts?.at(-1)?.dependencyWait != null && step.status === "running", waitedMs: stepWaitedMs(step) }])),
     dependencyWait: runDependencyWait(run),
     gates: run.gates.filter((gate) => gate.status === "pending"),
     after: Object.fromEntries(Object.entries(run.after).map(([taskId, task]) => [taskId, { status: task.status }])),

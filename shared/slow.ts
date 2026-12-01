@@ -1,4 +1,5 @@
 import type { Run, RunStep, RunSummary } from "./types";
+import { stepWaitedMs } from "./wait";
 
 /** Slow-step warning (ADR 2026-11-12-slow-step-warning): `runs` latest completed runs make the baseline, `factor` times it is slow. */
 export interface SlowWarning {
@@ -27,6 +28,8 @@ export interface SlowStepView {
   endedAt: string | null;
   /** In a dependency wait (ADR 2026-12-01-dependency-wait): waiting on other PRs or runs is not slowness, so it never warns. */
   dependencyWait?: boolean;
+  /** Ms spent in dependency waits that are over (ADR 2026-12-01-dependency-wait-timers): not part of how long the step took. */
+  waitedMs?: number;
 }
 
 /** What the warning needs of a run: a full run or a summary reduces to this. */
@@ -59,8 +62,8 @@ export function slowView(run: Run | RunSummary): SlowRunView {
   const steps: Record<string, SlowStepView> = {};
   for (const [id, step] of Object.entries(run.steps)) {
     steps[id] = "attempts" in step
-      ? { status: step.status, ...stepTiming(step), dependencyWait: step.status === "running" && step.attempts.at(-1)?.dependencyWait != null }
-      : { status: step.status, startedAt: step.startedAt, endedAt: step.endedAt, dependencyWait: step.dependencyWait };
+      ? { status: step.status, ...stepTiming(step), dependencyWait: step.status === "running" && step.attempts.at(-1)?.dependencyWait != null, waitedMs: stepWaitedMs(step) }
+      : { status: step.status, startedAt: step.startedAt, endedAt: step.endedAt, dependencyWait: step.dependencyWait, waitedMs: step.waitedMs };
   }
   return { id: run.id, playbook: { id: run.playbook.id, slowWarning: run.playbook.slowWarning }, steps };
 }
@@ -77,7 +80,7 @@ export function elapsedMs(step: SlowStepView, now: number): number | null {
   if (step.dependencyWait) return null;
   if (start === null || step.status === "pending" || step.status === "ready" || step.status === "skipped") return null;
   const end = ms(step.endedAt) ?? now;
-  return Math.max(0, end - start);
+  return Math.max(0, end - start - (step.waitedMs ?? 0));
 }
 
 /**
