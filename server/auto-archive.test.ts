@@ -63,10 +63,11 @@ async function setup(opts: Opts = {}) {
   const archived: string[] = [];
   const agentsArchived: string[] = [];
   const fleet: Array<Record<string, unknown>> = [...(opts.extra ?? [])];
+  const manager = { archivedAt: null as string | null };
   const paseo = {
     agents: {
       list: async () => ({ entries: [{ agent: { id: "m", workspaceId: "ws", labels: { "playbooks/manager": "true" }, archivedAt: null, internal: false, status: "idle", pendingPermissions: [] } }, ...fleet.map((agent) => ({ agent: { workspaceId: "ws", archivedAt: null, internal: false, status: "idle", pendingPermissions: [], ...agent } }))] }),
-      ref: (id: string) => ({ refresh: async () => ({ agent: { id, status: opts.managerStatus ?? "idle", archivedAt: null, labels: opts.label === false ? {} : { "playbooks/manager": "true" } } }), archive: async () => void (agentsArchived.push(id), fleet.splice(0, fleet.length, ...fleet.filter((agent) => agent.id !== id))), send: async () => undefined }),
+      ref: (id: string) => ({ refresh: async () => ({ agent: { id, status: opts.managerStatus ?? "idle", archivedAt: manager.archivedAt, labels: opts.label === false ? {} : { "playbooks/manager": "true" } } }), archive: async () => void (agentsArchived.push(id), fleet.splice(0, fleet.length, ...fleet.filter((agent) => agent.id !== id))), send: async () => undefined }),
     },
     workspaces: { ref: (id: string) => ({ refresh: async () => ({ id, projectId: "p", workspaceDirectory: work, projectRootPath: path.join(dir, "root") }), archive: async () => void archived.push(id) }) },
   };
@@ -83,7 +84,7 @@ async function setup(opts: Opts = {}) {
     vi.spyOn(Date, "now").mockReturnValue(Date.parse(store.get("run_x")!.updatedAt) + minutesLater * 60_000);
     await (runtime as unknown as { autoArchiveRuns(): Promise<void> }).autoArchiveRuns();
   };
-  return { store, runtime, archived, agentsArchived, sweep, events, fleet };
+  return { store, runtime, archived, agentsArchived, sweep, events, fleet, manager };
 }
 
 const ON = "auto_archive: { enabled: true }\nworkspace: { archive_after: never }\n";
@@ -222,6 +223,34 @@ describe("auto_archive", () => {
       await dirty.sweep(6);
       await sweepWorkspaces(dirty.store, 30);
       expect(dirty.archived).toEqual([]);
+    });
+
+    it("a manager archived by someone else ends the keep period: the workspace goes on the next sweep", async () => {
+      const ctx = await setup({ defaults: FAILED, status: "failed" });
+      runtime = ctx.runtime;
+      await sweepWorkspaces(ctx.store, 1);
+      expect(ctx.archived).toEqual([]); // manager alive: still kept
+      ctx.manager.archivedAt = new Date().toISOString();
+      await sweepWorkspaces(ctx.store, 2);
+      expect(ctx.archived).toEqual(["ws"]);
+      expect(ctx.store.get("run_x")!.workspaceArchive).toBe("done");
+    });
+
+    it("an archived manager never archives a workspace with unpushed work", async () => {
+      const ctx = await setup({ defaults: FAILED, status: "failed", work: "unpushed" });
+      runtime = ctx.runtime;
+      ctx.manager.archivedAt = new Date().toISOString();
+      await sweepWorkspaces(ctx.store, 1);
+      expect(ctx.archived).toEqual([]);
+    });
+
+    it("the manager archived by auto_archive itself does not cut the keep period short", async () => {
+      const ctx = await setup({ defaults: FAILED, status: "failed" });
+      runtime = ctx.runtime;
+      await ctx.sweep(6);
+      ctx.manager.archivedAt = new Date().toISOString();
+      await sweepWorkspaces(ctx.store, 2);
+      expect(ctx.archived).toEqual([]);
     });
 
     it("is untouched when auto_archive is off", async () => {

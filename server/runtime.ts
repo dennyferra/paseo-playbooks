@@ -5033,13 +5033,34 @@ export class Runtime {
     for (const candidate of this.store.list()) {
       if (looked >= AUTO_ARCHIVE_PER_TICK) break;
       const until = workspaceKeptUntil(candidate);
-      if (until === null || candidate.batch || isPipeline(candidate) || now < Date.parse(until)) continue;
+      if (until === null || candidate.batch || isPipeline(candidate)) continue;
+      if (now < Date.parse(until)) {
+        // A manager archived by someone else (not by this plugin's auto_archive) ends the keep period: the workspace goes on this sweep.
+        if (now - (this.managerCheckTried.get(candidate.id) ?? 0) < AUTO_ARCHIVE_RETRY_MS) continue;
+        looked += 1;
+        this.managerCheckTried.set(candidate.id, now);
+        if (!(await this.managerArchivedByOther(candidate))) continue;
+      }
       if (now - (this.workspaceRetryTried.get(candidate.id) ?? 0) < AUTO_ARCHIVE_RETRY_MS) continue;
       looked += 1;
       this.workspaceRetryTried.set(candidate.id, now);
       const outcome = await this.archiveWorkspaceWithRun(candidate, "active").catch((error: unknown) => ({ archived: false, reason: `could not check: ${errorText(error)}`, retry: true }));
-      await this.settleAutoWorkspace(candidate.id, outcome, until, "after the keep period", (run) => `archived ${Math.round(run.playbook.autoArchive.keepFailedWorkspaceMs / 60_000)} min after the run failed (auto_archive.keep_failed_workspace)`, (run) => run.status === "failed");
+      await this.settleAutoWorkspace(candidate.id, outcome, until, "after the keep period", (run) => (now < Date.parse(until) ? "archived because its manager was archived (auto_archive.keep_failed_workspace)" : `archived ${Math.round(run.playbook.autoArchive.keepFailedWorkspaceMs / 60_000)} min after the run failed (auto_archive.keep_failed_workspace)`), (run) => run.status === "failed");
     }
+  }
+
+  /** When the manager of a held failed run was last looked up: not asked again for AUTO_ARCHIVE_RETRY_MS. */
+  private readonly managerCheckTried = new Map<string, number>();
+
+  /**
+   * Whether the run's manager agent is archived, by someone other than this plugin's auto_archive (which archives it with the run
+   * while the workspace is deliberately kept: ADR 2026-12-01-archived-manager-archives-workspace).
+   */
+  private async managerArchivedByOther(run: Run): Promise<boolean> {
+    if (isManagerless(run) || !run.managerAgentId) return false;
+    if (run.history.some((event) => event.type === "run_auto_archived" && event.detail.endsWith("with its manager"))) return false;
+    const manager = (await this.api().agents.ref(run.managerAgentId).refresh().catch(() => null))?.agent ?? null;
+    return manager !== null && !!manager.archivedAt;
   }
 
   /** When `autoArchiveFailedWorkspaces` / `retryAutoArchivedWorkspaces` last asked about a run's workspace: not asked again for AUTO_ARCHIVE_RETRY_MS. */
