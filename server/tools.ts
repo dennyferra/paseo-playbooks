@@ -659,7 +659,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           .max(GATE_SUMMARY_MAX, `One short sentence (at most ${GATE_SUMMARY_MAX} characters); put everything else in details`)
           .optional()
           .describe(`Required: one short sentence (at most ${GATE_SUMMARY_MAX} characters): what the human decides, e.g. "PR #3 is green and ready to merge."`),
-        details: z.string().default("").describe("What was done, links, risks, follow-ups (collapsed under the summary)"),
+        details: z.string().default("").describe("What was done, links, risks, follow-ups (collapsed under the summary). Markdown; an image on a line of its own (![alt](/absolute/path.png), https or data:image/png URL; PNG, JPEG, GIF, WebP, at most 5 MB) and pipe tables are shown, anything else is plain text"),
       }),
       execute: ({ runId, stepId, summary, details }, { agent }) =>
         guard(async () => {

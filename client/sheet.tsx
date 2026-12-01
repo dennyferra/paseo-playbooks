@@ -16,6 +16,7 @@ import { SCRIPT_OUTPUT_POLL_MS, checkHeading, formatSeconds, lastLines, scriptAc
 import { STEP_KINDS, stepTitle, stepTitleOf, type Theme } from "./theme";
 import { semanticColor } from "./semantic-colors";
 import { messages } from "./i18n";
+import { RichMarkdown } from "./rich";
 import { detailEn } from "./i18n-detail";
 import { graphEn } from "./i18n-graph";
 import type { Tr } from "./tr";
@@ -146,10 +147,10 @@ export function GateActions(props: { theme: Theme; run: Pick<RunSummary, "id" | 
   };
   return (
     <View style={{ gap: 6 }}>
-      <Markdown>{linkify(text.summary)}</Markdown>
+      <RichMarkdown theme={theme}>{linkify(text.summary)}</RichMarkdown>
       {text.details ? (
         <Section theme={theme} title={t("detail.sheet.details")}>
-          <Markdown>{linkify(text.details)}</Markdown>
+          <RichMarkdown theme={theme}>{linkify(text.details)}</RichMarkdown>
         </Section>
       ) : null}
       {choices.map((choice, index) => {

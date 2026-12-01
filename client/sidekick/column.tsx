@@ -1,9 +1,10 @@
 import { useTranslation } from "@getpaseo/plugin/client";
-import { Icon, Markdown, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useEffect, useRef, useState } from "react";
 import { Image, Pressable, Text, View } from "react-native";
 import { formatSize } from "../../shared/attachments";
 import { messages } from "../i18n";
+import { RichMarkdown } from "../rich";
 import type { Theme } from "../theme";
 import { semanticColor } from "../semantic-colors";
 import { useAttachments } from "./attach";
@@ -306,7 +307,7 @@ const ItemView = memo(function ItemView({ theme, item }: { theme: Theme; item: I
         </View>
       );
     case "assistant":
-      return <Markdown>{item.text}</Markdown>;
+      return <RichMarkdown theme={theme}>{item.text}</RichMarkdown>;
     case "reasoning":
       return <ReasoningLine theme={theme} text={item.text} streaming={item.streaming} />;
     case "notice":
