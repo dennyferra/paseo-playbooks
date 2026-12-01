@@ -6909,6 +6909,11 @@ export class Runtime {
     return (await this.projectOf(workspaceId).catch(() => null))?.projectId ?? null;
   }
 
+  /** The directories of every workspace the daemon lists (where an image shown in the chat may be read from). */
+  async workspaceDirectories(): Promise<string[]> {
+    return (await this.workspaces.all()).map((workspace) => workspace.workspaceDirectory);
+  }
+
   /** The project root of a workspace, for callers that act on the project's files. */
   async projectRootOf(workspaceId: string): Promise<string> {
     return (await this.projectOf(workspaceId)).root;

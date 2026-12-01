@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { overviewSettings } from "./shared/overview-settings";
 import { indexBadges } from "./shared/workspace-badges";
 import path from "node:path";
@@ -41,6 +42,7 @@ import {
   openSidekickRpc,
   restartSidekickRpc,
   saveSidekickAttachmentRpc,
+  readRichImageRpc,
   restartRunRpc,
   setRunPriorityRpc,
   resetBurnRateRpc,
@@ -57,6 +59,7 @@ import { readEventCoreConfig, setProjectProfile } from "./server/config";
 import { hasPlaybooks, loadPlaybooks, projectProfiles } from "./server/loader";
 import { GATE_LABEL, Runtime, STEP_LABEL, UserError } from "./server/runtime";
 import { saveAttachment } from "./server/attachments";
+import { readRichImage, richImageRoots } from "./server/rich-image";
 import { SIDEKICK_LABEL } from "./server/sidekick";
 import { createSidekickStarter, createStarter } from "./server/starter";
 import { migrateDataDir } from "./server/data-dir";
@@ -288,6 +291,7 @@ export default function contribute(server: PluginServerContext) {
   handle(openSidekickRpc, ({ workspaceId }) => runtime.openSidekick(workspaceId));
   handle(restartSidekickRpc, ({ workspaceId }) => runtime.restartSidekick(workspaceId));
   handle(saveSidekickAttachmentRpc, async (input) => ({ path: await saveAttachment(input) }));
+  handle(readRichImageRpc, async ({ path: file }) => readRichImage({ path: file }, richImageRoots(await runtime.workspaceDirectories(), homedir())));
   handle(createSidekickFilesRpc, async ({ workspaceId }) => ({ files: await createSidekickStarter(await runtime.projectRootOf(workspaceId)) }));
   handle(pauseRunRpc, async ({ runId }) => ({ pausedAt: (await runtime.pauseRun(runId)).pausedAt }));
   handle(overrideQuotaRpc, async ({ provider, minutes }) => runtime.overrideQuota(provider, minutes));

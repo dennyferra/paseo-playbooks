@@ -370,3 +370,10 @@ export const saveSidekickAttachmentRpc = defineRpc({
   input: z.object({ fileName: z.string().min(1), dataBase64: z.string().min(1) }),
   output: z.object({ path: z.string() }),
 });
+
+/** Reads an image a reply or gate body points at by path, under the host's allowed roots, and returns it as a data URL. */
+export const readRichImageRpc = defineRpc({
+  name: "rich.read-image",
+  input: z.object({ path: z.string().min(1).max(4096) }),
+  output: z.object({ dataUrl: z.string(), bytes: z.number() }),
+});
