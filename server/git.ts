@@ -205,8 +205,8 @@ export async function freshenCheckout(cwd: string, branch: string): Promise<{ up
 }
 
 /**
- * Work in `cwd` that archiving its workspace could hide: uncommitted changes (untracked files included) or commits on a local
- * branch that no remote has. Null when there is none, or when `cwd` is not a git checkout.
+ * Work in `cwd` that archiving its workspace would lose for good: uncommitted changes (untracked files included). Commits
+ * not pushed are not counted: they stay in git objects and on the branch. Null when there is none, or when `cwd` is not a git checkout.
  */
 export async function unsavedWork(cwd: string): Promise<string | null> {
   try {
@@ -215,6 +215,5 @@ export async function unsavedWork(cwd: string): Promise<string | null> {
     return null;
   }
   if ((await git(cwd, ["status", "--porcelain"])).trim()) return "it has uncommitted changes";
-  if ((await git(cwd, ["log", "--branches", "--not", "--remotes", "--oneline", "-n", "1"])).trim()) return "it has commits that are not pushed";
   return null;
 }

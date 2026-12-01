@@ -5033,7 +5033,7 @@ export class Runtime {
    * AUTO_ARCHIVE_PER_TICK are looked into per tick and a refusal waits AUTO_ARCHIVE_RETRY_MS, so the sweep stays cheap and
    * never holds the tick for long. A run is left alone while it has an open gate, an open hand-off job, an after-task
    * running, or its manager is in a turn. The workspace follows `workspace.archive_with_run` and its safety checks
-   * (unsaved or unpushed work keeps it); restart_run reopens the run and creates a manager when it is gone.
+   * (uncommitted work keeps it); restart_run reopens the run and creates a manager when it is gone.
    */
   private async autoArchiveRuns(): Promise<void> {
     const now = Date.now();
@@ -5062,7 +5062,7 @@ export class Runtime {
   /**
    * `auto_archive.keep_failed_workspace` (ADR 2026-11-23-auto-archive-failed-run-workspaces): the workspace of a failed run that can
    * be restarted was kept when the run was archived; this archives it once the keep period has passed since the failure, with the
-   * checks of `workspace.archive_with_run` (unsaved or unpushed work, a running agent, a human's agent, another active run in it keep
+   * checks of `workspace.archive_with_run` (uncommitted work, a running agent, a human's agent, another active run in it keep
    * it). A restarted run is not failed, so nothing is archived. A refusal that can clear (a busy agent, another active run) is asked again
    * every AUTO_ARCHIVE_RETRY_MS for keep_failed_workspace more; one that cannot (unsaved work, a human's agent) is final and written once
    * (ADR 2026-11-23-auto-archive-leftover-agents).
