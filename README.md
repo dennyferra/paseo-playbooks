@@ -552,6 +552,12 @@ still gets its one notice (`docs/adrs/2026-11-23-hold-notice-per-episode.md`). A
 data keeps one hold: no new `run.held`, no `run.released`, the hold keeps its start. The warden has no provider-level finding (its checks are
 per run); the two events cover it.
 
+### Global playbooks
+
+Put common workflows in `$PASEO_HOME/plugin-data/lerenn/paseo-playbooks/playbooks/` (the default `PASEO_HOME` is `~/.paseo`). The folder uses the same layout as a project playbook folder, including its own `roles/`, `defaults/` and `scripts/`. Its entries are available in every project on that daemon and use the selected project's workspace. Use `@global:<id>` to name them in tools.
+
+Copy the contents of [the global example](examples/global-playbooks/) into that folder, open a project with no Playbooks files, and start `@global:smoke` from the Playbooks panel. The inspector should report the selected workspace. The library lives on the daemon, so it is not in git and not shared with a team. A project can switch it off in the Profiles tab (the `@global` row), stored as `global: false` next to `default: false` in the user config. Isolated runs also take their definitions from the library. Their scripts run from the library, so the project-git `refresh_scripts` tool does not apply.
+
 ### Profiles
 
 A profile is an extra, opt-in repository of playbooks, with the same layout as the playbooks folder
@@ -561,7 +567,7 @@ repository, on unless a project turns it off in the same dropdown. Profiles are 
 Playbooks screen (one row per project) or in the same dropdown at the top of a Playbooks panel. The choice
 applies to every conversation of every workspace of the project, and is stored per user in
 `$PASEO_HOME/plugin-data/lerenn/paseo-playbooks/config.yaml` as
-`profiles: { projects: { <project id>: { active: [louis], default: false } } }` (`default: false` only when default is
+`profiles: { projects: { <project id>: { active: [louis], default: false, global: false } } }` (`default: false` only when default is
 off; the old global `profiles.active` is ignored).
 The profiles on offer are those of the project's main checkout. A profile's
 playbooks are named `<profile>:<id>` (`louis:deploy`), and resolve their roles and sub-playbooks only

@@ -77,6 +77,7 @@ export function ProfilePicker(props: { theme: Theme; label: string; profiles: Pr
                   <Icon name={profile.active ? "SquareCheck" : "Square"} size={14} color={profile.active ? theme.colors.accent : muted} />
                   <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>{profile.id}</Text>
                   <Text style={{ color: muted, fontSize: 11 }}>{t("detail.profiles.playbooks", { count: profile.playbooks })}</Text>
+                  {profile.id === "@global" ? <Text style={{ color: muted, fontSize: 11 }}>· {t("detail.profiles.globalHint")}</Text> : null}
                 </Pressable>
               ))}
             </ScrollView>

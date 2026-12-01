@@ -2,7 +2,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { pluginDataDir } from "./data-dir";
-import { DEFAULT_REPO } from "../shared/repos";
+import { DEFAULT_REPO, GLOBAL_REPO } from "../shared/repos";
 import { parseDuration } from "../shared/vars";
 import { dayNumbers, parseClock, validTimezone, type ClosedHours } from "./closed-hours";
 
@@ -46,8 +46,17 @@ export async function readProjectDefault(projectId: string, file: string = userC
 }
 
 /**
+ * Whether the daemon-wide `@global` library is on for the project: `profiles.projects.<project>.global` of the user
+ * config. It is on unless that is exactly `false`, like `default`.
+ */
+export async function readProjectGlobal(projectId: string, file: string = userConfigFile()): Promise<boolean> {
+  const projects = asRecord(asRecord((await readConfig(file)).profiles).projects);
+  return !(Object.hasOwn(projects, projectId) && asRecord(projects[projectId]).global === false);
+}
+
+/**
  * Turns a profile on or off for a project, keeping the rest of the config; returns the project's new list of active
- * profiles. `default` is not a list entry: turning it off writes `default: false`, turning it on removes that key.
+ * profiles. `default` and `@global` are not list entries: turning one off writes `default: false` (`global: false`), turning it on removes that key.
  */
 export async function setProjectProfile(projectId: string, profile: string, active: boolean, file: string = userConfigFile()): Promise<string[]> {
   const config = await readConfig(file);
@@ -56,9 +65,10 @@ export async function setProjectProfile(projectId: string, profile: string, acti
   const projects = asRecord(profiles.projects);
   const entry = { ...asRecord(projects[projectId]) };
   let next = current;
-  if (profile === DEFAULT_REPO) {
-    if (active) delete entry.default;
-    else entry.default = false;
+  if (profile === DEFAULT_REPO || profile === GLOBAL_REPO) {
+    const key = profile === GLOBAL_REPO ? "global" : "default";
+    if (active) delete entry[key];
+    else entry[key] = false;
   } else {
     next = active ? [...new Set([...current, profile])] : current.filter((id) => id !== profile);
     entry.active = next;

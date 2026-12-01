@@ -42,7 +42,8 @@ Return what you changed in the \`changes\` output.
  * relative to the workspace. Never overwrites: a file that already exists is an error.
  */
 export async function createStarter(workspaceDir: string): Promise<string[]> {
-  if (await hasPlaybooks(workspaceDir)) throw new UserError("this workspace already has playbooks");
+  // Only the workspace's own files count: a daemon-wide library must not block scaffolding a project.
+  if (await hasPlaybooks(workspaceDir, { includeGlobal: false })) throw new UserError("this workspace already has playbooks");
   const root = PLAYBOOKS_DIRS[0];
   const created: string[] = [];
   for (const [name, text] of Object.entries(STARTER_FILES)) {
