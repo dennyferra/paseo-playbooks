@@ -301,6 +301,10 @@ export const WhenSchema = z.object({
 export type When = z.infer<typeof WhenSchema>;
 
 /** Events that wake a script step or a stage's admission check at once (`wake_on`): a rule matches a type and equal payload fields. */
+/** Where a script (a script step, a stage's admit script, and their polls) runs: on the daemon (default) or in the run's workspace (ADR 2026-12-01-script-where). */
+export const ScriptWhereSchema = z.enum(["daemon", "workspace"]);
+export type ScriptWhere = z.infer<typeof ScriptWhereSchema>;
+
 export const WakeOnSchema = z.array(z.object({ types: z.array(z.string()).min(1), filter: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])) }));
 export type WakeOn = z.infer<typeof WakeOnSchema>;
 
@@ -393,6 +397,8 @@ export const StepSchema = z.object({
   wakeOn: WakeOnSchema.optional(),
   /** Script steps (`script.wait: { kind: dependency }`): while the script says "not yet" the step is a dependency wait, not running work. */
   dependencyWait: z.boolean().optional(),
+  /** Script steps (`script.where`): where the script and its polls run. Unset = `daemon` (ADR 2026-12-01-script-where). */
+  where: ScriptWhereSchema.optional(),
   needs: z.array(z.string()),
   prompt: z.string(),
   inputs: z.record(z.string(), InputWiringSchema),
@@ -476,6 +482,8 @@ export const StageSchema = z.object({
       pollMs: z.number().int().positive(),
       /** Events that run a check at once; a job queued at this stage always does (not listed here). */
       wakeOn: WakeOnSchema.default([]),
+      /** `queue.admit.where`: where the script runs. Unset = `daemon`. */
+      where: ScriptWhereSchema.optional(),
     })
     .optional(),
 });
