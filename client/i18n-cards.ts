@@ -21,6 +21,15 @@ export const cardsEn = {
     needsYou_one: "{{label}}, {{count}} needs you",
     needsYou_other: "{{label}}, {{count}} need you",
   },
+  byProject: {
+    toggle: "Group by project",
+    expand: "Show this project's runs",
+    collapse: "Hide this project's runs",
+    needsYou: "{{count}} need you",
+    waiting: "{{count}} waiting",
+    running: "{{count}} running",
+    failed: "{{count}} failed",
+  },
   sortLabel: { playbooks: "Sort playbooks: {{current}}", runs: "Sort runs: {{current}}" },
   playbookSort: {
     name: { label: "Name (A-Z)", hint: "Alphabetical: the order never jumps" },
@@ -182,6 +191,15 @@ export const cardsFr = {
     needsYou_one: "{{label}}, {{count}} attend votre décision",
     needsYou_other: "{{label}}, {{count}} attendent votre décision",
   },
+  byProject: {
+    toggle: "Grouper par projet",
+    expand: "Afficher les exécutions de ce projet",
+    collapse: "Masquer les exécutions de ce projet",
+    needsYou: "{{count}} à traiter",
+    waiting: "{{count}} en attente",
+    running: "{{count}} en cours",
+    failed: "{{count}} en échec",
+  },
   sortLabel: { playbooks: "Trier les playbooks : {{current}}", runs: "Trier les exécutions : {{current}}" },
   playbookSort: {
     name: { label: "Nom (A-Z)", hint: "Alphabétique : l'ordre ne bouge jamais" },
@@ -340,6 +358,15 @@ export const cardsZh = {
     allWorkspaces: "所有工作区",
     showDone: "显示已完成",
     needsYou_other: "{{label}}，{{count}} 项需要你处理",
+  },
+  byProject: {
+    toggle: "按项目分组",
+    expand: "显示此项目的运行",
+    collapse: "隐藏此项目的运行",
+    needsYou: "{{count}} 项需要你处理",
+    waiting: "{{count}} 项等待中",
+    running: "{{count}} 项运行中",
+    failed: "{{count}} 项失败",
   },
   sortLabel: { playbooks: "排序 playbook：{{current}}", runs: "排序运行：{{current}}" },
   playbookSort: {
