@@ -89,9 +89,11 @@ export function StartForm(props: {
   const [priority, setPriority] = useState(() => draftOf(defaultPriority));
   const [priorityHint, setPriorityHint] = useState(false);
   const current = props.target === "current";
+  /** A manager.mode: none playbook has no agent to choose: the plugin drives it, in this workspace for the "current" target. */
+  const managerless = playbook.managerMode === "none";
   /** The current agent: the most recent agent of the workspace that manages no active run. */
-  const manager = current ? agents.data?.agents.find((agent) => !agent.managing) ?? null : null;
-  const blocked = current && (agents.isLoading || manager === null);
+  const manager = current && !managerless ? agents.data?.agents.find((agent) => !agent.managing) ?? null : null;
+  const blocked = current && !managerless && (agents.isLoading || manager === null);
   /** Descriptions the user opened with the (i) icon: shown inline under the row, until toggled again. */
   const [info, setInfo] = useState<Set<string>>(() => new Set());
   const toggleInfo = (name: string) =>
@@ -126,7 +128,7 @@ export function StartForm(props: {
         playbook: playbook.id,
         inputs,
         force,
-        sameWorkspace: props.target === "agent",
+        sameWorkspace: props.target === "agent" || (current && managerless),
         ...(props.target === "workspace" && sanitizeWorkspaceName(workspaceName) ? { workspaceName: sanitizeWorkspaceName(workspaceName)! } : {}),
         ...(agentId ? { agentId } : {}),
         ...(showPriority && chosenPriority(priority.value, playbook) !== undefined ? { priority: chosenPriority(priority.value, playbook)! } : {}),
@@ -172,11 +174,13 @@ export function StartForm(props: {
             />
           </View>
         ) : null}
-        <Text style={{ color: current && !agents.isLoading && !manager ? semanticColor(theme, "waiting") : theme.colors.foregroundMuted, fontSize: 12 }}>
+        <Text style={{ color: current && !managerless && !agents.isLoading && !manager ? semanticColor(theme, "waiting") : theme.colors.foregroundMuted, fontSize: 12 }}>
           {props.target === "workspace"
             ? t("form.newWorkspaceNote")
             : props.target === "agent"
               ? t("form.newAgentNote")
+              : managerless
+              ? t("form.managerlessNote")
               : agents.isLoading
               ? t("form.findingAgent")
               : manager
