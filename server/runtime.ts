@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { scriptLaunch } from "./script-launch";
+import { runInWorkspace, workspaceScriptFile } from "./workspace-exec";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -365,6 +366,8 @@ interface Admission {
   gapWait: boolean;
   /** ms since epoch the last check ended; 0 before the first. */
   endedAt: number;
+  /** True once the `where: workspace` fallback was recorded for this admission. */
+  noted?: boolean;
   child: ChildProcess | null;
   /** The poll timer, or the wake-up waiting out the gap. */
   next: ReturnType<typeof setTimeout> | null;
@@ -378,6 +381,8 @@ interface ScriptLive {
   trigger: string | null;
   /** Latest output of the running check (stdout and stderr, in arrival order), bounded by SCRIPT_OUTPUT_MAX. */
   tail: string;
+  /** True once the `where: workspace` fallback was recorded for this attempt. */
+  noted?: boolean;
   /** Ended checks, oldest first. */
   checks: ScriptOutput["checks"];
 }
@@ -4143,6 +4148,8 @@ export class Runtime {
     this.scripts.set(attemptId, slot);
     let stdout = "";
     let stderr = "";
+    /** The `where: workspace` fallback line, kept out of stdout (the script's result is read from it); shown in the check's tail. */
+    let note = "";
     let settled = false;
     const live = this.scriptLive.get(attemptId) ?? { runningSince: null, trigger: null, tail: "", checks: [] };
     this.scriptLive.set(attemptId, live);
@@ -4164,7 +4171,7 @@ export class Runtime {
         endedAt: nowIso(),
         outcome: typeof result === "string" ? result : result.outcome,
         exitCode: exit.code,
-        tail: tailOf([stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n")),
+        tail: tailOf([note, stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n")),
         trigger,
       });
       if (live.checks.length > SCRIPT_CHECKS_KEPT) live.checks.splice(0, live.checks.length - SCRIPT_CHECKS_KEPT);
@@ -4172,15 +4179,20 @@ export class Runtime {
       live.trigger = null;
       live.tail = "";
       if (waker) waker.endedAt = Date.now();
-      this.onCheckEnded(runId, stepId, attemptId, result, tailOf([stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n")), result === "not_yet" && step.dependencyWait ? dependencyBlockers(stdout) : null).catch((error: unknown) => console.error(`[playbooks] script check of "${stepId}" failed:`, error));
+      this.onCheckEnded(runId, stepId, attemptId, result, tailOf([note, stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n")), result === "not_yet" && step.dependencyWait ? dependencyBlockers(stdout) : null).catch((error: unknown) => console.error(`[playbooks] script check of "${stepId}" failed:`, error));
     };
     try {
       // An isolated run's scripts run in its worktree; one the worktree's commit lacks (uncommitted in the workspace) runs from the workspace.
       // After refresh_scripts, the run's own copy of origin/<branch>'s scripts comes first.
       const refreshed = run.scripts ? path.join(run.scripts.dir, step.script!) : null;
       const inWorktree = run.worktree ? path.join(run.worktree.path, step.script!) : null;
-      const scriptFile = path.isAbsolute(step.script!) ? step.script!
-        : refreshed && existsSync(refreshed) ? refreshed : inWorktree && existsSync(inWorktree) ? inWorktree : path.join(run.workspaceDir, step.script!);
+      // `where: workspace`: only the run's worktree or workspace (the daemon's copies are not in the sandbox).
+      const resolved = step.where === "workspace"
+        ? workspaceScriptFile(step.script!, { worktree: run.worktree?.path ?? null, workspace: run.workspaceDir }, existsSync)
+        : { file: path.isAbsolute(step.script!) ? step.script!
+          : refreshed && existsSync(refreshed) ? refreshed : inWorktree && existsSync(inWorktree) ? inWorktree : path.join(run.workspaceDir, step.script!) };
+      if ("error" in resolved) return done({ code: null, signal: null }, resolved.error);
+      const scriptFile = resolved.file;
       if (!existsSync(scriptFile)) {
         // Fail fast with where it looked, instead of a bare ENOENT: a checkout behind origin is the usual cause.
         const dir = engine.workDir(run);
@@ -4189,11 +4201,17 @@ export class Runtime {
         return;
       }
       const launch = scriptLaunch(scriptFile, { platform: process.platform, interpreter: step.interpreter, env: process.env, exists: existsSync });
-      const child = spawn(launch.command, launch.args, {
+      const { child, fallback } = runInWorkspace(step.where, launch.command, launch.args, {
         cwd: engine.workDir(run),
         env: scriptEnv(run, stepId, attempt, this.scriptFeedback.get(attemptId) ?? null),
         stdio: ["ignore", "pipe", "pipe"],
       });
+      // Once per attempt, in the step's own output (its checks' tails and the live tail), not only in the log.
+      if (fallback && !live.noted) {
+        live.noted = true;
+        note = `[playbooks] ${fallback}`;
+        live.tail = tailOf(`${note}\n${live.tail}`);
+      }
       slot.child = child;
       child.stdout!.on("data", (chunk: Buffer) => {
         stdout = tailOf(stdout + chunk.toString());
@@ -4452,6 +4470,8 @@ export class Runtime {
     status.nextCheckAt = null;
     let stdout = "";
     let stderr = "";
+    /** The `where: workspace` fallback line; shown in the check's output, not parsed as the script's result. */
+    let note = "";
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const finish = (outcome: ReturnType<typeof readAdmission>) => {
@@ -4461,7 +4481,7 @@ export class Runtime {
       admission.child = null;
       // Dropped (the queue emptied, the pipeline ended): whoever dropped it owns the slot now.
       if (this.admissions.get(key) !== admission) return;
-      const output = tailOf([stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n"));
+      const output = tailOf([note, stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n"));
       this.onAdmissionChecked(key, admission, sent, outcome, output).catch((error: unknown) => console.error(`[playbooks] admission check of "${stage.id}" in ${admission.pipelineId} failed:`, errorText(error)));
     };
     try {
@@ -4476,7 +4496,7 @@ export class Runtime {
       if (!existsSync(pipeline.workspaceDir)) return finish({ kind: "failed", message: `the pipeline's workspace ${pipeline.workspaceDir} does not exist` });
       if (!existsSync(file)) return finish({ kind: "failed", message: `${stage.admit.script} not found in the pipeline's workspace ${pipeline.workspaceDir}` });
       const launch = scriptLaunch(file, { platform: process.platform, env: process.env, exists: existsSync });
-      const child = spawn(launch.command, launch.args, {
+      const { child, fallback } = runInWorkspace(stage.admit.where, launch.command, launch.args, {
         cwd: pipeline.workspaceDir,
         env: {
           ...process.env,
@@ -4494,6 +4514,12 @@ export class Runtime {
         stdio: ["ignore", "pipe", "pipe"],
       });
       admission.child = child;
+      // Once per admission, in the check's output.
+      if (fallback && !admission.noted) {
+        admission.noted = true;
+        note = `[playbooks] ${fallback}`;
+        status.tail = tailOf(`${note}\n${status.tail}`);
+      }
       const limit = this.options.admissionTimeoutMs ?? ADMISSION_TIMEOUT_MS;
       timer = setTimeout(() => {
         child.kill("SIGTERM");

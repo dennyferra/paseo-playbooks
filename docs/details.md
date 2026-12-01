@@ -172,6 +172,13 @@ While it exits 75 ("not yet") the step and its run show as waiting (teal, with t
 counts as not running for the step limit and is never reported slow. The script names the blockers on each check, as the last stdout
 lines: `blocked_on: pr:67`, `blocked_on: run:run_6b4d20`; a listed run that ends triggers a check at once.
 
+**Where a script runs.** Script steps, a stage's admit script and their polls run **on the daemon**, even in a sandbox
+(kubernetes-sandbox) workspace: only agents and terminals run in the pod. `script: { run: x.sh, where: workspace }` (and
+`queue: { admit: { script, poll, where: workspace } }`) asks for the workspace's execution environment and only accepts a script of the
+run's worktree or workspace (never the refreshed run-scripts copy or a global folder). Paseo offers no way yet to run a process there
+(no workspace exec primitive), so it still runs on the daemon, and the check's output says so once per attempt. Default
+`where: daemon`. See `docs/adrs/2026-12-01-script-where.md`.
+
 A script step can also wake on events: `script: { run: check.sh, poll: 10m, wake_on: [{ types: [job.advanced, job.settled],
 filter: { playbook: other_pipeline, stage: production } }] }` runs a check at once when a matching event is emitted
 (`types` take globs; `filter` matches payload fields by equality), and `poll` stays as the safety net (required). Events

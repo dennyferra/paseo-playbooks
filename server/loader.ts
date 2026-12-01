@@ -25,7 +25,7 @@ import type {
   VarValue,
   When,
 } from "../shared/types";
-import { AgentSettingsSchema, type AgentTarget, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_MANAGER_COMPACT, DEFAULT_MANAGER_MODE, DEFAULT_MANAGER_NUDGE, DEFAULT_PERMISSION_POLICY, DEFAULT_WARDEN, WARDEN_ACTIONS, type WardenConfig, type WardenPrConfig, type ManagerNudge, ManagerCompactSchema, ManagerModeSchema, type ManagerMode, type Isolation, type WakeOn, VarTypeSchema, VarValueSchema } from "../shared/types";
+import { AgentSettingsSchema, type AgentTarget, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_MANAGER_COMPACT, DEFAULT_MANAGER_MODE, DEFAULT_MANAGER_NUDGE, DEFAULT_PERMISSION_POLICY, DEFAULT_WARDEN, WARDEN_ACTIONS, type WardenConfig, type WardenPrConfig, type ManagerNudge, ManagerCompactSchema, ManagerModeSchema, type ManagerMode, type Isolation, type WakeOn, ScriptWhereSchema, type ScriptWhere, VarTypeSchema, VarValueSchema } from "../shared/types";
 import { BusError, checkTypes, FilterValueSchema } from "./bus";
 import { JOB_TYPES } from "./job-events";
 import { OVERSIGHT_TYPES } from "./oversight-events";
@@ -246,6 +246,8 @@ const RawScriptStepSchema = z
     interpreter: z.string().min(1).optional(),
     /** Marks the step as a wait for other PRs or runs: while the script exits "not yet", the step is "waiting" (not running work) and the script names its blockers (ADR 2026-12-01-dependency-wait). Needs `poll`. */
     wait: z.object({ kind: z.literal("dependency") }).strict().optional(),
+    /** Where the script and its polls run: `daemon` (default) or `workspace` (the run's execution environment, e.g. a sandbox pod). `workspace` runs only scripts of the run's worktree or workspace (ADR 2026-12-01-script-where). */
+    where: ScriptWhereSchema.optional(),
   })
   .strict();
 
@@ -400,6 +402,8 @@ const RawStepSchema = z.object({
             poll: z.string().optional(),
             /** Events that run a check at once; a job queued at this stage always does. */
             wake_on: RawWakeOnSchema.optional(),
+            /** Where the script runs: `daemon` (default) or `workspace` (as `script.where`). */
+            where: ScriptWhereSchema.optional(),
           })
           .strict()
           .optional(),
@@ -435,6 +439,8 @@ const RawStepSchema = z.object({
     poll: z.unknown().optional(),
     /** Only on a script step (inside `script:`); read here to refuse it flat. */
     wake_on: z.unknown().optional(),
+    /** Only in a script block (`script:` or `queue.admit:`); read here to refuse it flat. */
+    where: z.unknown().optional(),
     /** Moved under `queue:`; read only to refuse it. */
     admit: z.unknown().optional(),
     /** Only on after-tasks; read here to refuse it on a step. */
@@ -1801,6 +1807,15 @@ async function checkScript(root: string, name: string): Promise<{ name: string }
   return { name };
 }
 
+/**
+ * `where: workspace` runs only scripts that live in the run's worktree or workspace (ADR 2026-12-01-script-where): the
+ * daemon's own copies (a refreshed run-scripts dir, a global playbooks folder at an absolute path) are not in the sandbox.
+ */
+function workspaceScriptRefusal(relDir: string): string | null {
+  if (path.isAbsolute(relDir)) return "`workspace` needs a script of the project's own playbooks folder; this one is a global playbook folder on the daemon (use `daemon`)";
+  return null;
+}
+
 /** One playbook folder: its files, defaults, roles, and a cached loader for sub-playbooks. */
 interface Folder {
   root: string;
@@ -2298,13 +2313,20 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     let wakeOn: WakeOn | undefined;
     let interpreter: string | undefined;
     let dependencyWait = false;
+    let scriptWhere: ScriptWhere | undefined;
     if (rawStep.wake_on !== undefined) err(`${where}: \`wake_on\` only applies to a script step (under \`script:\`)`);
+    if (rawStep.where !== undefined) err(`${where}: \`where\` only applies in a script block: write \`script: { run: x.sh, where: workspace }\` (or \`queue: { admit: { script: x.sh, poll: 10m, where: workspace } }\`)`);
     if (rawStep.admit !== undefined) err(`${where}: \`admit\` goes under \`queue:\` on a stage of a singleton: write \`queue: { admit: { script: x.sh, poll: 10m } }\``);
     if (scriptStep) {
       const checked = await checkScript(root, scriptStep.run);
       if ("error" in checked) err(`${where}: script.run: ${checked.error}`);
       else script = `${folder.relDir}/scripts/${checked.name}`;
       interpreter = scriptStep.interpreter;
+      if (scriptStep.where === "workspace") {
+        const refusal = workspaceScriptRefusal(folder.relDir);
+        if (refusal) err(`${where}: script.where: ${refusal}`);
+      }
+      if (scriptStep.where) scriptWhere = scriptStep.where;
       if (scriptStep.wait) {
         dependencyWait = true;
         if (scriptStep.poll === undefined) err(`${where}: script.wait needs \`poll\`: a dependency wait is a script that says "not yet" (exit 75) until its blockers are done (write \`script: { run: ${scriptStep.run}, poll: 1m, wait: { kind: dependency } }\`)`);
@@ -2475,6 +2497,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (gateDecider) step.decider = gateDecider;
     if (script !== undefined) step.script = script;
     if (pollMs !== undefined) step.pollMs = pollMs;
+    if (scriptWhere) step.where = scriptWhere;
     if (interpreter !== undefined) step.interpreter = interpreter;
     if (wakeOn && wakeOn.length > 0) step.wakeOn = wakeOn;
     if (dependencyWait) step.dependencyWait = true;
@@ -2624,7 +2647,11 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
         if (rawAdmit.poll === undefined) err(`${where} needs \`poll\`: events are a hint, the poll is the safety net (write \`queue: { admit: { script: ${rawAdmit.script}, poll: 10m } }\`)`);
         else if (pollMs === null) err(`${where}.poll: expected a duration such as 30s or 10m`);
         const wakeOn = rawAdmit.wake_on ? checkWakeOn(rawAdmit.wake_on, `${where}.wake_on`, err) : [];
-        if (!("error" in checked) && pollMs !== null) admit = { script: `${folder.relDir}/scripts/${checked.name}`, pollMs, wakeOn };
+        if (rawAdmit.where === "workspace") {
+          const refusal = workspaceScriptRefusal(folder.relDir);
+          if (refusal) err(`${where}.where: ${refusal}`);
+        }
+        if (!("error" in checked) && pollMs !== null) admit = { script: `${folder.relDir}/scripts/${checked.name}`, pollMs, wakeOn, ...(rawAdmit.where ? { where: rawAdmit.where } : {}) };
       }
       // The effects of the stage's `settle` steps: one meaning per outcome across the stage.
       const effects: Stage["effects"] = {};
