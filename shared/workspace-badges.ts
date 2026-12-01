@@ -79,6 +79,8 @@ const StateBadgeSchema = z.object({
   tone: BadgeToneSchema,
   /** A Lucide icon name. */
   icon: z.string(),
+  /** The role deciding an open gate of the run (not a human: the row stays "running"), else absent. */
+  role: z.string().optional(),
 });
 
 type RunBadge = z.infer<typeof RunBadgeSchema>;
@@ -141,7 +143,9 @@ export function stateBadge(run: BadgeRun): StateBadge | null {
   const state = stateOf(run);
   if (state === "done" || state === "failed" || state === "canceled") return null;
   if (state === "waiting" && run.gates.some(waitsForHuman)) return null;
-  return STATE_BADGES[state === "held" ? "paused" : state];
+  const badge = STATE_BADGES[state === "held" ? "paused" : state];
+  const role = state === "running" ? run.gates.find((gate) => gate.status === "pending" && !waitsForHuman(gate) && gate.decider?.by === "role")?.decider?.role : undefined;
+  return role ? { ...badge, role } : badge;
 }
 
 export function runBadge(run: BadgeRun): RunBadge {
