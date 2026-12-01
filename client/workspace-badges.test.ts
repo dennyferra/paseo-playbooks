@@ -197,7 +197,7 @@ describe("row colour (one semantic state for every badge, not the dot)", () => {
     expect(rowTone(summary({ status: "canceled" }))).toBeNull();
   });
   it("covers every run state", () => {
-    expect(Object.keys(STATE_ROW_TONES).sort()).toEqual(["canceled", "done", "failed", "held", "paused", "ready", "running", "waiting"]);
+    expect(Object.keys(STATE_ROW_TONES).sort()).toEqual(["canceled", "dependency", "done", "failed", "held", "paused", "ready", "running", "waiting"]);
   });
   it("is orange for an open gate on the workspace even when another run is the chosen one", () => {
     const gated = summary({ id: "gated", gates: [gate] as never, updatedAt: new Date(NOW - 3_600_000).toISOString() });

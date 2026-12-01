@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Run } from "../shared/types";
 import { dotGroups, MAX_TABS, RUN_TONES, runTone, splitTabs } from "./run-tabs";
-import { SEMANTIC_DARK, semanticColor } from "./semantic-colors";
+import { SEMANTIC_DARK, SEMANTIC_LIGHT, semanticColor } from "./semantic-colors";
 import type { Theme } from "./theme";
 
 const NOW = Date.parse("2026-11-06T12:00:00Z");
@@ -67,8 +67,15 @@ describe("paused tone", () => {
     expect(semanticColor(darkTheme, "paused")).toBe(SEMANTIC_DARK.paused.color);
     expect(semanticColor(darkTheme, "paused")).not.toBe(semanticColor(darkTheme, "running"));
   });
-  it("sorts paused after running and before failed", () => {
-    expect(RUN_TONES.indexOf("paused")).toBe(RUN_TONES.indexOf("running") + 1);
+  it("draws a dependency wait in a colour of its own, in both themes", () => {
+    for (const tone of ["running", "waiting", "done", "failed", "paused"] as const) {
+      expect(semanticColor(darkTheme, "dependency")).not.toBe(semanticColor(darkTheme, tone));
+    }
+    expect(SEMANTIC_LIGHT.dependency.color).not.toBe(SEMANTIC_LIGHT.done.color);
+  });
+  it("sorts a dependency wait after running, paused after it, and before failed", () => {
+    expect(RUN_TONES.indexOf("dependency")).toBe(RUN_TONES.indexOf("running") + 1);
+    expect(RUN_TONES.indexOf("paused")).toBe(RUN_TONES.indexOf("dependency") + 1);
     expect(RUN_TONES.indexOf("paused")).toBeLessThan(RUN_TONES.indexOf("failed"));
   });
 });

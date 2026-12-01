@@ -89,6 +89,7 @@ export const detailEn = {
     title_other: "This playbook can't run · {{count}} problems",
   },
   tone: {
+    dependency: "waiting on other PRs or runs",
     paused: "paused or on hold",
     waiting: "waiting for a decision",
     running: "running",
@@ -360,6 +361,7 @@ export const detailFr = {
     title_other: "Ce playbook ne peut pas s'exécuter · {{count}} problèmes",
   },
   tone: {
+    dependency: "en attente d'autres PR ou runs",
     paused: "en pause ou en attente",
     waiting: "en attente d'une décision",
     running: "en cours",
@@ -629,6 +631,7 @@ export const detailZh = {
     title_other: "此 playbook 无法运行 · {{count}} 个问题",
   },
   tone: {
+    dependency: "等待其他 PR 或运行",
     paused: "已暂停或暂缓",
     waiting: "等待决定",
     running: "正在进行",

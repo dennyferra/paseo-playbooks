@@ -25,6 +25,8 @@ export interface SlowStepView {
   status: string;
   startedAt: string | null;
   endedAt: string | null;
+  /** In a dependency wait (ADR 2026-12-01-dependency-wait): waiting on other PRs or runs is not slowness, so it never warns. */
+  dependencyWait?: boolean;
 }
 
 /** What the warning needs of a run: a full run or a summary reduces to this. */
@@ -56,7 +58,9 @@ export function stepTiming(step: RunStep): { startedAt: string | null; endedAt: 
 export function slowView(run: Run | RunSummary): SlowRunView {
   const steps: Record<string, SlowStepView> = {};
   for (const [id, step] of Object.entries(run.steps)) {
-    steps[id] = "attempts" in step ? { status: step.status, ...stepTiming(step) } : { status: step.status, startedAt: step.startedAt, endedAt: step.endedAt };
+    steps[id] = "attempts" in step
+      ? { status: step.status, ...stepTiming(step), dependencyWait: step.status === "running" && step.attempts.at(-1)?.dependencyWait != null }
+      : { status: step.status, startedAt: step.startedAt, endedAt: step.endedAt, dependencyWait: step.dependencyWait };
   }
   return { id: run.id, playbook: { id: run.playbook.id, slowWarning: run.playbook.slowWarning }, steps };
 }
@@ -70,6 +74,7 @@ function ms(iso: string | null): number | null {
 /** How long a step took or has taken so far; null when it has not started. */
 export function elapsedMs(step: SlowStepView, now: number): number | null {
   const start = ms(step.startedAt);
+  if (step.dependencyWait) return null;
   if (start === null || step.status === "pending" || step.status === "ready" || step.status === "skipped") return null;
   const end = ms(step.endedAt) ?? now;
   return Math.max(0, end - start);

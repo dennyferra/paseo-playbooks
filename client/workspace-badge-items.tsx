@@ -15,7 +15,7 @@ const ICON = "Workflow";
 /**
  * A badge drawn by the plugin with the host badge's layout and values (read in Paseo 0.17's web UI):
  * a row, the icon and the label 3 apart, shrinking and ellipsized rather than wrapping, icon 12, text
- * 12/16. Used where the host's badge cannot: for violet, which the host has no tone for, and for the
+ * 12/16. Used where the host's badge cannot: for violet and teal, which the host has no tone for, and for the
  * leading "·", which the host draws between its own meta items but not before a plugin's. A row with a
  * semantic state (`rowTone`) draws every badge (icon and text) in that state's fixed colour; without one the
  * badge's tone uses the theme's colours. The dot is always the muted grey, like the host's own separators.
@@ -25,6 +25,7 @@ function PluginBadge(props: { theme: Theme; tone: BadgeTone; rowTone: SemanticTo
   const color =
     props.rowTone ? semanticColor(theme, props.rowTone)
     : tone === "violet" ? semanticColor(theme, "paused")
+    : tone === "teal" ? semanticColor(theme, "dependency")
     : tone === "success" ? theme.colors.statusSuccess
     : tone === "warning" ? theme.colors.statusWarning
     : tone === "danger" ? theme.colors.statusDanger
@@ -54,7 +55,7 @@ function PluginBadge(props: { theme: Theme; tone: BadgeTone; rowTone: SemanticTo
 
 /** The host's badge when nothing needs a custom render (no row colour, no violet, no leading dot), else the plugin's own. */
 function Badge(props: { theme: Theme; tone: BadgeTone; rowTone: SemanticTone | null; icon: string; label: string; accessibilityLabel: string; dot: boolean }) {
-  if (props.rowTone || props.tone === "violet" || props.dot) return <PluginBadge {...props} />;
+  if (props.rowTone || props.tone === "violet" || props.tone === "teal" || props.dot) return <PluginBadge {...props} />;
   return <WorkspaceRowBadge icon={props.icon} tone={props.tone} label={props.label} accessibilityLabel={props.accessibilityLabel} />;
 }
 
@@ -92,7 +93,7 @@ function StateBadgeItem(props: PluginWorkspaceRowBadgeItemProps & { store: Badge
   const hostItem = useHostItemBefore(props.workspaceId);
   const dot = useLeadingDot(props.store, props.workspaceId, "playbook-state", state !== null) && hostItem;
   if (!badges || !state) return null;
-  const label = state.role ?? t(`shell.badge.stateWord.${state.kind}`);
+  const label = state.role ?? (state.detail ? t("shell.badge.waitingOn", { blockers: state.detail }) : t(`shell.badge.stateWord.${state.kind}`));
   const accessibilityLabel = t("shell.badge.runLabel", { playbook: badges.run.playbook, state: t(`shell.badge.stateFull.${badges.run.state}`), done: badges.run.done, total: badges.run.total });
   return <Badge theme={props.theme} tone={state.tone} rowTone={badges.rowTone} icon={state.icon} label={label} accessibilityLabel={accessibilityLabel} dot={dot} />;
 }

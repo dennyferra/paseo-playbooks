@@ -12,8 +12,8 @@ type PaseoApi = PluginHandlerContext["paseo"];
 import type { AdmissionStatus, RunPriorityView, ScriptOutput, UsageReading } from "../shared/types";
 import type { DismissedFinding, GateWaitCondition } from "../shared/types";
 import { dismissRefusal, findingSignature, normalizeFindingFile, normalizeFindingText, normalizePr } from "./findings";
-import type { AgentSettings, AgentTarget, Attempt, FanoutChild as FanoutChildState, PoolPass as PoolPassState, Gate, Job, Playbook, Run, RunDefinition, RunWorktree, Step, VarValue, WardenFinding } from "../shared/types";
-import { addUsage, isUnavailableHold, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_PERMISSION_POLICY, workspaceKeptUntil } from "../shared/types";
+import type { AgentSettings, AgentTarget, Attempt, DependencyBlocker, FanoutChild as FanoutChildState, PoolPass as PoolPassState, Gate, Job, Playbook, Run, RunDefinition, RunWorktree, Step, VarValue, WardenFinding } from "../shared/types";
+import { addUsage, DependencyBlockerSchema, isUnavailableHold, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_PERMISSION_POLICY, workspaceKeptUntil } from "../shared/types";
 import { UsageLedger } from "./usage-ledger";
 import { type UsageRow, UsageLogWriter, USAGE_DIR } from "./usage-log";
 import { analyze, LOW_CONFIDENCE_MS, LOW_CONFIDENCE_STEPS, type Analytics } from "../shared/analytics";
@@ -286,6 +286,33 @@ export function scriptResult(
   const tail = stderr.trimEnd().split("\n").at(-1)?.trim();
   return { outcome: "failure", summary: summary ?? `${step.script}: ${why}${tail ? `: ${tail}` : ""}`, outputs: {} };
 }
+
+/**
+ * The blockers a "not yet" check of a dependency wait reports (ADR 2026-12-01-dependency-wait): the `waiting_on` array of the JSON object on the
+ * last stdout line, each `{ "kind": "pr" | "run", "ref": "...", "label"?: "..." }`. Anything else (no line, bad JSON, an entry of another shape)
+ * gives no blocker for that entry; the step still waits.
+ */
+export function dependencyBlockers(stdout: string): DependencyBlocker[] {
+  const lastLine = stdout.trimEnd().split("\n").at(-1)?.trim() ?? "";
+  if (!lastLine.startsWith("{")) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(lastLine);
+  } catch {
+    return [];
+  }
+  const list = parsed && typeof parsed === "object" ? (parsed as { waiting_on?: unknown }).waiting_on : undefined;
+  if (!Array.isArray(list)) return [];
+  const blockers: DependencyBlocker[] = [];
+  for (const entry of list) {
+    const checked = DependencyBlockerSchema.safeParse(entry);
+    if (checked.success && !blockers.some((known) => known.kind === checked.data.kind && known.ref === checked.data.ref)) blockers.push(checked.data);
+  }
+  return blockers.slice(0, MAX_BLOCKERS);
+}
+
+/** Blockers kept per check: a wait on more than this many PRs or runs shows the first ones. */
+const MAX_BLOCKERS = 20;
 
 /** Environment of a script check: the step's inputs as PLAYBOOK_INPUT_<NAME>, never pasted into a command line. */
 function scriptEnv(run: Run, stepId: string, attempt: Run["steps"][string]["attempts"][number], feedback: string | null): NodeJS.ProcessEnv {
@@ -567,6 +594,7 @@ export class Runtime {
     // Capacity freed (a run ends or is archived, a step ends): held and paused runs are looked at again at once, not at the next 15 s timer.
     store.onChange((before, after) => {
       const running = (run: Run) => Object.values(run.steps).filter((state) => state.status === "running").length;
+      if (isActive(before) && !isActive(after)) this.wakeDependents(after.id);
       if ((isActive(before) && !isActive(after)) || (!before.archivedAt && after.archivedAt) || running(after) < running(before) || before.priorityOverride !== after.priorityOverride) this.kickLimits();
     });
     // Script steps with `wake_on` (script-wake.ts logic below): an internal listener, not an agent subscription.
@@ -4143,7 +4171,7 @@ export class Runtime {
       live.trigger = null;
       live.tail = "";
       if (waker) waker.endedAt = Date.now();
-      this.onCheckEnded(runId, stepId, attemptId, result, tailOf([stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n"))).catch((error: unknown) => console.error(`[playbooks] script check of "${stepId}" failed:`, error));
+      this.onCheckEnded(runId, stepId, attemptId, result, tailOf([stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n")), result === "not_yet" && step.dependencyWait ? dependencyBlockers(stdout) : null).catch((error: unknown) => console.error(`[playbooks] script check of "${stepId}" failed:`, error));
     };
     try {
       // An isolated run's scripts run in its worktree; one the worktree's commit lacks (uncommitted in the workspace) runs from the workspace.
@@ -4187,6 +4215,7 @@ export class Runtime {
     attemptId: string,
     result: ReturnType<typeof scriptResult>,
     output: string,
+    blockers: DependencyBlocker[] | null = null,
   ): Promise<void> {
     const run = this.store.get(runId);
     if (!run) return this.stopScript(attemptId);
@@ -4198,6 +4227,9 @@ export class Runtime {
       attempt.checks += 1;
       attempt.nextCheckAt = nextAt;
       attempt.lastMessage = output || null;
+      // A "not yet" of a dependency wait: the step now shows as waiting, on what the script reported. Any other result ends the wait.
+      const at = nowIso();
+      attempt.dependencyWait = blockers ? { since: attempt.dependencyWait?.since ?? at, checkedAt: at, blockers } : null;
       return true;
     });
     if (!current) return this.stopScript(attemptId);
@@ -4231,6 +4263,7 @@ export class Runtime {
       const attempt = run.steps[stepId]?.attempts.at(-1);
       if (attempt?.agentId !== attemptId || run.steps[stepId]!.status !== "running") return;
       attempt.nextCheckAt = null;
+      attempt.dependencyWait = null;
       // A bad outcome or outputs line is the script's failure, not a reason to hang or to throw.
       engine.recordAutomaticReport(run, attemptId, result, nowIso());
       engine.endTurn(run, attemptId, { turnEnd, lastMessage: attempt.lastMessage, now: nowIso() });
@@ -4305,6 +4338,21 @@ export class Runtime {
       }
       if (waker.busy) waker.dirty ??= event.type;
       else if (!waker.gapWait) void this.scheduleWake(attemptId, waker, event.type).catch((error: unknown) => console.error(`[playbooks] could not wake "${waker.stepId}":`, errorText(error)));
+    }
+  }
+
+  /** A run ended: the dependency waits that named it as a blocker check again now, instead of at their next poll (ADR 2026-12-01-dependency-wait). */
+  private wakeDependents(endedRunId: string): void {
+    for (const run of this.store.list()) {
+      for (const [stepId, state] of Object.entries(run.steps)) {
+        const attempt = state.attempts.at(-1);
+        if (state.status !== "running" || !attempt?.dependencyWait?.blockers.some((blocker) => blocker.kind === "run" && blocker.ref === endedRunId)) continue;
+        const slot = this.scripts.get(attempt.agentId ?? "");
+        if (!slot || slot.child) continue;
+        if (slot.next) clearTimeout(slot.next);
+        slot.next = null;
+        this.runCheck(run.id, stepId, attempt.agentId!, `event:run.ended`);
+      }
     }
   }
 

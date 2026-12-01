@@ -619,6 +619,7 @@ export function startAttempt(
     timeoutMs: timeout.timeoutMs ?? null,
     checks: 0,
     nextCheckAt: null,
+    dependencyWait: null,
     job: null,
     noRetry: false,
     tier: step.agent?.tier ?? null,
