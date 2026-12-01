@@ -118,11 +118,10 @@ describe("workspace.archive_after (default 6h)", () => {
     expect(kept(store).join()).toContain("uncommitted changes");
   });
 
-  it("keeps a workspace with unpushed commits, and says why", async () => {
-    const { archived, sweep, store } = await setup({ work: "unpushed" });
+  it("archives a workspace with unpushed commits", async () => {
+    const { archived, sweep } = await setup({ work: "unpushed" });
     await sweep(7);
-    expect(archived).toEqual([]);
-    expect(kept(store).join()).toContain("not pushed");
+    expect(archived).toEqual(["ws"]);
   });
 
   it("keeps a workspace another run is still active in", async () => {
@@ -155,13 +154,15 @@ describe("archiving the run archives its workspace by default", () => {
     expect(result.workspaceArchived).toEqual({ archived: true, reason: "archived" });
   });
 
-  it("keeps a workspace with uncommitted changes or unpushed commits", async () => {
-    for (const work of ["uncommitted", "unpushed"] as const) {
-      const { runtime, archived } = await setup({ work });
-      const result = await runtime.archiveRunByAgent("run_x", false);
-      expect(archived).toEqual([]);
-      expect(result.workspaceArchived?.archived).toBe(false);
-    }
+  it("keeps a workspace with uncommitted changes, archives one with unpushed commits", async () => {
+    const dirty = await setup({ work: "uncommitted" });
+    const refused = await dirty.runtime.archiveRunByAgent("run_x", false);
+    expect(dirty.archived).toEqual([]);
+    expect(refused.workspaceArchived?.archived).toBe(false);
+    const unpushed = await setup({ work: "unpushed" });
+    const done = await unpushed.runtime.archiveRunByAgent("run_x", false);
+    expect(unpushed.archived).toEqual(["ws"]);
+    expect(done.workspaceArchived?.archived).toBe(true);
   });
 
   it("keeps it for an active sibling run, and with archive_with_run: false", async () => {

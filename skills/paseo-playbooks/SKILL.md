@@ -84,7 +84,7 @@ sidekick:
 `sidekick.subagents.archive_workspace` / `archive_after`: a subagent the Sidekick created in its own new hidden worktree
 workspace is archived, with that workspace, `archive_after` (default 10m, at most 24h) after the Sidekick was told it finished,
 only if the workspace is not the project's root checkout, a run's or the Sidekick's own workspace, holds no other agent,
-nothing runs, and there are no uncommitted changes or unpushed commits (otherwise it is kept and the reason logged; the
+nothing runs, and there are no uncommitted changes (unpushed commits do not keep it) (otherwise it is kept and the reason logged; the
 pending archives survive a restart). The Sidekick creates that workspace with `create_workspace` (isolation worktree,
 background true) and never calls `create_agent` without a `workspaceId`.
 
@@ -127,7 +127,7 @@ role:                  # defaults for agent steps, in the shape of a step's `rol
 workspace:             # what happens to the workspace a run created with newWorkspace
   archive: on_end      # never (default) | on_end: archive it when the run completes or is canceled
   keep_failed: true    # keep it when the run failed or lost its manager (default true)
-  archive_with_run: true   # archiving a run also archives the workspace it created, when safe: no uncommitted/unpushed work (default true)
+  archive_with_run: true   # archiving a run also archives the workspace it created, when safe: no uncommitted changes (default true)
   title: "Ship {ticket}"   # title of that workspace, {input} filled from the run's inputs, {input|pr} turns PR URLs into owner/repo#n (default "<playbook title>: <first input>"; an unfilled placeholder keeps the default)
   archive_after: 6h        # archive the workspace of a completed/canceled run this long after it ended; never = off (default 6h)
 auto_archive:          # archive a finished run and its manager, restartable with restart_run (off by default)
@@ -1332,7 +1332,7 @@ steps that completed:
 
 A run whose definition was read from the workspace checkout instead of origin (origin's playbook invalid, missing or unfetchable at start, or at a refresh) carries a warning, "definition read from the workspace checkout because origin/<base> is invalid: <reason>": `warnings` in `get_run`/`list_runs`, `definition.warning`, a `definition_fallback` history entry, the `run.definition_fallback` event (subscribe_events) and a line in the run's details in the panel. It means the run may use an out-of-date definition: fix the playbook on origin, then `refresh_scripts` (ended run) to re-read it.
 
-`archive_run` (`runId`, optional `force`) archives a run that has ended, like the panel's archive button: after `cancel_run` or a finished run, once its job is settled. It hides the run from the panel and from `list_runs` (without `archived: true`); `restart_run` still reopens it. It refuses an active run, and a run whose hand-off job is still open at a pipeline stage or batch unless `force: true`; archiving twice is fine. The run's workspace (and every agent in it) is archived with it by default: `workspace: { archive_with_run }` defaults to `true`, and `workspace: { archive_with_run: false }` (in a playbook or `defaults/main.yaml`) opts out. It is archived only when no other unarchived run uses it, nothing in it runs or waits on a permission, every visible agent in it is a run's, and it has no uncommitted changes and no unpushed commits; the result carries `workspaceArchived` and `workspaceReason`. If the workspace is gone, `restart_run` needs its `workspaceId` (an existing workspace of the same project, no active run) to restart there.
+`archive_run` (`runId`, optional `force`) archives a run that has ended, like the panel's archive button: after `cancel_run` or a finished run, once its job is settled. It hides the run from the panel and from `list_runs` (without `archived: true`); `restart_run` still reopens it. It refuses an active run, and a run whose hand-off job is still open at a pipeline stage or batch unless `force: true`; archiving twice is fine. The run's workspace (and every agent in it) is archived with it by default: `workspace: { archive_with_run }` defaults to `true`, and `workspace: { archive_with_run: false }` (in a playbook or `defaults/main.yaml`) opts out. It is archived only when no other unarchived run uses it, nothing in it runs or waits on a permission, every visible agent in it is a run's, and it has no uncommitted changes (unpushed commits do not keep it: they stay on the branch); the result carries `workspaceArchived` and `workspaceReason`. If the workspace is gone, `restart_run` needs its `workspaceId` (an existing workspace of the same project, no active run) to restart there.
 
 `restart_run` refuses an active run (cancel it first), a step whose needs did not complete,
 and a workspace that is gone or already has another active run (the message names that run and

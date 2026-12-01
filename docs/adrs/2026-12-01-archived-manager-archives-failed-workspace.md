@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Supersedes [failed run workspaces](2026-11-23-auto-archive-failed-run-workspaces.md) for its rule that a
+Accepted, except the unpushed-commits keep: Superseded by [2026-12-01-archive-ignores-unpushed-commits.md](2026-12-01-archive-ignores-unpushed-commits.md). Supersedes [failed run workspaces](2026-11-23-auto-archive-failed-run-workspaces.md) for its rule that a
 restartable failed run's workspace is kept for the whole `keep_failed_workspace` period whatever happens to its manager.
 
 ## Context
