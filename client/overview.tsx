@@ -11,7 +11,7 @@ import { headerPad, HEADER, SUMMARY_LINE, TABS, TAB_ICONS, tabParts } from "./pa
 import { overviewSettings } from "../shared/overview-settings";
 import { canToggleTab, effectiveTab, normalizeOpenTabs, openTab, toggleTab, visibleTabs, PANEL_TABS, type PanelTab } from "../shared/panel-tabs";
 import { DEFAULT_PLAYBOOK_SORT, PLAYBOOK_SORTS, sortPlaybooks, type PlaybookSort } from "../shared/sort";
-import { isActive, isPaused, isPipeline, isTerminal, type Gate, type RunSummary, type StepSummary } from "../shared/types";
+import { blockersText, isActive, isPaused, isPipeline, isTerminal, type Gate, type RunSummary, type StepSummary } from "../shared/types";
 import { slowDetail, slowView } from "../shared/slow";
 import { useSlowSteps } from "./slow";
 import { laneTone } from "./lane-tone";
@@ -219,9 +219,9 @@ function gateKindLabel(t: T, gate: Gate): string {
 
 /**
  * What a run is doing, as a colour: blue working, orange waiting (a decision or a free slot),
- * green done and not opened yet, violet paused, grey done and opened, red failed or canceled.
+ * teal waiting on other PRs or runs, green done and not opened yet, violet paused, grey done and opened, red failed or canceled.
  */
-type Tone = "running" | "waiting" | "paused" | "done" | "seen" | "failed";
+type Tone = "running" | "waiting" | "dependency" | "paused" | "done" | "seen" | "failed";
 
 function toneColor(theme: Theme, tone: Tone): string {
   switch (tone) {
@@ -235,6 +235,8 @@ function toneColor(theme: Theme, tone: Tone): string {
       return semanticColor(theme, "failed");
     case "paused":
       return semanticColor(theme, "paused");
+    case "dependency":
+      return semanticColor(theme, "dependency");
     default:
       return theme.colors.foregroundMuted;
   }
@@ -246,6 +248,8 @@ function toneIcon(tone: Tone): string {
       return "LoaderCircle";
     case "waiting":
       return "CircleDot";
+    case "dependency":
+      return "Link";
     case "paused":
       return "CirclePause";
     case "failed":
@@ -291,6 +295,12 @@ function progress(t: T, locale: string, run: RunSummary): { position: number; ma
   if (gates.length > 0) return { position, marks, tone: "waiting", status: t("cards.status.readyForYou", { steps: gates.map((gate) => stepTitleOf(run.playbook, gate.stepId)).join(", ") }) };
   const named = (status: string) => steps.filter((step) => run.steps[step.id]?.status === status).map(stepTitle);
   const running = named("running");
+  // Only waiting on other PRs or runs: teal, not "working" (ADR 2026-12-01-dependency-wait). A rate hold on top is named after it: the two causes stay apart.
+  if (run.dependencyWait) {
+    const waiting = running.join(", ");
+    const text = t("cards.status.dependencyWait", { blockers: blockersText(run.dependencyWait), steps: waiting });
+    return { position, marks, tone: "dependency", status: run.rateHold ? `${text} · ${holdText(t, locale, run.rateHold)}` : text };
+  }
   // Rate limiting holds only new steps: running ones finish. A human gate (above) is never hidden by a hold.
   if (run.rateHold) return { position, marks, tone: running.length > 0 ? "running" : "paused", status: running.length > 0 ? t("cards.status.workingHold", { steps: running.join(", "), hold: holdText(t, locale, run.rateHold) }) : holdText(t, locale, run.rateHold) };
   if (running.length > 0) return { position, marks, tone: "running", status: t("cards.status.working", { steps: running.join(", ") }) };

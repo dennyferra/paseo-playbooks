@@ -244,6 +244,8 @@ const RawScriptStepSchema = z
     wake_on: RawWakeOnSchema.optional(),
     /** Windows only: the program that runs the script, given its path (`bash`, `python`). Default: by extension, `.sh` through Git for Windows' bash. Ignored elsewhere. */
     interpreter: z.string().min(1).optional(),
+    /** Marks the step as a wait for other PRs or runs: while the script exits "not yet", the step is "waiting" (not running work) and the script names its blockers (ADR 2026-12-01-dependency-wait). Needs `poll`. */
+    wait: z.object({ kind: z.literal("dependency") }).strict().optional(),
   })
   .strict();
 
@@ -2286,6 +2288,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     let pollMs: number | undefined;
     let wakeOn: WakeOn | undefined;
     let interpreter: string | undefined;
+    let dependencyWait = false;
     if (rawStep.wake_on !== undefined) err(`${where}: \`wake_on\` only applies to a script step (under \`script:\`)`);
     if (rawStep.admit !== undefined) err(`${where}: \`admit\` goes under \`queue:\` on a stage of a singleton: write \`queue: { admit: { script: x.sh, poll: 10m } }\``);
     if (scriptStep) {
@@ -2293,6 +2296,10 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
       if ("error" in checked) err(`${where}: script.run: ${checked.error}`);
       else script = `${folder.relDir}/scripts/${checked.name}`;
       interpreter = scriptStep.interpreter;
+      if (scriptStep.wait) {
+        dependencyWait = true;
+        if (scriptStep.poll === undefined) err(`${where}: script.wait needs \`poll\`: a dependency wait is a script that says "not yet" (exit 75) until its blockers are done (write \`script: { run: ${scriptStep.run}, poll: 1m, wait: { kind: dependency } }\`)`);
+      }
       if (scriptStep.poll !== undefined) {
         pollMs = parseDuration(scriptStep.poll) ?? undefined;
         if (pollMs === undefined) err(`${where}: script.poll: expected a duration such as 30s or 1m`);
@@ -2461,6 +2468,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (pollMs !== undefined) step.pollMs = pollMs;
     if (interpreter !== undefined) step.interpreter = interpreter;
     if (wakeOn && wakeOn.length > 0) step.wakeOn = wakeOn;
+    if (dependencyWait) step.dependencyWait = true;
     if (rawStep.settle !== undefined && !isGate && !task) {
       const effects = rawStep.settle.effects ?? {};
       for (const [outcome, effect] of Object.entries(effects)) {

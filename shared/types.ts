@@ -303,6 +303,25 @@ export type When = z.infer<typeof WhenSchema>;
 export const WakeOnSchema = z.array(z.object({ types: z.array(z.string()).min(1), filter: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])) }));
 export type WakeOn = z.infer<typeof WakeOnSchema>;
 
+/**
+ * What a dependency wait waits on (ADR 2026-12-01-dependency-wait): a pull request (`ref`: `67` or `owner/repo#67`) or another run
+ * (`ref`: its id). The script reports them on each poll as `blocked_on: pr:<ref>` lines; `label` is not reported by scripts today.
+ */
+export const DependencyBlockerSchema = z.object({
+  kind: z.enum(["pr", "run"]),
+  ref: z.string().min(1),
+  label: z.string().optional(),
+});
+export type DependencyBlocker = z.infer<typeof DependencyBlockerSchema>;
+
+/** A script attempt in a dependency wait: since when, the blockers its last poll reported (at least one) and when that poll ended. */
+export const DependencyWaitSchema = z.object({
+  since: z.string(),
+  checkedAt: z.string(),
+  blockers: z.array(DependencyBlockerSchema).default([]),
+});
+export type DependencyWait = z.infer<typeof DependencyWaitSchema>;
+
 export const StepSchema = z.object({
   id: z.string(),
   /** Full name (details panel, graph). Unset = stepLabel(id). */
@@ -371,6 +390,8 @@ export const StepSchema = z.object({
   interpreter: z.string().min(1).optional(),
   /** Script steps: events that run a check at once instead of waiting for the next poll (`poll` stays the safety net). */
   wakeOn: WakeOnSchema.optional(),
+  /** Script steps (`script.wait: { kind: dependency }`): while the script says "not yet" the step is a dependency wait, not running work. */
+  dependencyWait: z.boolean().optional(),
   needs: z.array(z.string()),
   prompt: z.string(),
   inputs: z.record(z.string(), InputWiringSchema),
@@ -774,6 +795,8 @@ export const AttemptSchema = z.object({
   checks: z.number().int().min(0).default(0),
   /** Script steps: when the next check runs, while the script says "not yet". */
   nextCheckAt: z.string().nullable().default(null),
+  /** Script steps with `script.wait`: set while the last check said "not yet" (the blockers it reported); null otherwise. */
+  dependencyWait: DependencyWaitSchema.nullable().default(null),
   /** Hand-off steps: the job this attempt handed off, and the singleton run that holds it. */
   job: z.object({ runId: z.string(), jobId: z.string() }).nullable().default(null),
   /** Hand-off steps: the job passed every stage, so a failure here is never retried (its work shipped). */
@@ -1363,6 +1386,41 @@ export type RunPriorityView = z.infer<typeof RunPriorityViewSchema>;
  * and gate buttons from. No history, reports, outputs, attempts, inbox, step prompts or job
  * payloads: those make a run weigh megabytes. A whole run is `runs.list`.
  */
+/** A run that only waits on other PRs or runs: since when and on what (the union of its waiting steps' blockers). */
+export const RunDependencyWaitSchema = z.object({ since: z.string(), blockers: z.array(DependencyBlockerSchema) });
+export type RunDependencyWait = z.infer<typeof RunDependencyWaitSchema>;
+
+/**
+ * The dependency wait of a run, or null (ADR 2026-12-01-dependency-wait): the run is active, not paused, and every running step is a
+ * script step whose last check said "not yet" under `script.wait`, with no ready, queued or reported step, no open gate and no after-task
+ * running. It is derived from run state, so a restart sees the same answer. A run that also has an agent working is just running.
+ */
+export function runDependencyWait(run: Pick<Run, "status" | "pausedAt" | "steps" | "gates"> & { after: Record<string, { status: string }> }): RunDependencyWait | null {
+  if (isTerminal(run.status) || !isActive(run) || run.pausedAt !== null || runningAfterTasks(run).length > 0) return null;
+  if (run.gates.some((gate) => gate.status === "pending")) return null;
+  let since: string | null = null;
+  const blockers: DependencyBlocker[] = [];
+  for (const state of Object.values(run.steps)) {
+    if (["ready", "queued", "reported"].includes(state.status)) return null;
+    if (state.status !== "running") continue;
+    const wait = state.attempts.at(-1)?.dependencyWait;
+    if (!wait) return null;
+    if (since === null || wait.since < since) since = wait.since;
+    for (const blocker of wait.blockers) if (!blockers.some((known) => known.kind === blocker.kind && known.ref === blocker.ref)) blockers.push(blocker);
+  }
+  return since === null ? null : { since, blockers };
+}
+
+/** A blocker as a person reads it: `PR #67`, `PR owner/repo#67`, `run run_6b4d20`, or its label. */
+export function blockerText(blocker: DependencyBlocker): string {
+  return blocker.label ?? (blocker.kind === "run" ? `run ${blocker.ref}` : /^\d+$/.test(blocker.ref) ? `PR #${blocker.ref}` : `PR ${blocker.ref}`);
+}
+
+/** The blockers of a wait, as a list a person reads: `PR owner/repo#67, run run_6b4d20`; "" when the last check named none. */
+export function blockersText(wait: { blockers: readonly DependencyBlocker[] }): string {
+  return wait.blockers.map(blockerText).join(", ");
+}
+
 export const RunSummarySchema = z.object({
   id: z.string(),
   playbook: PlaybookSummarySchema,
@@ -1382,7 +1440,9 @@ export const RunSummarySchema = z.object({
   /** Pacing warning (a used provider reports no usage), when there is one. */
   rateNote: z.string().nullable().default(null),
   /** Each step's status, and when its work started and ended (for the slow-step warning). */
-  steps: z.record(z.string(), z.object({ status: StepStatusSchema, startedAt: z.string().nullable().default(null), endedAt: z.string().nullable().default(null) })),
+  steps: z.record(z.string(), z.object({ status: StepStatusSchema, startedAt: z.string().nullable().default(null), endedAt: z.string().nullable().default(null), dependencyWait: z.boolean().default(false) })),
+  /** Set while the run only waits on other PRs or runs (see `runDependencyWait`); null otherwise. */
+  dependencyWait: RunDependencyWaitSchema.nullable().default(null),
   /** Open gates only (the decided ones are in the full run). */
   gates: z.array(GateSchema),
   /** After-tasks' statuses. */
@@ -1443,7 +1503,8 @@ export function summarizeRun(run: Run, quotaPriority: RunPriorityView | null = n
     pausedAt: run.pausedAt,
     rateHold: run.rateHold,
     rateNote: run.rateNote,
-    steps: Object.fromEntries(Object.entries(run.steps).map(([stepId, step]) => [stepId, { status: step.status, ...stepTiming(step) }])),
+    steps: Object.fromEntries(Object.entries(run.steps).map(([stepId, step]) => [stepId, { status: step.status, ...stepTiming(step), dependencyWait: step.attempts.at(-1)?.dependencyWait != null && step.status === "running" }])),
+    dependencyWait: runDependencyWait(run),
     gates: run.gates.filter((gate) => gate.status === "pending"),
     after: Object.fromEntries(Object.entries(run.after).map(([taskId, task]) => [taskId, { status: task.status }])),
     jobs: run.jobs.map(({ id, label, status, waiting, requeued, detached, outcome, followUps, reopens }) => ({ id, label, status, waiting, requeued, detached, outcome, followUps, reopens })),

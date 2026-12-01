@@ -9,7 +9,7 @@ import { askChoices, waitsForHuman } from "../shared/gates";
 import { blockStats, blockStatus, collapseNodes, EMPTY_COLLAPSE, isCollapsed, markSeen, toggled, type BlockStats, type BlockStatus, type CollapseState } from "../shared/collapse";
 import { clearOfHeaders, frameRects, HEADER_H, layerHeadroom, type Box, type FrameRect } from "../shared/frames";
 import { END, layerOf, layoutGraph, START, withTerminals } from "../shared/graph";
-import { isTerminal, type AfterTask, type Playbook, type Run, type Step } from "../shared/types";
+import { blockersText, isTerminal, type AfterTask, type Playbook, type Run, type Step } from "../shared/types";
 import { activeStep, assignLanes, badgeText, groupLoops, loopText, relatedLoops, visibleAttempts, type LoopEdge, type LoopGroup } from "./loops";
 import { conditionText } from "../shared/labels";
 import { runningFor } from "../shared/elapsed";
@@ -904,11 +904,13 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
   const isGate = step.kind === "gate";
   const pendingGate = run?.gates.find((gate) => gate.status === "pending" && gate.stepId === step.id);
   const decidingRole = pendingGate && !waitsForHuman(pendingGate) && pendingGate.decider?.by === "role" ? pendingGate.decider.role : null;
-  const color = decidingRole ? theme.colors.foregroundMuted : nodeColor(theme, nodeState);
+  // A script step in a dependency wait (`script.wait`): teal, still, with its blockers named, not the blue pulsing "running".
+  const dependency = nodeState === "running" ? latest?.dependencyWait ?? null : null;
+  const color = decidingRole ? theme.colors.foregroundMuted : dependency ? semanticColor(theme, "dependency") : nodeColor(theme, nodeState);
   const role = step.role ? playbook.roles[step.role] : undefined;
   const pulse = useRef(new Animated.Value(1)).current;
   useEffect(() => {
-    if (nodeState !== "running" || reduceMotion) {
+    if (nodeState !== "running" || dependency || reduceMotion) {
       pulse.setValue(1);
       return;
     }
@@ -920,7 +922,7 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
     );
     loop.start();
     return () => loop.stop();
-  }, [nodeState, reduceMotion, pulse]);
+  }, [nodeState, dependency, reduceMotion, pulse]);
 
   const kindName = t(`graph.kind.${step.kind}`);
   const condition = step.when?.length ? ` · ${t("graph.node.condition", { condition: step.when.map(conditionText).join(t("graph.sep")) })}` : "";
@@ -941,7 +943,7 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
           ? t("graph.node.arrow", { kind: kindName, target: step.fanout?.playbook ?? "" })
         : `${role?.title ?? step.role}${role?.readonly ? ` · ${t("graph.node.readonly")}` : ""}`) + condition;
   // A hand-off's job once handed off (its run does not follow it any further).
-  const jobLine = isFanout && state?.fanout ? engineText(t, state.fanout) : isHandoff ? (latest?.job ? t("graph.node.handedOff", { target: step.handoff ?? "", job: latest.job.jobId }) : nodeState === "running" ? latest?.lastMessage ?? null : null) : latest?.waiting && nodeState === "running" ? t("graph.node.waitingTokens", { when: new Date(latest.waiting.until).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) }) : null;
+  const jobLine = dependency ? t("graph.node.dependencyWait", { blockers: blockersText(dependency) }) : isFanout && state?.fanout ? engineText(t, state.fanout) : isHandoff ? (latest?.job ? t("graph.node.handedOff", { target: step.handoff ?? "", job: latest.job.jobId }) : nodeState === "running" ? latest?.lastMessage ?? null : null) : latest?.waiting && nodeState === "running" ? t("graph.node.waitingTokens", { when: new Date(latest.waiting.until).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) }) : null;
   // A gate a role decides is not waiting for a human (not in Needs you): "<role> deciding", neutral.
   const stateLabel = nodeState === "definition" ? "" : decidingRole ? t("graph.node.roleDeciding", { role: decidingRole }) : t(`graph.state.${nodeState}`);
   // The current attempt's elapsed time while it runs; a gate waiting on a human is not running.

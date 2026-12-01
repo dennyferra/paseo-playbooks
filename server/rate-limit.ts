@@ -307,12 +307,15 @@ export class QuotaPacer {
 
 // ---------------------------------------------------------------- global limits
 
-/** Steps that count against the step limit: running agent and script steps of active runs. A gate, a hand-off and a fan-out are not work (a fan-out step waits for runs that need the capacity it would hold). */
+/** Steps that count against the step limit: running agent and script steps of active runs. A gate, a hand-off and a fan-out are not work (a fan-out step waits for runs that need the capacity it would hold). Nor is a dependency wait: a script step whose last check said "not yet" under `script.wait` burns no tokens and holds nothing (ADR 2026-12-01-dependency-wait). */
 export function runningStepCount(runs: Run[]): number {
   let count = 0;
   for (const run of runs) {
     if (run.archivedAt || isPipeline(run) || !isActive(run)) continue;
-    for (const step of run.playbook.steps) if ((step.kind === "agent" || step.kind === "script") && run.steps[step.id]?.status === "running") count += 1;
+    for (const step of run.playbook.steps) {
+      const state = run.steps[step.id];
+      if ((step.kind === "agent" || step.kind === "script") && state?.status === "running" && !state.attempts.at(-1)?.dependencyWait) count += 1;
+    }
   }
   return count;
 }
