@@ -92,7 +92,6 @@ export const cardsEn = {
     workingHold: "Working: {{steps}}; {{hold}}",
     waitingSlot: "Waiting for a free slot: {{steps}}",
     dependencyWait: "Waiting on {{blockers}}: {{steps}}",
-    dependencyWaitNone: "Waiting on dependencies: {{steps}}",
     managerWorking: "Manager is working",
   },
   hold: {
@@ -254,7 +253,6 @@ export const cardsFr = {
     workingHold: "En cours : {{steps}} ; {{hold}}",
     waitingSlot: "En attente d'un créneau libre : {{steps}}",
     dependencyWait: "En attente de {{blockers}} : {{steps}}",
-    dependencyWaitNone: "En attente de dépendances : {{steps}}",
     managerWorking: "Le gestionnaire travaille",
   },
   hold: {
@@ -412,7 +410,6 @@ export const cardsZh = {
     workingHold: "运行中：{{steps}}；{{hold}}",
     waitingSlot: "等待空闲名额：{{steps}}",
     dependencyWait: "等待 {{blockers}}：{{steps}}",
-    dependencyWaitNone: "等待依赖：{{steps}}",
     managerWorking: "管理器正在工作",
   },
   hold: {

@@ -26,27 +26,34 @@ own value) and needs `poll`: a wait is a script that says "not yet" (exit 75) un
 done. It applies to a script step only; on another kind the strict block refuses it.
 
 **Reporting the blockers (script contract).** The blocker set is dynamic (PRs are added and merged
-while the step waits), so the script reports it on each "not yet" poll, as the last stdout line, a
-JSON object:
+while the step waits), so the script reports it on each "not yet" poll (exit 75), as marker lines on
+stdout, one per blocker:
 
-```json
-{ "waiting_on": [ { "kind": "pr", "ref": "owner/repo#67" }, { "kind": "run", "ref": "run_6b4d20", "label": "build" } ] }
+```
+blocked_on: pr:67
+blocked_on: pr:owner/repo#68
+blocked_on: run:run_6b4d20
 ```
 
-`kind` is `pr` or `run` (typed, so the UI can link and the plugin can recognise a run), `ref` the
-PR (`owner/repo#n`) or the run id, `label` optional text shown instead of the ref. Entries of another
-shape are dropped, duplicates merged, at most 20 kept. A "not yet" with no such line is still a wait,
-with no named blocker ("waiting on dependencies"). The line is read only on exit 75: any other exit
-ends the wait (success completes the step, failure fails it, as before). Why not static: a static
-`wait: { on: [...] }` cannot name PRs found by the script itself; why not only a summary string: the
-plugin could neither link blockers nor notice a blocker run ending.
+Grammar, per line: `blocked_on:`, optional spaces or tabs, `pr` or `run`, `:`, a ref of one or more
+non-whitespace characters, optional trailing whitespace. A line must start with `blocked_on:` (no
+leading space). A `pr` ref is a number or `owner/repo#n` (shown `PR #67`, `PR owner/repo#68`); a `run`
+ref is a run id. Typed so the UI can link them and the plugin can recognise a run. Any other line is
+ordinary output; duplicates are merged; at most 20 are kept. Markers are read only on exit 75: any
+other exit ends the wait (success completes the step, failure fails it, as before). Why markers and
+not JSON: they sit with the script's other output, one `echo` per blocker, no quoting, and a bad line
+costs one blocker, not the whole report. Why not a static `wait: { on: [...] }`: it cannot name PRs
+the script finds itself.
 
-**Before the first poll.** The step is ordinary running work until its first check ends "not yet":
-the first check starts at once and has not concluded that it waits. The run turns to "waiting" when
-that check ends, and back as soon as the script succeeds or fails.
+**No blocker known: before the first poll, and when a poll prints none.** The step is waiting only
+while its latest check named at least one blocker. The first check starts at once and has named
+nothing yet, so until it ends the step is ordinary running work. A later "not yet" check that prints
+no marker means the wait is over: the blockers are done and the script is only finishing (re-checking
+until it exits 0), so the step goes back to plain running, and the run with it. A script that needs a
+wait with no nameable blocker should name one; it is not a wait otherwise.
 
 **Run state.** Each script attempt gets `dependencyWait: { since, checkedAt, blockers } | null`
-(default null, so older run files load). It is set on a "not yet" of a `wait` step, refreshed on
+(default null, so older run files load). It is set on a "not yet" of a `wait` step that named a blocker, refreshed on
 every poll (`since` kept), and cleared when the attempt ends. The run-level state is derived, never
 stored (a restart sees the same answer): `runDependencyWait(run)` is non-null when the run is active
 and not paused, has no open gate, no ready, queued or reported step and no running after-task, and
@@ -75,7 +82,7 @@ needed.
 ## Consequences
 
 - The monorepo playbooks adopt it in a second change: add `wait: { kind: dependency }` to
-  `wait_deps_early` and `merge.wait_deps` and have their scripts print the `waiting_on` line.
+  `wait_deps_early` and `merge.wait_deps` and have their scripts print `blocked_on:` lines.
   Until then nothing changes for them.
 - `RunSummary` and `Attempt` gain fields with defaults; no migration.
 - Status lanes, dots and the tab order gain a `dependency` tone after "running" and before "paused".

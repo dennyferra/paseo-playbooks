@@ -74,7 +74,8 @@ steps:
 const WAIT_SH = `#!/bin/sh
 if [ -f "$PWD/done" ]; then echo '{"summary": "free"}'; exit 0; fi
 echo 'checking'
-echo '{"waiting_on": [{"kind": "pr", "ref": "acme/app#67"}, {"kind": "run", "ref": "run_other"}]}'
+echo "blocked_on: pr:67"
+echo "blocked_on: run:run_other"
 exit 75
 `;
 
@@ -95,15 +96,14 @@ describe("dependency wait", () => {
     expect(errorsOf("role")).toMatch(/role: Unrecognized key: "wait"/);
   });
 
-  it("reads the blockers a check reports", () => {
-    const line = (value: unknown) => `chatter\n${JSON.stringify(value)}\n`;
-    expect(dependencyBlockers(line({ waiting_on: [{ kind: "pr", ref: "a/b#1" }, { kind: "run", ref: "run_x", label: "the build" }, { kind: "pr", ref: "a/b#1" }, { kind: "tag", ref: "x" }, "nope"] }))).toEqual([
-      { kind: "pr", ref: "a/b#1" },
-      { kind: "run", ref: "run_x", label: "the build" },
+  it("reads the blocker marker lines of a check", () => {
+    const out = ["chatter", "blocked_on: pr:67", "blocked_on: run:run_6b4d20", "blocked_on:   pr:acme/app#9  ", "blocked_on: pr:67", "blocked_on: tag:x", "blocked_on: pr:", " blocked_on: pr:1", "blocked_on: pr:a b", ""].join("\n");
+    expect(dependencyBlockers(out)).toEqual([
+      { kind: "pr", ref: "67" },
+      { kind: "run", ref: "run_6b4d20" },
+      { kind: "pr", ref: "acme/app#9" },
     ]);
-    expect(dependencyBlockers("no json\n")).toEqual([]);
-    expect(dependencyBlockers("{broken")).toEqual([]);
-    expect(dependencyBlockers(line({ summary: "x" }))).toEqual([]);
+    expect(dependencyBlockers("no marker\n")).toEqual([]);
   });
 
   it("is waiting (not running) while the script says not yet, apart from rate limiting, and ends with the wait", async () => {
@@ -113,18 +113,18 @@ describe("dependency wait", () => {
     const current = store.get(run.id)!;
     expect(current.steps.wait_deps!.status).toBe("running");
     expect(current.steps.wait_deps!.attempts[0]!.dependencyWait!.blockers).toEqual([
-      { kind: "pr", ref: "acme/app#67" },
+      { kind: "pr", ref: "67" },
       { kind: "run", ref: "run_other" },
     ]);
     const wait = runDependencyWait(current)!;
-    expect(blockersText(wait)).toBe("PR acme/app#67, run run_other");
+    expect(blockersText(wait)).toBe("PR #67, run run_other");
     expect(current.rateHold).toBeNull();
     // Counted as not running; not slow whatever its age; sidebar and tabs say so.
     expect(runningStepCount([current])).toBe(0);
     const summary = summarizeRun(current);
     expect(summary.dependencyWait).toEqual(wait);
     expect(summary.steps.wait_deps!.dependencyWait).toBe(true);
-    expect(stateBadge(summary)).toMatchObject({ kind: "dependency", tone: "teal", detail: "PR acme/app#67, run run_other" });
+    expect(stateBadge(summary)).toMatchObject({ kind: "dependency", tone: "teal", detail: "PR #67, run run_other" });
     expect(stateBadge(current)).toMatchObject({ kind: "dependency" });
     expect(indexBadges([summary], Date.now()).get("ws")).toMatchObject({ rowTone: "dependency", run: { state: "dependency" } });
     expect(runTone(current, false)).toBe("dependency");
@@ -154,5 +154,22 @@ describe("dependency wait", () => {
     await runtime.cancelRun(blocker.id, "test", null);
     await until(() => store.get(waiting.id)!.steps.wait_deps!.status === "completed");
     expect(store.get(waiting.id)!.steps.wait_deps!.attempts[0]!.dependencyWait).toBeNull();
+  });
+
+  it("is plain running work before the first check names a blocker, and again when a check names none", async () => {
+    const script = `#!/bin/sh\n[ -f "$PWD/done" ] && exit 0\n[ -f "$PWD/blocked" ] && echo "blocked_on: pr:5"\nexit 75\n`;
+    const { loaded, store, runtime, dir } = await setup(PLAYBOOK.replace("poll: 1h", "poll: 1s"), { "wait.sh": script, "ship.sh": "#!/bin/sh\n" });
+    const run = await runtime.startPlaybook({ id: "m", workspaceId: "ws", cwd: "/" }, "wait", {}, { playbook: loaded.playbook! });
+    await until(() => (store.get(run.id)!.steps.wait_deps!.attempts[0]?.checks ?? 0) >= 1);
+    expect(store.get(run.id)!.steps.wait_deps!.attempts[0]!.dependencyWait).toBeNull();
+    expect(runDependencyWait(store.get(run.id)!)).toBeNull();
+    await writeFile(path.join(dir, "blocked"), "");
+    await until(() => store.get(run.id)!.steps.wait_deps!.attempts[0]!.dependencyWait != null);
+    expect(runDependencyWait(store.get(run.id)!)!.blockers).toEqual([{ kind: "pr", ref: "5" }]);
+    await rm(path.join(dir, "blocked"));
+    await until(() => store.get(run.id)!.steps.wait_deps!.attempts[0]!.dependencyWait === null);
+    expect(runDependencyWait(store.get(run.id)!)).toBeNull();
+    await writeFile(path.join(dir, "done"), "");
+    await until(() => store.get(run.id)!.steps.wait_deps!.status === "completed");
   });
 });

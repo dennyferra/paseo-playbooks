@@ -304,8 +304,8 @@ export const WakeOnSchema = z.array(z.object({ types: z.array(z.string()).min(1)
 export type WakeOn = z.infer<typeof WakeOnSchema>;
 
 /**
- * What a dependency wait waits on (ADR 2026-12-01-dependency-wait): a pull request (`ref`: `owner/repo#67`, or a PR URL) or another run
- * (`ref`: its id). The script reports them on each poll; `label` is shown instead of the ref when set.
+ * What a dependency wait waits on (ADR 2026-12-01-dependency-wait): a pull request (`ref`: `67` or `owner/repo#67`) or another run
+ * (`ref`: its id). The script reports them on each poll as `blocked_on: pr:<ref>` lines; `label` is not reported by scripts today.
  */
 export const DependencyBlockerSchema = z.object({
   kind: z.enum(["pr", "run"]),
@@ -314,7 +314,7 @@ export const DependencyBlockerSchema = z.object({
 });
 export type DependencyBlocker = z.infer<typeof DependencyBlockerSchema>;
 
-/** A script attempt in a dependency wait: since when, the blockers its last poll reported (maybe none) and when that poll ended. */
+/** A script attempt in a dependency wait: since when, the blockers its last poll reported (at least one) and when that poll ended. */
 export const DependencyWaitSchema = z.object({
   since: z.string(),
   checkedAt: z.string(),
@@ -1411,9 +1411,9 @@ export function runDependencyWait(run: Pick<Run, "status" | "pausedAt" | "steps"
   return since === null ? null : { since, blockers };
 }
 
-/** A blocker as a person reads it: `PR owner/repo#67`, `run run_6b4d20`, or its label. */
+/** A blocker as a person reads it: `PR #67`, `PR owner/repo#67`, `run run_6b4d20`, or its label. */
 export function blockerText(blocker: DependencyBlocker): string {
-  return blocker.label ?? (blocker.kind === "pr" ? `PR ${blocker.ref}` : `run ${blocker.ref}`);
+  return blocker.label ?? (blocker.kind === "run" ? `run ${blocker.ref}` : /^\d+$/.test(blocker.ref) ? `PR #${blocker.ref}` : `PR ${blocker.ref}`);
 }
 
 /** The blockers of a wait, as a list a person reads: `PR owner/repo#67, run run_6b4d20`; "" when the last check named none. */

@@ -337,7 +337,7 @@ or an event ("woken by job.settled").
 A script step that only waits for other PRs or runs can say so: `script: { run: wait_deps.sh, poll: 1m, wait: { kind: dependency } }`.
 While it exits 75 ("not yet") the step and its run show as waiting (teal, with the blockers named: sidebar and panel), not running: it
 counts as not running for the step limit and is never reported slow. The script names the blockers on each check, as the last stdout
-line: `{"waiting_on": [{"kind": "pr", "ref": "owner/repo#67"}, {"kind": "run", "ref": "run_6b4d20"}]}`; a listed run that ends triggers a check at once.
+lines: `blocked_on: pr:67`, `blocked_on: run:run_6b4d20`; a listed run that ends triggers a check at once.
 
 A script step can also wake on events: `script: { run: check.sh, poll: 10m, wake_on: [{ types: [job.advanced, job.settled],
 filter: { playbook: other_pipeline, stage: production } }] }` runs a check at once when a matching event is emitted

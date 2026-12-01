@@ -288,25 +288,17 @@ export function scriptResult(
 }
 
 /**
- * The blockers a "not yet" check of a dependency wait reports (ADR 2026-12-01-dependency-wait): the `waiting_on` array of the JSON object on the
- * last stdout line, each `{ "kind": "pr" | "run", "ref": "...", "label"?: "..." }`. Anything else (no line, bad JSON, an entry of another shape)
- * gives no blocker for that entry; the step still waits.
+ * The blockers a "not yet" check of a dependency wait reports (ADR 2026-12-01-dependency-wait): one marker line per blocker on stdout,
+ * `blocked_on: pr:<ref>` or `blocked_on: run:<id>` (`<ref>` and `<id>` have no whitespace; a PR ref is `67` or `owner/repo#67`).
+ * Other lines are ignored; duplicates are merged. No marker line = no blocker known.
  */
 export function dependencyBlockers(stdout: string): DependencyBlocker[] {
-  const lastLine = stdout.trimEnd().split("\n").at(-1)?.trim() ?? "";
-  if (!lastLine.startsWith("{")) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(lastLine);
-  } catch {
-    return [];
-  }
-  const list = parsed && typeof parsed === "object" ? (parsed as { waiting_on?: unknown }).waiting_on : undefined;
-  if (!Array.isArray(list)) return [];
   const blockers: DependencyBlocker[] = [];
-  for (const entry of list) {
-    const checked = DependencyBlockerSchema.safeParse(entry);
-    if (checked.success && !blockers.some((known) => known.kind === checked.data.kind && known.ref === checked.data.ref)) blockers.push(checked.data);
+  for (const line of stdout.split("\n")) {
+    const match = /^blocked_on:[ \t]*(pr|run):(\S+)[ \t\r]*$/.exec(line);
+    if (!match) continue;
+    const blocker = { kind: match[1] as "pr" | "run", ref: match[2]! };
+    if (!blockers.some((known) => known.kind === blocker.kind && known.ref === blocker.ref)) blockers.push(blocker);
   }
   return blockers.slice(0, MAX_BLOCKERS);
 }
@@ -4227,9 +4219,9 @@ export class Runtime {
       attempt.checks += 1;
       attempt.nextCheckAt = nextAt;
       attempt.lastMessage = output || null;
-      // A "not yet" of a dependency wait: the step now shows as waiting, on what the script reported. Any other result ends the wait.
+      // A "not yet" of a dependency wait that names blockers: the step shows as waiting, on them. No blocker named (or any other result) = not waiting.
       const at = nowIso();
-      attempt.dependencyWait = blockers ? { since: attempt.dependencyWait?.since ?? at, checkedAt: at, blockers } : null;
+      attempt.dependencyWait = blockers && blockers.length > 0 ? { since: attempt.dependencyWait?.since ?? at, checkedAt: at, blockers } : null;
       return true;
     });
     if (!current) return this.stopScript(attemptId);

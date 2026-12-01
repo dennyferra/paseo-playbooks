@@ -375,7 +375,7 @@ several lines:
 | `script.poll` | Rerun the script this often (`30s`, `1m`) while it exits with 75. |
 | `script.interpreter` | Windows only: the program that runs the script, given its path (`bash`, `python`). Default by extension: `.sh` and extensionless files through Git for Windows' bash, `.ps1` PowerShell, `.cmd`/`.bat` cmd.exe, `.exe` directly. Ignored elsewhere. |
 | `script.wake_on` | Needs `poll`. A list of `{ types: [<event type or glob>…], filter: { <payload field>: <value> } }`: a matching bus event (the types of `subscribe_events`; `filter` matches payload fields by equality) runs a check at once instead of waiting for the poll, which stays as the safety net. See "Script steps". |
-| `script.wait` | Needs `poll`. `{ kind: dependency }` marks the step as a wait for other PRs or runs: while the script exits `75` ("not yet") the step and its run show as **waiting** (teal) with the blockers named, not as running; it counts as not running for the step limit and is never "slow". Each "not yet" check prints, as its last stdout line, `{"waiting_on": [{"kind": "pr", "ref": "owner/repo#67"}, {"kind": "run", "ref": "run_6b4d20", "label": "optional"}]}` (`kind` is `pr` or `run`); a run listed there ending triggers a check at once. Without that line it still waits, naming nothing. |
+| `script.wait` | Needs `poll`. `{ kind: dependency }` marks the step as a wait for other PRs or runs: while the script exits `75` ("not yet") the step and its run show as **waiting** (teal) with the blockers named, not as running; it counts as not running for the step limit and is never "slow". Each "not yet" check prints, as its last stdout line, one `blocked_on: pr:<ref>` or `blocked_on: run:<id>` line per blocker (`blocked_on: pr:67`, `blocked_on: run:run_6b4d20`; no whitespace in the ref); a run listed there ending triggers a check at once. A check that prints none (or the first one, before any is known) is not a wait. |
 | `queue.admit` | On a singleton's stage, inside `queue:`: `{ script: admit_x.sh, poll: 10m, wake_on: [...] }` (`poll` required, `wake_on` as for scripts). The plugin runs the script on the stage's waiting jobs and it says which may join. See "Admission on a stage's queue". |
 | `playbook.name` | Required: a playbook of the same folder (see "Sub-playbooks"). |
 
@@ -456,7 +456,7 @@ The script contract:
   `timeout` and `needs` work as for agent steps. A failure with retries left runs again by
   itself; the manager is woken only with the final result. Without `timeout` (here or in
   `defaults/main.yaml`) a polling script waits forever.
-- **Waiting on other PRs or runs:** `script: { run: wait_deps.sh, poll: 1m, wait: { kind: dependency } }`; the script exits `75` and prints `{"waiting_on": [{"kind": "pr", "ref": "acme/app#67"}]}` while blockers remain, then exits `0`
+- **Waiting on other PRs or runs:** `script: { run: wait_deps.sh, poll: 1m, wait: { kind: dependency } }`; the script exits `75` and prints `blocked_on: pr:67` while blockers remain, then exits `0`
 - **Waking on events:** `script: { run: check.sh, poll: 10m, wake_on: [{ types: [job.advanced, job.settled], filter: { playbook: other_pipeline, stage: production } }] }`
   runs a check as soon as a matching event is emitted (another pipeline's job events, a step or run of
   another run…), then goes back to polling. `poll` is required: an event is a hint that something may have

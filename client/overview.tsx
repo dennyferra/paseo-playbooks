@@ -298,7 +298,7 @@ function progress(t: T, locale: string, run: RunSummary): { position: number; ma
   // Only waiting on other PRs or runs: teal, not "working" (ADR 2026-12-01-dependency-wait). A rate hold on top is named after it: the two causes stay apart.
   if (run.dependencyWait) {
     const waiting = running.join(", ");
-    const text = run.dependencyWait.blockers.length > 0 ? t("cards.status.dependencyWait", { blockers: blockersText(run.dependencyWait), steps: waiting }) : t("cards.status.dependencyWaitNone", { steps: waiting });
+    const text = t("cards.status.dependencyWait", { blockers: blockersText(run.dependencyWait), steps: waiting });
     return { position, marks, tone: "dependency", status: run.rateHold ? `${text} · ${holdText(t, locale, run.rateHold)}` : text };
   }
   // Rate limiting holds only new steps: running ones finish. A human gate (above) is never hidden by a hold.
