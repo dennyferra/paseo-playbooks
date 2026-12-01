@@ -49,7 +49,7 @@ export interface SlowInfo {
 /** When a step's work began (its first attempt) and ended (the last attempt, once the step is over). */
 export function stepTiming(step: RunStep): { startedAt: string | null; endedAt: string | null } {
   const first = step.attempts[0];
-  const last = step.attempts.at(-1);
+  const last = step.attempts?.at(-1);
   const over = step.status === "completed" || step.status === "failed";
   return { startedAt: first?.startedAt ?? null, endedAt: over ? (last?.endedAt ?? null) : null };
 }

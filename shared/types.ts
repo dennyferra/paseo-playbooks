@@ -1403,7 +1403,8 @@ export function runDependencyWait(run: Pick<Run, "status" | "pausedAt" | "steps"
   for (const state of Object.values(run.steps)) {
     if (["ready", "queued", "reported"].includes(state.status)) return null;
     if (state.status !== "running") continue;
-    const wait = state.attempts.at(-1)?.dependencyWait;
+    // A summary's steps carry no attempts (and a run from before the field has none): no wait.
+    const wait = state.attempts?.at(-1)?.dependencyWait;
     if (!wait) return null;
     if (since === null || wait.since < since) since = wait.since;
     for (const blocker of wait.blockers) if (!blockers.some((known) => known.kind === blocker.kind && known.ref === blocker.ref)) blockers.push(blocker);
@@ -1503,7 +1504,7 @@ export function summarizeRun(run: Run, quotaPriority: RunPriorityView | null = n
     pausedAt: run.pausedAt,
     rateHold: run.rateHold,
     rateNote: run.rateNote,
-    steps: Object.fromEntries(Object.entries(run.steps).map(([stepId, step]) => [stepId, { status: step.status, ...stepTiming(step), dependencyWait: step.attempts.at(-1)?.dependencyWait != null && step.status === "running" }])),
+    steps: Object.fromEntries(Object.entries(run.steps).map(([stepId, step]) => [stepId, { status: step.status, ...stepTiming(step), dependencyWait: step.attempts?.at(-1)?.dependencyWait != null && step.status === "running" }])),
     dependencyWait: runDependencyWait(run),
     gates: run.gates.filter((gate) => gate.status === "pending"),
     after: Object.fromEntries(Object.entries(run.after).map(([taskId, task]) => [taskId, { status: task.status }])),

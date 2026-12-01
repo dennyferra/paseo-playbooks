@@ -25,7 +25,9 @@ export function runTone(run: Pick<Run, "status" | "pausedAt" | "rateHold"> & { a
   if (isPaused(run)) return "paused";
   if (run.status === "waiting_gate" || run.status === "boarding") return "waiting";
   // Only waiting on other PRs or runs (ADR 2026-12-01-dependency-wait): teal, not the running blue; a rate hold does not hide it.
-  if (run.steps && run.gates && runDependencyWait({ ...run, steps: run.steps, gates: run.gates })) return "dependency";
+  // A summary carries the answer; a full run derives it. Either may be missing on runs from an older server.
+  const summarized = (run as { dependencyWait?: unknown }).dependencyWait;
+  if (summarized !== undefined ? summarized : run.steps && run.gates && runDependencyWait({ ...run, steps: run.steps, gates: run.gates })) return "dependency";
   return run.rateHold ? "paused" : "running";
 }
 

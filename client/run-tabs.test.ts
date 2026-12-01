@@ -14,6 +14,13 @@ function run(id: string, status: Run["status"], age = 1, extra: Partial<Run> = {
 }
 
 describe("run tabs", () => {
+  it("reads a summary-shaped run (steps without attempts) without throwing", () => {
+    const summary = { steps: { a: { status: "running", startedAt: null, endedAt: null, dependencyWait: false } }, gates: [] };
+    expect(runTone(run("s", "running", 1, summary as never), false)).toBe("running");
+    expect(runTone(run("s", "running", 1, { ...summary, dependencyWait: { since: "x", blockers: [] } } as never), false)).toBe("dependency");
+    expect(runTone(run("s", "running", 1, { steps: { a: { status: "running" } }, gates: [] } as never), false)).toBe("running");
+  });
+
   it("sorts waiting, running, failed, then done, newest first, and shelves opened runs", () => {
     const runs = [run("done", "completed", 3), run("seen", "completed", 2), run("failed", "failed", 4), run("run", "running", 5), run("gate", "waiting_gate", 6), run("run2", "running", 1)];
     const { tabs, more } = splitTabs(runs, ["seen"], null, NOW);
