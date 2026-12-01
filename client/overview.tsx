@@ -14,6 +14,7 @@ import { DEFAULT_PLAYBOOK_SORT, PLAYBOOK_SORTS, sortPlaybooks, type PlaybookSort
 import { blockersText, isActive, isPaused, isPipeline, isTerminal, type Gate, type RunSummary, type StepSummary } from "../shared/types";
 import { slowDetail, slowView } from "../shared/slow";
 import { useSlowSteps } from "./slow";
+import { groupByProject, type ProjectCounts } from "./project-groups";
 import { laneTone } from "./lane-tone";
 import { TONE_RANK } from "./tone-color";
 import { AnalyticsView } from "./analytics";
@@ -429,11 +430,15 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
   // Done runs, opened or not, are listed with Show done; everything else (working, waiting, failed) always.
   const runs = inScope.filter((run) => showDone || !isDone(run)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
-  const groups = useMemo(() => {
+  // Group by project: off by default, kept by the host with the sort; a pick shows at once, before the save lands.
+  const [pickedGrouping, setPickedGrouping] = useState<boolean | null>(null);
+  const grouped = pickedGrouping ?? (settings.status === "ready" ? settings.values.groupByProject : false);
+  const [collapsedProjects, setCollapsedProjects] = useState<ReadonlySet<string>>(new Set());
+  const playbookGroupsOf = (list: RunSummary[]) => {
     const byPlaybook = new Map<string, RunSummary[]>();
     // A singleton's batches go under the singleton; its pipeline shows as its stages.
     const key = (run: RunSummary) => run.batch?.playbook ?? run.playbook.id;
-    for (const run of runs) byPlaybook.set(key(run), [...(byPlaybook.get(key(run)) ?? []), run]);
+    for (const run of list) byPlaybook.set(key(run), [...(byPlaybook.get(key(run)) ?? []), run]);
     const pipelines = overview.runs?.filter(isPipeline) ?? [];
     const groups = [...byPlaybook.entries()].map(([id, list]) => ({ id, runs: list, playbook: list[0]!.playbook, pipeline: pipelines.find((run) => run.playbook.id === id && !isTerminal(run.status)) }));
     return sortPlaybooks(groups, playbookSort, (group) => ({
@@ -443,7 +448,13 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
       createdAt: group.runs.reduce((latest, run) => (run.createdAt > latest ? run.createdAt : latest), ""),
       statusRank: Math.min(...group.runs.map((run) => TONE_RANK[progress(t, locale, run).tone])),
     }));
-  }, [runs, playbookSort, t, locale]);
+  };
+  const groups = useMemo(() => playbookGroupsOf(runs), [runs, playbookSort, t, locale]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The project a run runs in (a global playbook's run goes under its own project), blocked or failed projects first.
+  const sections = useMemo(
+    () => (grouped ? groupByProject(runs, projectOf, (run) => byId.get(run.workspaceId)?.projectLabel ?? run.projectId).map((section) => ({ ...section, groups: playbookGroupsOf(section.runs) })) : []),
+    [grouped, runs, byId, playbookSort, t, locale], // eslint-disable-line react-hooks/exhaustive-deps
+  );
   // Same order as the groups below, so "Needs you" does not jump either.
   const needs = groups.flatMap((group) => group.runs.flatMap((run) => run.gates.filter(needsReview).map((gate) => ({ run, gate }))));
   // Deferred after a review: still open and decidable, but not asked for now.
@@ -570,6 +581,10 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
                 }}
               />
             ))}
+            <Chip theme={theme} label={t("cards.byProject.toggle")} icon={grouped ? "Check" : undefined} selected={grouped} onPress={() => {
+              setPickedGrouping(!grouped);
+              if (settings.status === "ready") void settings.save({ ...settings.values, groupByProject: !grouped }, settings.revision);
+            }} />
             <Chip theme={theme} label={t("cards.chip.showDone")} icon={showDone ? "Check" : undefined} selected={showDone} onPress={() => setShowDone(!showDone)} />
           </View>
           <View style={{ flexShrink: 0 }}>
@@ -631,7 +646,44 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
         ) : null}
 
         {/* Earlier groups stack above later ones, so a group's sort menu is not covered by the groups below it. */}
-        {groups.map((group, index) => (
+        {grouped
+          ? sections.map((section, sectionIndex) => {
+              const open = !collapsedProjects.has(section.id);
+              return (
+                <View key={section.id} style={{ gap: 12, zIndex: sections.length - sectionIndex }}>
+                  <ProjectHeader
+                    theme={theme}
+                    label={section.label}
+                    counts={section.counts}
+                    open={open}
+                    onPress={() =>
+                      setCollapsedProjects((current) => {
+                        const next = new Set(current);
+                        if (!next.delete(section.id)) next.add(section.id);
+                        return next;
+                      })
+                    }
+                  />
+                  {open
+                    ? section.groups.map((group, index) => (
+                        <PlaybookGroup
+                          key={group.id}
+                          zIndex={section.groups.length - index}
+                          theme={theme}
+                          compact={layout.compact}
+                          runs={group.runs}
+                          pipeline={group.pipeline}
+                          allRuns={overview.runs ?? []}
+                          names={names}
+                          onOpenWorkspace={onOpenWorkspace}
+                          onOpenAgent={onOpenAgent}
+                        />
+                      ))
+                    : null}
+                </View>
+              );
+            })
+          : groups.map((group, index) => (
           <PlaybookGroup
             key={group.id}
             zIndex={groups.length - index}
@@ -1097,6 +1149,37 @@ function SortMenu<K extends string>(props: {
         ) : null}
       </View>
     </View>
+  );
+}
+
+/** A project's collapsible header: its label, then what is running, waiting and failed in it (blocked on a human in amber, waiting on dependencies teal). */
+function ProjectHeader(props: { theme: Theme; label: string; counts: ProjectCounts; open: boolean; onPress(): void }) {
+  const { t } = useTranslation(messages);
+  const { theme, counts } = props;
+  const parts = [
+    { key: "needsYou", count: counts.needsYou, tone: "waiting" as const, text: t("cards.byProject.needsYou", { count: counts.needsYou }) },
+    { key: "waiting", count: counts.waiting, tone: "dependency" as const, text: t("cards.byProject.waiting", { count: counts.waiting }) },
+    { key: "running", count: counts.running, tone: "running" as const, text: t("cards.byProject.running", { count: counts.running }) },
+    { key: "failed", count: counts.failed, tone: "failed" as const, text: t("cards.byProject.failed", { count: counts.failed }) },
+  ].filter((part) => part.count > 0);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${props.label}: ${t(props.open ? "cards.byProject.collapse" : "cards.byProject.expand")}`}
+      accessibilityState={{ expanded: props.open }}
+      onPress={props.onPress}
+      style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8, paddingBottom: 6, borderBottomWidth: 1, borderBottomColor: theme.colors.border }}
+    >
+      <Icon name={props.open ? "ChevronDown" : "ChevronRight"} size={16} color={theme.colors.foregroundMuted} />
+      <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: 17, fontWeight: "700" }}>
+        {props.label}
+      </Text>
+      {parts.map((part) => (
+        <Text key={part.key} style={{ color: semanticColor(theme, part.tone), fontSize: 13, fontWeight: "600" }}>
+          {part.text}
+        </Text>
+      ))}
+    </Pressable>
   );
 }
 
