@@ -242,6 +242,8 @@ const RawScriptStepSchema = z
     poll: z.string().optional(),
     /** Run a check at once when a matching bus event is emitted, instead of waiting for the next poll. Needs `poll` (the safety net). */
     wake_on: RawWakeOnSchema.optional(),
+    /** Windows only: the program that runs the script, given its path (`bash`, `python`). Default: by extension, `.sh` through Git for Windows' bash. Ignored elsewhere. */
+    interpreter: z.string().min(1).optional(),
   })
   .strict();
 
@@ -2283,12 +2285,14 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     let script: string | undefined;
     let pollMs: number | undefined;
     let wakeOn: WakeOn | undefined;
+    let interpreter: string | undefined;
     if (rawStep.wake_on !== undefined) err(`${where}: \`wake_on\` only applies to a script step (under \`script:\`)`);
     if (rawStep.admit !== undefined) err(`${where}: \`admit\` goes under \`queue:\` on a stage of a singleton: write \`queue: { admit: { script: x.sh, poll: 10m } }\``);
     if (scriptStep) {
       const checked = await checkScript(root, scriptStep.run);
       if ("error" in checked) err(`${where}: script.run: ${checked.error}`);
       else script = `${folder.relDir}/scripts/${checked.name}`;
+      interpreter = scriptStep.interpreter;
       if (scriptStep.poll !== undefined) {
         pollMs = parseDuration(scriptStep.poll) ?? undefined;
         if (pollMs === undefined) err(`${where}: script.poll: expected a duration such as 30s or 1m`);
@@ -2455,6 +2459,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (gateDecider) step.decider = gateDecider;
     if (script !== undefined) step.script = script;
     if (pollMs !== undefined) step.pollMs = pollMs;
+    if (interpreter !== undefined) step.interpreter = interpreter;
     if (wakeOn && wakeOn.length > 0) step.wakeOn = wakeOn;
     if (rawStep.settle !== undefined && !isGate && !task) {
       const effects = rawStep.settle.effects ?? {};
