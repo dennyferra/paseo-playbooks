@@ -15,7 +15,8 @@ import { blockersText, isActive, isPaused, isPipeline, isTerminal, type Gate, ty
 import { slowDetail, slowView } from "../shared/slow";
 import { useSlowSteps } from "./slow";
 import { groupByProject, type ProjectCounts } from "./project-groups";
-import { ATTENTION_SHOWN, blockKey, blocksOf, columnAt, columnsOf, columnState, openStepTones, dotTones, expandedBlocksOf, mainSteps, NOTHING_EXPANDED, summarizeGroup, toggleKey, type CollapseState, type StepTone, type Column, type Expanded, type GroupSummary } from "./run-collapse";
+import { ATTENTION_SHOWN, blockKey, blocksOf, columnsOf, columnState, openStepTones, expandedBlocksOf, mainSteps, NOTHING_EXPANDED, summarizeGroup, toggleKey, type CollapseState, type StepTone, type Column, type Expanded, type GroupSummary } from "./run-collapse";
+import { runLine, runTone, toneColor, type Tone } from "./run-line";
 import { laneTone } from "./lane-tone";
 import { TONE_RANK } from "./tone-color";
 import { AnalyticsView } from "./analytics";
@@ -242,31 +243,6 @@ function gateKindLabel(t: T, gate: Gate): string {
   return gate.kind === "ask" ? t("cards.gate.answer") : gate.kind === "loop_limit" ? t("cards.gate.loopLimit") : gate.kind === "admission" ? t("cards.gate.admission") : gate.kind === "permission" ? t("cards.gate.permission") : gate.kind === "manager_question" ? t("cards.gate.question") : t("cards.gate.decide");
 }
 
-/**
- * What a run is doing, as a colour: blue working, orange waiting (a decision or a free slot),
- * teal waiting on other PRs or runs, green done and not opened yet, violet paused, grey done and opened, red failed or canceled.
- */
-type Tone = "running" | "waiting" | "dependency" | "paused" | "done" | "seen" | "failed";
-
-function toneColor(theme: Theme, tone: Tone): string {
-  switch (tone) {
-    case "waiting":
-      return semanticColor(theme, "waiting");
-    case "running":
-      return semanticColor(theme, "running");
-    case "done":
-      return semanticColor(theme, "done");
-    case "failed":
-      return semanticColor(theme, "failed");
-    case "paused":
-      return semanticColor(theme, "paused");
-    case "dependency":
-      return semanticColor(theme, "dependency");
-    default:
-      return theme.colors.foregroundMuted;
-  }
-}
-
 function toneIcon(tone: Tone): string {
   switch (tone) {
     case "running":
@@ -302,6 +278,10 @@ export function holdText(t: T, locale: string, hold: { reason: string; retryAt: 
  * the columns of every live step, and its tone.
  */
 function progress(t: T, locale: string, run: RunSummary): { position: number; marks: number[]; tone: Tone; status: string } {
+  return { ...progressStatus(t, locale, run), tone: runTone(run, isActive(run)) };
+}
+
+function progressStatus(t: T, locale: string, run: RunSummary): { position: number; marks: number[]; tone: Tone; status: string } {
   const steps = mainSteps(run);
   const done = steps.length;
 
@@ -1475,7 +1455,6 @@ function RunRow(props: {
   const toast = useToast();
   const { t, locale } = useTranslation(messages);
   const state = progress(t, locale, run);
-  const color = toneColor(theme, state.tone);
   const history = useMemo(() => [...props.runs.values()].map(slowView), [props.runs]);
   const slow = useSlowSteps(slowView(run), history);
   const slowIds = Object.keys(slow);
@@ -1487,11 +1466,9 @@ function RunRow(props: {
   const columns = [...shape.columns.map((column) => column.label), t("cards.status.done")];
   const tints = shape.columns.map((column) => (column.block ? stateTint(theme, columnState([run], column)) : undefined));
   const stepTints = openStepTones([run], shape.columns, shape.blocks, props.openBlocks).map((tone) => stepTint(theme, tone));
-  const dotTints = dotTones([run], shape.columns).map((tone) => stepTint(theme, tone));
   // The line is drawn on the folded columns: a folded block holds the marks of the steps inside it.
   const doneColumn = shape.columns.length;
-  const position = columnAt(shape.columnOfStep, doneColumn, state.position);
-  const marks = [...new Set(state.marks.map((mark) => columnAt(shape.columnOfStep, doneColumn, mark)))];
+  const { color, position, marks } = runLine(theme, state.tone, shape.columnOfStep, doneColumn, state.position, state.marks);
   const markSeen = useRpc(markRunSeenRpc);
   const refresh = useStoreRefresh();
   /** Opening a finished run from here marks it seen: a green done run turns grey. */
@@ -1585,13 +1562,13 @@ function RunRow(props: {
             <StepLabels theme={theme} columns={columns} tints={tints} stepTints={stepTints} onPressLabel={(index) => shape.columns[index]?.block && props.onToggleBlock(shape.columns[index]!.block!.id)} />
           </View>
           <View style={{ flexDirection: "row" }}>
-            <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} columnColors={dotTints} moving={isMoving(state.tone)} />
+            <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} moving={isMoving(state.tone)} />
           </View>
         </>
       ) : (
         <View style={{ flexDirection: "row", alignItems: "center" }}>
           {title}
-          <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} columnColors={dotTints} moving={isMoving(state.tone)} />
+          <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} moving={isMoving(state.tone)} />
           {actions}
         </View>
       )}
@@ -1856,11 +1833,10 @@ const TICK = 5;
  * A track with a tick per column, filled in the run's colour up to its position, and a ring on
  * each live step (several when parallel steps run at once) that pulses while the run moves.
  */
-function ProgressLine(props: { theme: Theme; total: number; position: number; marks: number[]; color: string; /** Per column, the colour of that column's own step (or a folded block's worst state): the run's colour never paints a step's dot. Given, the filled track is neutral. */ columnColors?: (string | undefined)[]; moving: boolean }) {
+function ProgressLine(props: { theme: Theme; total: number; position: number; marks: number[]; color: string; moving: boolean }) {
   const { theme, total, position, marks, color } = props;
-  const filled = props.columnColors ? (withAlpha(theme.colors.foregroundMuted, 0.6) ?? theme.colors.foregroundMuted) : (withAlpha(color, 0.75) ?? color);
+  const filled = withAlpha(color, 0.75) ?? color;
   const pulse = usePulse(props.moving);
-  const own = (index: number) => props.columnColors?.[index];
   return (
     <View
       accessibilityRole="progressbar"
@@ -1880,16 +1856,14 @@ function ProgressLine(props: { theme: Theme; total: number; position: number; ma
               width: TICK,
               height: TICK,
               borderRadius: TICK / 2,
-              backgroundColor: own(index) ?? (index <= position ? filled : theme.colors.surface1),
+              backgroundColor: index <= position ? filled : theme.colors.surface1,
               borderWidth: 1,
-              borderColor: own(index) ?? (index <= position ? filled : theme.colors.border),
+              borderColor: index <= position ? filled : theme.colors.border,
             }}
           />
         ),
       )}
-      {marks.map((index) => {
-        const color = own(index) ?? props.color;
-        return (
+      {marks.map((index) => (
         <View key={`mark-${index}`} style={{ position: "absolute", left: at(index, total), marginLeft: -RING / 2, width: RING, height: RING }}>
           {props.moving ? (
             <Animated.View
@@ -1919,8 +1893,7 @@ function ProgressLine(props: { theme: Theme; total: number; position: number; ma
             <View style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: color }} />
           </View>
         </View>
-        );
-      })}
+      ))}
     </View>
   );
 }
