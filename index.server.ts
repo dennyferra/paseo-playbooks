@@ -171,9 +171,10 @@ export default function contribute(server: PluginServerContext) {
     }),
   );
 
-  handle(listPlaybooks, async ({ workspaceId }) => {
-    const workspace = await runtime.peekWorkspace(workspaceId);
-    if (!workspace) throw new UserError("workspace not found");
+  handle(listPlaybooks, async ({ workspaceId, project }) => {
+    // A project with no workspace is read from its root checkout (the Run Playbook form lists every project of the registry).
+    const workspace = workspaceId ? await runtime.peekWorkspace(workspaceId) : project ? await runtime.projectCheckout(project) : null;
+    if (!workspace) throw new UserError(workspaceId ? "workspace not found" : "project not found");
     const loaded = await loadPlaybooks(workspace.workspaceDirectory ?? workspace.projectRootPath, { projectId: workspace.projectId });
     // The profiles on offer come from the project's main checkout, the same for every workspace of the project.
     const offered = await projectProfiles(workspace.projectRootPath, workspace.projectId);

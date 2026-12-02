@@ -5720,6 +5720,17 @@ export class Runtime {
     return this.workspaces.get(workspaceId, { confirm: true });
   }
 
+  /**
+   * A registered project's root checkout, standing in for a workspace when the project has none (the Run Playbook form lists
+   * every project of the registry). The id and root come from the panel: they must match a project of the daemon's registry.
+   */
+  async projectCheckout(project: { id: string; root: string }): Promise<{ id: string; projectId: string; projectRootPath: string; workspaceDirectory: string }> {
+    const { projects } = await this.api().projects.list();
+    const known = projects.find((candidate) => candidate.projectId === project.id && candidate.projectRootPath === project.root);
+    if (!known) throw new UserError("project not found");
+    return { id: "", projectId: known.projectId, projectRootPath: known.projectRootPath, workspaceDirectory: known.projectRootPath };
+  }
+
   /** Like `lookupWorkspace`, but a miss inside the miss-refetch gap is null without asking the daemon (it may be uncertain): for hot, non-critical reads only. */
   peekWorkspace(workspaceId: string) {
     return this.workspaces.get(workspaceId);
@@ -6798,10 +6809,16 @@ export class Runtime {
     quotaExempt?: boolean | undefined;
     /** A fan-out step starting a child run: its id (reserved before the workspace exists) and its parent link. */
     child?: { runId: string; parent: NonNullable<Run["parent"]> } | undefined;
+    /** A project with no workspace: its id and root checkout, instead of `workspaceId` (empty). The run always starts in a new workspace. */
+    project?: { id: string; root: string } | undefined;
   }) {
+    if (input.project && !input.workspaceId) {
+      // No workspace to start in: whatever the caller asked for (this workspace, a given agent), the run gets a new one.
+      input = { ...input, agentId: undefined, sameWorkspace: false };
+    }
     if (input.workspaceName?.trim() && (input.agentId || input.sameWorkspace)) throw new UserError("workspaceName names a new workspace: it does not apply when the run starts in this one");
-    const workspace = await this.lookupWorkspace(input.workspaceId);
-    if (!workspace) throw new UserError("workspace not found");
+    const workspace = input.workspaceId ? await this.lookupWorkspace(input.workspaceId) : input.project ? await this.projectCheckout(input.project) : null;
+    if (!workspace) throw new UserError(input.workspaceId ? "workspace not found" : "project not found");
     const workspaceDir = workspace.workspaceDirectory ?? workspace.projectRootPath;
     const loaded = await loadPlaybooks(workspaceDir, { projectId: workspace.projectId });
     const entry = lookup(loaded.entries, input.playbook);
