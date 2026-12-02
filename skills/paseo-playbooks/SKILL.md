@@ -248,7 +248,12 @@ waiting inside the turn with a bounded foreground poll, never on a Monitor, back
 command or timer).
 
 A `readonly` role may still run commands (tests, linters) but must leave tracked files,
-the index and HEAD unchanged; build output in ignored files is fine.
+the index and HEAD unchanged; build output in ignored files is fine. The git reads of the guard are
+retried (3 tries, 200 ms then 600 ms apart, 30 s each); if the checkout still cannot be read at the end
+of the step, the attempt fails as an infrastructure error (`infra_unreadable_checkout`, detail "the
+checkout could not be read"), not as a violation, and the step is retried without using one of its
+`retries` (3 times per step at most). If the starting snapshot cannot be read, the step runs with the
+guard not armed and the run history says so (`guard_not_armed`).
 
 ## A playbook
 
@@ -1253,7 +1258,9 @@ isolation: { mode: worktree, submodules: [ops/api, ops/web], base: main }   # bl
 - **Guard**: when each step ends, the plugin compares the original workspace checkout (`HEAD` and
   `git status`, untracked files included) with its state at run start. Any change fails the step ("isolation
   guard", naming the changed paths) and is told to the manager. A `readonly` role's check covers the worktree.
-  When the run ends the same check runs; on a change the worktree is kept and the manager is told.
+  When the run ends the same check runs; on a change the worktree is kept and the manager is told. A checkout
+  that cannot be read (after retries) is an infrastructure error (`infra_unreadable_checkout`), not a change:
+  the step is retried and no worktree is kept for it.
 - **Submodules** (`submodules`): `none` (default) leaves them empty: agents run
   `git submodule update --init -- <path>` for the ones they need (the preamble says so). `all` or a list
   links each as a detached worktree of the workspace's own clone of it, at the commit the worktree pins
