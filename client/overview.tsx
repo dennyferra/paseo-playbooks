@@ -15,7 +15,7 @@ import { blockersText, isActive, isPaused, isPipeline, isTerminal, type Gate, ty
 import { slowDetail, slowView } from "../shared/slow";
 import { useSlowSteps } from "./slow";
 import { groupByProject, type ProjectCounts } from "./project-groups";
-import { ATTENTION_SHOWN, blockKey, blocksOf, columnAt, columnsOf, columnState, openStepTones, expandedBlocksOf, mainSteps, NOTHING_EXPANDED, summarizeGroup, toggleKey, type CollapseState, type StepTone, type Column, type Expanded, type GroupSummary } from "./run-collapse";
+import { ATTENTION_SHOWN, blockKey, blocksOf, columnAt, columnsOf, columnState, openStepTones, dotTones, expandedBlocksOf, mainSteps, NOTHING_EXPANDED, summarizeGroup, toggleKey, type CollapseState, type StepTone, type Column, type Expanded, type GroupSummary } from "./run-collapse";
 import { laneTone } from "./lane-tone";
 import { TONE_RANK } from "./tone-color";
 import { AnalyticsView } from "./analytics";
@@ -1487,6 +1487,7 @@ function RunRow(props: {
   const columns = [...shape.columns.map((column) => column.label), t("cards.status.done")];
   const tints = shape.columns.map((column) => (column.block ? stateTint(theme, columnState([run], column)) : undefined));
   const stepTints = openStepTones([run], shape.columns, shape.blocks, props.openBlocks).map((tone) => stepTint(theme, tone));
+  const dotTints = dotTones([run], shape.columns).map((tone) => stepTint(theme, tone));
   // The line is drawn on the folded columns: a folded block holds the marks of the steps inside it.
   const doneColumn = shape.columns.length;
   const position = columnAt(shape.columnOfStep, doneColumn, state.position);
@@ -1584,13 +1585,13 @@ function RunRow(props: {
             <StepLabels theme={theme} columns={columns} tints={tints} stepTints={stepTints} onPressLabel={(index) => shape.columns[index]?.block && props.onToggleBlock(shape.columns[index]!.block!.id)} />
           </View>
           <View style={{ flexDirection: "row" }}>
-            <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} columnColors={stepTints} moving={isMoving(state.tone)} />
+            <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} columnColors={dotTints} moving={isMoving(state.tone)} />
           </View>
         </>
       ) : (
         <View style={{ flexDirection: "row", alignItems: "center" }}>
           {title}
-          <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} columnColors={stepTints} moving={isMoving(state.tone)} />
+          <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} columnColors={dotTints} moving={isMoving(state.tone)} />
           {actions}
         </View>
       )}
@@ -1855,9 +1856,9 @@ const TICK = 5;
  * A track with a tick per column, filled in the run's colour up to its position, and a ring on
  * each live step (several when parallel steps run at once) that pulses while the run moves.
  */
-function ProgressLine(props: { theme: Theme; total: number; position: number; marks: number[]; color: string; /** Per column, the colour of a step of an open block: it overrides the run's colour for that tick or mark. */ columnColors?: (string | undefined)[]; moving: boolean }) {
+function ProgressLine(props: { theme: Theme; total: number; position: number; marks: number[]; color: string; /** Per column, the colour of that column's own step (or a folded block's worst state): the run's colour never paints a step's dot. Given, the filled track is neutral. */ columnColors?: (string | undefined)[]; moving: boolean }) {
   const { theme, total, position, marks, color } = props;
-  const filled = withAlpha(color, 0.75) ?? color;
+  const filled = props.columnColors ? (withAlpha(theme.colors.foregroundMuted, 0.6) ?? theme.colors.foregroundMuted) : (withAlpha(color, 0.75) ?? color);
   const pulse = usePulse(props.moving);
   const own = (index: number) => props.columnColors?.[index];
   return (
