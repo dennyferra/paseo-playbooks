@@ -653,6 +653,12 @@ export const PlaybookSchema = z.object({
       }),
     )
     .default({}),
+  /**
+   * `groups`: presentation only (ADR 2026-12-02-step-groups). Neighbouring main steps the Playbooks screen can fold into one
+   * column. `steps` are run step ids in file order (a `playbook:` step stands for all the steps it expanded into).
+   * Nothing in scheduling reads them. Unset on runs from before groups.
+   */
+  groups: z.array(z.object({ id: z.string(), title: z.string(), steps: z.array(z.string()) })).default([]),
   /** After-tasks, in file order. Their steps are in `steps`, marked with `afterTask`. */
   after: z.array(AfterTaskSchema).default([]),
 });
@@ -1350,7 +1356,7 @@ export const StepSummarySchema = StepSchema.pick({
 export type StepSummary = z.infer<typeof StepSummarySchema>;
 
 /** The part of a playbook the Playbooks screen needs: its identity, stages, block titles and step summaries. */
-export const PlaybookSummarySchema = PlaybookSchema.pick({ id: true, title: true, description: true, singleton: true, blocks: true, slowWarning: true }).extend({
+export const PlaybookSummarySchema = PlaybookSchema.pick({ id: true, title: true, description: true, singleton: true, blocks: true, groups: true, slowWarning: true }).extend({
   /** A singleton's outcomes (the first is the normal finish): what tells a job whose hand-off is pending. */
   outcomes: z.array(z.string()).default([]),
   steps: z.array(StepSummarySchema),
@@ -1481,7 +1487,7 @@ const TITLE_MAX = 200;
 
 export function summarizeRun(run: Run, quotaPriority: RunPriorityView | null = null): RunSummary {
   const text = Object.values(run.inputs).find((value): value is string => typeof value === "string" && value.trim() !== "");
-  const { id, title, description, singleton, blocks, slowWarning, outcomes } = run.playbook;
+  const { id, title, description, singleton, blocks, groups, slowWarning, outcomes } = run.playbook;
   return {
     id: run.id,
     playbook: {
@@ -1491,6 +1497,7 @@ export function summarizeRun(run: Run, quotaPriority: RunPriorityView | null = n
       description,
       singleton,
       blocks,
+      groups,
       slowWarning,
       steps: run.playbook.steps.map(({ id, title, shortTitle, description, kind, when, branch, needs, outcomes, on, choices, afterTask }) => ({
         id,

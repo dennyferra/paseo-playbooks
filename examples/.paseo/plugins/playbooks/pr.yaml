@@ -3,6 +3,9 @@ description: Investigate a request, implement it, open a PR and babysit it until
 manager:
   prompt: Before you accept the implement step, check that its PR exists and targets the base branch.
 
+groups:
+  - { id: build, title: Build and check, steps: [implement, review, local_qa] }
+
 inputs:
   request:
     type: string

@@ -78,6 +78,27 @@ describe("columnsOf", () => {
   });
 });
 
+describe("declared groups", () => {
+  const r = run("1", {});
+  const steps = r.playbook.steps;
+  const withGroups = (groups: { id: string; title: string; steps: string[] }[]) => ({ ...r.playbook, groups });
+  it("folds a group like a block, and tints it with the worst state of its steps", () => {
+    const blocks = blocksOf({ blocks: {}, groups: [{ id: "start", title: "Start", steps: ["a", "pr.build"] }] }, steps);
+    expect(blocks.map((b) => b.id)).toEqual(["start"]);
+    const { columns } = columnsOf(steps, blocks, new Set());
+    expect(columns.map((c) => c.label)).toEqual(["Start", "pr.test", "z"]);
+    expect(columnState([run("1", { a: "completed", "pr.build": "failed" })], columns[0]!)).toBe("failed");
+  });
+  it("a group that holds a whole sub-playbook is one block, not two", () => {
+    const blocks = blocksOf(withGroups([{ id: "merge", title: "Merge", steps: ["a", "pr.build", "pr.test"] }]), steps);
+    expect(blocks.map((b) => b.id)).toEqual(["merge"]);
+    expect(columnsOf(steps, blocks, new Set()).columns.map((c) => c.label)).toEqual(["Merge", "z"]);
+  });
+  it("ignores steps a run skipped, and a group left with one step", () => {
+    expect(blocksOf(withGroups([{ id: "g", title: "G", steps: ["a", "z"] }]), [{ id: "a" }, { id: "x" }])).toEqual([]);
+  });
+});
+
 describe("runState", () => {
   it("is failed, paused, waiting (gate), dependency, done or running", () => {
     expect(runState(run("1", {}, { status: "failed" }))).toBe("failed");

@@ -888,6 +888,7 @@ function LoopLines(props: {
 function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: number; loops: LoopEdge[]; loopGroups: LoopGroup[]; titleOf(id: string): string; selectedLoop: string | null; loopTarget: boolean; inLoops: boolean; pinned: boolean; onHover(over: boolean): void; onTogglePin(): void; onToggleLoop(key: string): void; onBoxHeight(height: number): void }) {
   const { step, run, theme, playbook, highlighted } = props;
   const { t, locale } = useTranslation(messages);
+  const group = playbook.groups.find((candidate) => candidate.steps.includes(step.id));
   const state = run?.steps[step.id];
   const attempts = state?.attempts ?? [];
   const latest = attempts.at(-1);
@@ -973,6 +974,7 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={[
+            ...(group ? [group.title] : []),
             t("graph.node.label", { title: stepTitle(step), kind: kindName, subtitle }),
             ...(stateLabel ? [stateLabel] : []),
             ...props.loops.map((loop) => (loop.max !== undefined ? t("graph.node.loopBackMax", { outcome: loop.outcome, to: loop.to, count: loop.count, max: loop.max }) : t("graph.node.loopBack", { outcome: loop.outcome, to: loop.to }))),
@@ -984,6 +986,12 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
           onHoverOut={() => props.onHover(false)}
           style={{ paddingHorizontal: 8, paddingVertical: 6, gap: 2 }}
         >
+          {/* A declared group of steps (ADR 2026-12-02-step-groups): its title, so the graph says which steps belong together. */}
+          {group ? (
+            <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+              {group.title}
+            </Text>
+          ) : null}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             <Icon name={isGate ? "Diamond" : nodeIcon(nodeState)} size={13} color={nodeState === "definition" ? theme.colors.foregroundMuted : color} />
             <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
