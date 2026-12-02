@@ -56,7 +56,8 @@ import {
 import { summarizeRun } from "./shared/types";
 import { leanRun, stepDetail } from "./shared/lean";
 import { readEventCoreConfig, setProjectProfile } from "./server/config";
-import { hasPlaybooks, loadPlaybooks, projectProfiles } from "./server/loader";
+import { hasPlaybooks, loadPlaybooksForDisplay, projectProfilesForDisplay } from "./server/loader";
+import { invalidateDisplayCache } from "./server/display-cache";
 import { GATE_LABEL, Runtime, STEP_LABEL, UserError } from "./server/runtime";
 import { saveAttachment } from "./server/attachments";
 import { readRichImage, richImageRoots } from "./server/rich-image";
@@ -162,11 +163,15 @@ export default function contribute(server: PluginServerContext) {
       await runtime.onAgentArchived(agent.id, agent.parentAgentId);
     }),
   );
-  server.on("workspace.created", () => runtime.invalidateWorkspaces());
+  server.on("workspace.created", () => {
+    runtime.invalidateWorkspaces();
+    invalidateDisplayCache();
+  });
   server.on("workspace.archived", ({ workspace }, context) =>
     quietly("workspace.archived", async () => {
       await enter(context.paseo);
       runtime.invalidateWorkspaces();
+      invalidateDisplayCache();
       await runtime.onWorkspaceArchived(workspace.id);
     }),
   );
@@ -175,9 +180,9 @@ export default function contribute(server: PluginServerContext) {
     // A project with no workspace is read from its root checkout (the Run Playbook form lists every project of the registry).
     const workspace = workspaceId ? await runtime.peekWorkspace(workspaceId) : project ? await runtime.projectCheckout(project) : null;
     if (!workspace) throw new UserError(workspaceId ? "workspace not found" : "project not found");
-    const loaded = await loadPlaybooks(workspace.workspaceDirectory ?? workspace.projectRootPath, { projectId: workspace.projectId });
+    const loaded = await loadPlaybooksForDisplay(workspace.workspaceDirectory ?? workspace.projectRootPath, { projectId: workspace.projectId });
     // The profiles on offer come from the project's main checkout, the same for every workspace of the project.
-    const offered = await projectProfiles(workspace.projectRootPath, workspace.projectId);
+    const offered = await projectProfilesForDisplay(workspace.projectRootPath, workspace.projectId);
     return { ...loaded, projectId: workspace.projectId, profiles: offered.profiles, diagnostics: [...offered.diagnostics, ...loaded.diagnostics.filter((note) => !offered.diagnostics.includes(note))] };
   });
   handle(setProfileRpc, async ({ projectId, profile, active }) => ({ active: await setProjectProfile(projectId, profile, active) }));
@@ -188,7 +193,7 @@ export default function contribute(server: PluginServerContext) {
       const workspace = await runtime.peekWorkspace(workspaceId).catch(() => null);
       if (workspace) projects.set(projectId, { projectId, label: workspace.projectDisplayName || path.basename(workspace.projectRootPath), root: workspace.projectRootPath });
     }
-    return { projects: await Promise.all([...projects.values()].map(async ({ projectId, label, root }) => ({ projectId, label, ...(await projectProfiles(root, projectId)) }))) };
+    return { projects: await Promise.all([...projects.values()].map(async ({ projectId, label, root }) => ({ projectId, label, ...(await projectProfilesForDisplay(root, projectId)) }))) };
   });
   handle(createExampleRpc, async ({ workspaceId }) => {
     const workspace = await runtime.lookupWorkspace(workspaceId);

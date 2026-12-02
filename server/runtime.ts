@@ -49,7 +49,8 @@ import { workspaceTitle } from "../shared/workspace-name";
 import { createWorktree, diskUsedFraction, dirtyPaths, purgeScratch, linkedSubmodules, listWorktreeDirs, pruneWorktrees, unpushedCommits, removeWorktree, repoOfWorktree, worktreeBranch, worktreePath } from "./worktree";
 import { chooseDefinition, definitionMismatch, isAdoptable, readAtRef, resolveForNewRun, shortReason, workspaceWarning } from "./fresh";
 import { runWorktreeTeardown } from "./teardown";
-import { gatesOnBehalfSetting, wardenPrSetting, loadPlaybooks, loadSidekick, type SidekickConfig, type SidekickProviders } from "./loader";
+import { invalidateDisplayCache } from "./display-cache";
+import { gatesOnBehalfSetting, wardenPrSetting, loadPlaybooks, loadPlaybooksForDisplay, loadSidekick, loadSidekickForDisplay, type SidekickConfig, type SidekickProviders } from "./loader";
 import { findEntry, isGlobalPlaybook } from "../shared/repos";
 
 /** The entry a stored or typed playbook id means: bare ids resolve to the one namespaced entry (and the reverse); ambiguity or absence gives undefined. */
@@ -2132,6 +2133,7 @@ export class Runtime {
    * origin/<branch>; when the playbook there is invalid (or missing), the workspace checkout is the source, said in `note`.
    */
   async refreshScripts(runId: string, reason: string, by: string): Promise<RefreshResult> {
+    invalidateDisplayCache();
     const run = this.store.get(runId);
     if (!run) throw new UserError(`unknown run "${runId}"`);
     if (isGlobalPlaybook(run.playbook.id)) throw new UserError("global scripts are loaded from the daemon's playbook library and have no project git ref to refresh from");
@@ -2928,7 +2930,7 @@ export class Runtime {
           // The project's main checkout, not whichever workspace the panel listed first (an old run worktree may predate a change of
           // the defaults); isolated playbooks then come from their base on origin, as `list_playbooks` and a new run resolve them.
           const root = workspace.projectRootPath;
-          const loaded = await loadPlaybooks(root, { projectId }).catch(() => null);
+          const loaded = await loadPlaybooksForDisplay(root, { projectId }).catch(() => null);
           const resolved = loaded ? await resolveForNewRun(root, loaded).catch(() => loaded.entries.map((entry) => ({ entry }))) : [];
           const sets = new Map<string, { repos: string[]; config: RateLimitsConfig }>();
           // The largest measured cost of one step among the project's playbooks, per provider and window (the throttle's fallback need).
@@ -6972,7 +6974,7 @@ export class Runtime {
         const project = await this.projectOf(workspaceId).catch(() => null);
         if (!project) return null;
         const record = registry[projectId];
-        const [load, agent] = await Promise.all([loadSidekick(project.root, { projectId }), record ? this.api().agents.ref(record.agentId).refresh().catch(() => null) : null]);
+        const [load, agent] = await Promise.all([loadSidekickForDisplay(project.root, { projectId }), record ? this.api().agents.ref(record.agentId).refresh().catch(() => null) : null]);
         const mine = open.filter((run) => run.projectId === projectId);
         return {
           projectId,

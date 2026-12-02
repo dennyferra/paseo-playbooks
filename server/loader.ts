@@ -1,4 +1,6 @@
-import { access, constants, readdir, readFile, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, mapLimit, prefetch, readdir, readFile, stat, withReadScope } from "./fsio";
+import { displayCached, displayKey } from "./display-cache";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
@@ -1054,8 +1056,13 @@ async function readText(file: string): Promise<string | null> {
 }
 
 async function readYaml(file: string, rel: string): Promise<{ value: unknown } | { error: string }> {
+  return (await readYamlIfPresent(file, rel)) ?? { error: `${rel}: file not found` };
+}
+
+/** The YAML file read and parsed once: null when it does not exist. */
+async function readYamlIfPresent(file: string, rel: string): Promise<{ value: unknown } | { error: string } | null> {
   const text = await readText(file);
-  if (text === null) return { error: `${rel}: file not found` };
+  if (text === null) return null;
   try {
     return { value: parseYaml(text) ?? {} };
   } catch (error) {
@@ -1165,8 +1172,8 @@ async function loadManagerText(root: string, relDir: string): Promise<{ text: st
 async function loadDefaults(root: string, relDir: string): Promise<{ defaults: RawDefaults; errors: string[] }> {
   const file = path.join(root, "defaults", "main.yaml");
   const rel = `${relDir}/defaults/main.yaml`;
-  if ((await readText(file)) === null) return { defaults: {}, errors: [] };
-  const raw = await readYaml(file, rel);
+  const raw = await readYamlIfPresent(file, rel);
+  if (raw === null) return { defaults: {}, errors: [] };
   if ("error" in raw) return { defaults: {}, errors: [raw.error] };
   const parsed = RawDefaultsSchema.safeParse(raw.value);
   if (!parsed.success) return { defaults: {}, errors: formatZodError(rel, parsed.error) };
@@ -1442,15 +1449,28 @@ export interface SidekickLoadOptions {
  * first playbooks folder that has a `sidekick/` directory (the legacy location, read as before). The profile that holds
  * it supplies its tiers, `agent_rules` and `providers`. A directory, so it never takes the id of a playbook.
  */
-export async function loadSidekick(workspaceDir: string, options: SidekickLoadOptions = {}): Promise<SidekickLoad> {
+export function loadSidekick(workspaceDir: string, options: SidekickLoadOptions = {}): Promise<SidekickLoad> {
+  return withReadScope(() => loadSidekickIn(workspaceDir, options));
+}
+
+/**
+ * `loadSidekick` for a screen (the Sidekick listing): the result of the last few seconds is reused (see display-cache.ts).
+ * What starts or restarts a Sidekick reads with `loadSidekick`.
+ */
+export function loadSidekickForDisplay(workspaceDir: string, options: SidekickLoadOptions = {}): Promise<SidekickLoad> {
+  return displayCached(displayKey("sidekick", workspaceDir, options.projectId, options.activeProfiles), () => loadSidekick(workspaceDir, options));
+}
+
+async function loadSidekickIn(workspaceDir: string, options: SidekickLoadOptions): Promise<SidekickLoad> {
   const profilesRel = `${PLAYBOOKS_DIRS[0]}/${PROFILES_DIR}`;
-  const requested = options.activeProfiles ?? (options.projectId ? await readProjectProfiles(options.projectId) : []);
-  const inProfiles: string[] = [];
-  for (const { name, root } of (await scanProfiles(workspaceDir)).found) {
-    if (requested.includes(name) && (await listFolder(path.join(root, "sidekick"))) !== null) inProfiles.push(name);
-  }
-  const legacy: string[] = [];
-  for (const relDir of PLAYBOOKS_DIRS) if ((await listFolder(path.join(workspaceDir, relDir, "sidekick"))) !== null) legacy.push(relDir);
+  const [requested, scan, legacyFound] = await Promise.all([
+    options.activeProfiles ?? (options.projectId ? readProjectProfiles(options.projectId) : []),
+    scanProfiles(workspaceDir),
+    Promise.all(PLAYBOOKS_DIRS.map(async (relDir) => ((await listFolder(path.join(workspaceDir, relDir, "sidekick"))) !== null ? relDir : null))),
+  ]);
+  const withSidekick = await mapLimit(scan.found.filter(({ name }) => requested.includes(name)), async ({ name, root }) => ((await listFolder(path.join(root, "sidekick"))) !== null ? name : null));
+  const inProfiles = withSidekick.filter((name) => name !== null);
+  const legacy = legacyFound.filter((relDir) => relDir !== null);
   const notes: string[] = [];
   if (inProfiles.length > 0) {
     const [first, ...others] = inProfiles;
@@ -1471,8 +1491,9 @@ async function readSidekickDir(repoRel: string, repoRoot: string, profile: strin
     const errors: string[] = [];
     const warnings: string[] = [...notes];
     let config: SidekickConfig = { watch: DEFAULT_SIDEKICK_WATCH };
-    if ((await readText(path.join(dir, "sidekick.yaml"))) !== null) {
-      const raw = await readYaml(path.join(dir, "sidekick.yaml"), `${rel}/sidekick.yaml`);
+    const [rawSidekick, instructionsText] = await Promise.all([readYamlIfPresent(path.join(dir, "sidekick.yaml"), `${rel}/sidekick.yaml`), readText(path.join(dir, "instructions.md"))]);
+    if (rawSidekick !== null) {
+      const raw = rawSidekick;
       if ("error" in raw) errors.push(raw.error);
       else {
         const parsed = RawSidekickSchema.safeParse(raw.value);
@@ -1547,10 +1568,9 @@ async function readSidekickDir(repoRel: string, repoRoot: string, profile: strin
       };
     }
     let instructions: string | null = null;
-    const text = await readText(path.join(dir, "instructions.md"));
-    if (text !== null) {
-      if (text.trim() === "") errors.push(`${rel}/instructions.md: empty`);
-      else instructions = text.trim();
+    if (instructionsText !== null) {
+      if (instructionsText.trim() === "") errors.push(`${rel}/instructions.md: empty`);
+      else instructions = instructionsText.trim();
     }
     return { configured: true, dir: rel, profile, config: errors.length > 0 ? null : config, instructions, errors, warnings };
   }
@@ -1631,8 +1651,7 @@ export async function hasPlaybooks(workspaceDir: string, options: { includeGloba
 
 async function listFolder(root: string): Promise<string[] | null> {
   try {
-    if (!(await stat(root)).isDirectory()) return null;
-    return await readdir(root);
+    return await readdir(root); // a missing path or a file is null too: one call, not stat + readdir
   } catch {
     return null;
   }
@@ -1641,10 +1660,33 @@ async function listFolder(root: string): Promise<string[] | null> {
 /** Folder of the profiles, inside the primary playbooks folder: `profiles/<id>/` is a repository like the folder itself. */
 const PROFILES_DIR = "profiles";
 
+/**
+ * Starts the reads a load of this repository will make, in parallel and at most FS_CONCURRENCY at a time, so that the
+ * sequential parsing below finds them done: the defaults, every playbook file, every role (role.yaml and instructions.md) and the
+ * check (stat, access) of every script. Only warms the read scope; what the load reports is unchanged.
+ */
+async function warmRepo(root: string, files: string[]): Promise<void> {
+  const [roles, scripts] = await Promise.all([
+    listFolder(path.join(root, "roles")),
+    listFolder(path.join(root, "scripts")),
+    prefetch([path.join(root, "defaults", "main.yaml"), path.join(root, "defaults", "manager.md"), ...files.map((name) => path.join(root, name))], (file) => readFile(file, "utf8")),
+  ]);
+  const roleFiles = (roles ?? []).flatMap((id) => [path.join(root, "roles", id, "role.yaml"), path.join(root, "roles", id, "instructions.md")]);
+  await Promise.all([
+    prefetch(roleFiles, (file) => readFile(file, "utf8")),
+    prefetch(scripts ?? [], async (name) => {
+      const file = path.join(root, "scripts", name);
+      await stat(file);
+      await access(file, constants.X_OK);
+    }),
+  ]);
+}
+
 /** Loads one repository folder (the playbooks folder itself, or a profile): its entries, using its own roles/, defaults/ and scripts/. */
 async function loadRepo(repo: string, root: string, relDir: string, names: string[]): Promise<PlaybookEntry[]> {
   const entries: PlaybookEntry[] = [];
   const files = names.filter((name) => /\.ya?ml$/.test(name)).sort();
+  await warmRepo(root, files);
   const { defaults, errors: mainErrors } = await loadDefaults(root, relDir);
   const { text: managerText, errors: managerErrors } = await loadManagerText(root, relDir);
   const defaultsErrors = [...mainErrors, ...managerErrors];
@@ -1695,10 +1737,11 @@ async function scanProfiles(dir: string): Promise<{ found: Array<{ name: string;
   const found: Array<{ name: string; root: string; files: string[] }> = [];
   const diagnostics: string[] = [];
   const profilesRel = `${PLAYBOOKS_DIRS[0]}/${PROFILES_DIR}`;
-  for (const name of ((await listFolder(path.join(dir, profilesRel))) ?? []).sort()) {
-    if (name.startsWith(".")) continue;
+  const names = ((await listFolder(path.join(dir, profilesRel))) ?? []).sort().filter((name) => !name.startsWith("."));
+  const listed = await mapLimit(names, (name) => listFolder(path.join(dir, profilesRel, name)));
+  for (const [index, name] of names.entries()) {
     const root = path.join(dir, profilesRel, name);
-    const files = await listFolder(root);
+    const files = listed[index]!;
     if (files === null) continue; // a stray file, not a profile
     if (name === DEFAULT_REPO || !ID.test(name)) {
       diagnostics.push(`${profilesRel}/${name}: not a profile (${name === DEFAULT_REPO ? "`default` is the main repository" : "profile folder names use lowercase letters, digits, - and _"}); ignored`);
@@ -1713,15 +1756,30 @@ async function scanProfiles(dir: string): Promise<{ found: Array<{ name: string;
  * The repositories a project offers, read from its main checkout (`root`), with the project's setting applied:
  * `default` first (its playbook files, active unless the project turned it off), then each profile.
  */
-export async function projectProfiles(root: string, projectId: string): Promise<{ profiles: ProfileInfo[]; diagnostics: string[] }> {
-  const active = await readProjectProfiles(projectId);
-  const { found, diagnostics } = await scanProfiles(root);
-  let defaultPlaybooks = 0;
-  for (const relDir of PLAYBOOKS_DIRS) defaultPlaybooks += ((await listFolder(path.join(root, relDir))) ?? []).filter((file) => /\.ya?ml$/.test(file)).length;
-  const globalFiles = ((await listFolder(globalPlaybooksDir())) ?? []).filter((file) => /\.ya?ml$/.test(file));
-  const globalRow: ProfileInfo[] = globalFiles.length > 0 ? [{ id: GLOBAL_REPO, active: await readProjectGlobal(projectId), playbooks: globalFiles.length, errors: [] }] : [];
+export function projectProfiles(root: string, projectId: string): Promise<{ profiles: ProfileInfo[]; diagnostics: string[] }> {
+  return withReadScope(() => projectProfilesIn(root, projectId));
+}
+
+/** `projectProfiles` for a screen: reused for a few seconds (see display-cache.ts). */
+export function projectProfilesForDisplay(root: string, projectId: string): Promise<{ profiles: ProfileInfo[]; diagnostics: string[] }> {
+  return displayCached(displayKey("profiles", root, projectId), () => projectProfiles(root, projectId));
+}
+
+async function projectProfilesIn(root: string, projectId: string): Promise<{ profiles: ProfileInfo[]; diagnostics: string[] }> {
+  const [active, scan, defaultFolders, globalFolder, defaultOn, globalOn] = await Promise.all([
+    readProjectProfiles(projectId),
+    scanProfiles(root),
+    Promise.all(PLAYBOOKS_DIRS.map((relDir) => listFolder(path.join(root, relDir)))),
+    listFolder(globalPlaybooksDir()),
+    readProjectDefault(projectId),
+    readProjectGlobal(projectId),
+  ]);
+  const { found, diagnostics } = scan;
+  const defaultPlaybooks = defaultFolders.reduce((sum, files) => sum + (files ?? []).filter((file) => /\.ya?ml$/.test(file)).length, 0);
+  const globalFiles = (globalFolder ?? []).filter((file) => /\.ya?ml$/.test(file));
+  const globalRow: ProfileInfo[] = globalFiles.length > 0 ? [{ id: GLOBAL_REPO, active: globalOn, playbooks: globalFiles.length, errors: [] }] : [];
   return {
-    profiles: [{ id: DEFAULT_REPO, active: await readProjectDefault(projectId), playbooks: defaultPlaybooks, errors: [] }, ...globalRow].concat(found.map(({ name, files }) => ({ id: name, active: active.includes(name), playbooks: files.filter((file) => /\.ya?ml$/.test(file)).length, errors: [] }))),
+    profiles: [{ id: DEFAULT_REPO, active: defaultOn, playbooks: defaultPlaybooks, errors: [] }, ...globalRow].concat(found.map(({ name, files }) => ({ id: name, active: active.includes(name), playbooks: files.filter((file) => /\.ya?ml$/.test(file)).length, errors: [] }))),
     diagnostics,
   };
 }
@@ -1744,7 +1802,19 @@ export interface LoadOptions {
  * A playbook of a profile goes by `<profile>:<id>`; the same bare id in two repositories is allowed (and reported),
  * the same id in both default folders is an error.
  */
-export async function loadPlaybooks(workspaceDir: string, options: LoadOptions = {}): Promise<LoadResult> {
+export function loadPlaybooks(workspaceDir: string, options: LoadOptions = {}): Promise<LoadResult> {
+  return withReadScope(() => loadPlaybooksIn(workspaceDir, options));
+}
+
+/**
+ * `loadPlaybooks` for a screen (the panel's list, the overview): the result of the last few seconds is reused (see display-cache.ts).
+ * Whatever reads a definition to run it (a run start, validate_playbooks, a restart, an admission check) uses `loadPlaybooks`.
+ */
+export function loadPlaybooksForDisplay(workspaceDir: string, options: LoadOptions = {}): Promise<LoadResult> {
+  return displayCached(displayKey("playbooks", workspaceDir, options.projectId, options.activeProfiles, options.includeGlobal, options.defaultActive), () => loadPlaybooks(workspaceDir, options));
+}
+
+async function loadPlaybooksIn(workspaceDir: string, options: LoadOptions): Promise<LoadResult> {
   const roots: string[] = [];
   const entries: PlaybookEntry[] = [];
   const diagnostics: string[] = [];
