@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, cp, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdtemp, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -600,6 +600,22 @@ describe("isolated runs", () => {
     const ended = ctx.store.get(run.id)!;
     expect(ended.worktree!.state).toBe("kept");
     expect(ended.history.some((event) => event.type === "isolation_violation" && event.detail.includes("oops.txt"))).toBe(true);
+  });
+
+  it("an unreadable original checkout at the end of the run is no violation: no violation keep, no isolation_violation", async () => {
+    const ctx = await runtimeSetup();
+    const run = await ctx.runtime.startPlaybook(mgr("m1", ctx.dir), "iso", {});
+    const hidden = `${ctx.dir}.hidden`;
+    await rename(ctx.dir, hidden);
+    try {
+      await ctx.runtime.cancelRun(run.id, "stop", null);
+      await ctx.runtime.onTurnEnded("m1", "completed");
+    } finally {
+      await rename(hidden, ctx.dir);
+    }
+    const ended = ctx.store.get(run.id)!;
+    expect(ended.worktree!.keptFor ?? null).not.toBe("violation");
+    expect(ended.history.some((event) => event.type === "isolation_violation")).toBe(false);
   });
 
   describe("a worktree kept for an isolation violation", () => {

@@ -423,7 +423,7 @@ role: { name: implementer, agent: { tier: worker, mode: bypassPermissions } }</c
 <details>
 <summary>Details</summary>
 <ul>
-<li>Before a <code>readonly</code> step starts, the plugin records the checkout's <code>HEAD</code> and <code>git status --porcelain</code>, including untracked files. When the step ends it compares them. Any change fails the attempt with "readonly role modified the checkout". Build output in ignored files does not count.</li>
+<li>Before a <code>readonly</code> step starts, the plugin records the checkout's <code>HEAD</code> and <code>git status --porcelain</code>, including untracked files. When the step ends it compares them. Any change fails the attempt with "readonly role modified the checkout". Build output in ignored files does not count. The git reads are retried (3 tries, 30&nbsp;s each); a checkout that still cannot be read fails the attempt as an infrastructure error (<code>infra_unreadable_checkout</code>, "the checkout could not be read"), not as a violation, and the step is retried without using one of its <code>retries</code>. If the starting snapshot cannot be read, the history records <code>guard_not_armed</code> and the step is not checked.</li>
 <li>Steps share the run's worktree. Two steps that can run at the same time (neither needs the other) must not both be able to edit files: make one role <code>readonly</code> or order them with <code>needs</code>.</li>
 </ul>
 </details>

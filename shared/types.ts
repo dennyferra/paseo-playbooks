@@ -798,6 +798,10 @@ export const AttemptSchema = z.object({
   turnEnd: TurnEndSchema.nullable(),
   /** Git state captured before a readonly step, compared at the end. */
   readonlySnapshot: z.string().nullable(),
+  /** Set when the attempt failed because the guard could not read the checkout (`infra_unreadable_checkout`): an infrastructure error, not a violation. It does not use one of the step's retries (at most 3 per step do not). */
+  infraFailure: z.enum(["infra_unreadable_checkout"]).nullable().default(null),
+  /** A readonly role whose starting snapshot could not be read even after the retries: the readonly guard is not armed for this attempt. */
+  guardUnarmed: z.boolean().default(false),
   /** True once the plugin asked the agent to report after a turn ended without a report. */
   reminded: z.boolean().default(false),
   /** True once the plugin asked a silent (or nearly timed-out) running agent to report or say what it waits for. */

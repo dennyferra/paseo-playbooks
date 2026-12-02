@@ -751,3 +751,5 @@ See the [Sidekick reference](https://playbooks.paseo.lerenn.dev/reference.html#s
 
 Use `ask: "{{ report.summary }}"` on an outcome to show the first non-blank
 line of the step's summary in the gate. Put the question on that first line.
+
+**Guard reads** (ADR `docs/adrs/2026-12-02-guard-unreadable-checkout.md`): the readonly and isolation guards read the checkout with `git rev-parse HEAD` and `git status`; each read is bounded to 30 s and the pair is tried 3 times (200 ms then 600 ms apart). A checkout that still cannot be read at the end of a step fails the attempt as an infrastructure error (history event `infra_unreadable_checkout`, detail `the checkout could not be read`, attempt field `infraFailure`), never as `readonly_violation`/`isolation_violation`; the step is retried without using one of its `retries` (3 per step at most) and no violation keep is recorded for the worktree. A starting snapshot that cannot be read leaves the attempt without a readonly guard (`guard_not_armed` in the history, attempt `guardUnarmed`).

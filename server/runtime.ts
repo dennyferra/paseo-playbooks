@@ -44,7 +44,7 @@ import { UsageCache, usageBlock, type UsageBlock, type UsageSnapshot } from "./u
 import * as engine from "./engine";
 import { ADMISSION_TIMEOUT_MS, admissionInput, readAdmission } from "./admission";
 import { assertBranchName } from "./branch-name";
-import { checkoutSnapshot, currentRef, defaultBranch, exportPaths, fastForward, freshenCheckout, freshRef, freshRefInfo, git as gitOutput, resolveCommit, removedGitlinks, snapshotDiff, checkoutViolationSince, unsavedWork } from "./git";
+import { UNREADABLE_CHECKOUT, checkoutSnapshot, currentRef, defaultBranch, exportPaths, fastForward, freshenCheckout, freshRef, freshRefInfo, git as gitOutput, resolveCommit, removedGitlinks, snapshotDiff, checkoutViolationSince, unsavedWork } from "./git";
 import { workspaceTitle } from "../shared/workspace-name";
 import { createWorktree, diskUsedFraction, dirtyPaths, purgeScratch, linkedSubmodules, listWorktreeDirs, pruneWorktrees, unpushedCommits, removeWorktree, repoOfWorktree, worktreeBranch, worktreePath } from "./worktree";
 import { chooseDefinition, definitionMismatch, isAdoptable, readAtRef, resolveForNewRun, shortReason, workspaceWarning } from "./fresh";
@@ -218,13 +218,16 @@ export function runName(name: string | undefined): string | null {
 }
 
 interface Violation {
-  kind: "readonly" | "isolation" | "gitlink";
+  kind: "readonly" | "isolation" | "gitlink" | "infra";
   detail: string;
 }
 
 function violationLine(violation: Violation): string {
   if (violation.kind === "gitlink") {
     return `Gitlink guard failed: the run's branch deletes submodule entries (${violation.detail}); complete the step with "failure" and have it restore them (\`git restore --staged --worktree --source=<base> -- <path>\`, or \`git checkout <base> -- <path>\`). Set \`isolation.allow_gitlink_removal: true\` if the removal is intended.`;
+  }
+  if (violation.kind === "infra") {
+    return `Infrastructure error (infra_unreadable_checkout): ${violation.detail} (the git reads failed or timed out even after retries, so whether it changed is unknown). This is not a violation; the step is retried like any failed step. If it keeps happening, check the host's load and disk.`;
   }
   return violation.kind === "readonly"
     ? `Readonly check failed (${violation.detail}); complete it with "failure".`
@@ -2072,12 +2075,15 @@ export class Runtime {
     // A worktree already kept for a violation is checked first, so a repaired checkout releases it even when the run is also a retained failure.
     if (wt.keptFor === "violation" && !skipViolation && wt.workspaceSnapshot) {
       const violation = await checkoutViolationSince(run.workspaceDir, wt.workspaceSnapshot);
+      // Unreadable now: unknown, so the keep stays as it is (no new event) until a sweep can read the checkout.
+      if (violation === UNREADABLE_CHECKOUT) return { reason: "the original workspace checkout changed during the run (checked again at every sweep; the worktree goes once it is repaired or the disk is under pressure)", keptFor: "violation" };
       if (violation) return { reason: "the original workspace checkout changed during the run (checked again at every sweep; the worktree goes once it is repaired or the disk is under pressure)", violation, keptFor: "violation" };
     }
     if (run.status === "failed" && run.playbook.workspace.keepFailed && !expired) return { reason: `the run failed and workspace.keep_failed is true (removed ${Math.round((this.options.failedRetentionMs ?? FAILED_RETENTION_MS) / 3_600_000)}h after the failure, or earlier when the disk is under pressure)`, keptFor: "failed" };
     if (wt.workspaceSnapshot && !skipViolation && wt.keptFor !== "violation") {
       const violation = await checkoutViolationSince(run.workspaceDir, wt.workspaceSnapshot);
-      if (violation) return { reason: "the original workspace checkout changed during the run (checked again at every sweep; the worktree goes once it is repaired or the disk is under pressure)", violation, keptFor: "violation" };
+      // Unreadable (after retries) is infrastructure, not a violation: no violation keep is recorded for it.
+      if (violation && violation !== UNREADABLE_CHECKOUT) return { reason: "the original workspace checkout changed during the run (checked again at every sweep; the worktree goes once it is repaired or the disk is under pressure)", violation, keptFor: "violation" };
     }
     if (existsSync(wt.path)) {
       const dirty = await dirtyPaths(wt.path, wt.linked);
@@ -4791,6 +4797,8 @@ export class Runtime {
       run = this.store.get(run.id)!;
     }
     const snapshot = role.readonly ? await checkoutSnapshot(engine.workDir(run)) : null;
+    // The read was retried; if it still failed the guard is not armed for this attempt (recorded in the history).
+    const guardUnarmed = role.readonly && snapshot === null;
     const attemptNo = run.steps[stepId]!.attempts.length + 1;
     const previous = run.steps[stepId]!.attempts.at(-1);
     const agent = await this.api()
@@ -4804,7 +4812,7 @@ export class Runtime {
     let started: ReturnType<typeof engine.startAttempt>;
     try {
       started = await this.store.mutate(run.id, (current) => {
-        const begun = engine.startAttempt(current, stepId, { agentId: agent.id, brief, now: nowIso(), readonlySnapshot: snapshot });
+        const begun = engine.startAttempt(current, stepId, { agentId: agent.id, brief, now: nowIso(), readonlySnapshot: snapshot, guardUnarmed });
         current.held = (current.held ?? []).filter((id) => id !== stepId);
         return begun;
       });
@@ -6076,21 +6084,26 @@ export class Runtime {
    * isolated run, any change to the original workspace checkout (the agent worked in the wrong tree).
    */
   private async checkoutViolation(run: Run, attempt: Attempt): Promise<Violation | null> {
+    // An unreadable checkout (after the reads' retries) is infrastructure, not a change: it is reported only when no real violation is found.
+    let infra: Violation | null = null;
     if (attempt.readonlySnapshot !== null) {
       const detail = snapshotDiff(attempt.readonlySnapshot, await checkoutSnapshot(engine.workDir(run)));
-      if (detail) return { kind: "readonly", detail };
+      // Unreadable after the retries: infrastructure, not a change. The other guards are still checked.
+      if (detail === UNREADABLE_CHECKOUT) infra = { kind: "infra", detail };
+      else if (detail) return { kind: "readonly", detail };
     }
     const baseline = run.worktree?.workspaceSnapshot;
     if (baseline) {
       const detail = await checkoutViolationSince(run.workspaceDir, baseline);
-      if (detail) return { kind: "isolation", detail };
+      if (detail === UNREADABLE_CHECKOUT) infra ??= { kind: "infra", detail };
+      else if (detail) return { kind: "isolation", detail };
     }
     const wt = run.worktree;
     if (wt && !run.playbook.isolation.allowGitlinkRemoval) {
       const removed = await removedGitlinks(wt.path, wt.baseSha);
       if (removed.length > 0) return { kind: "gitlink", detail: removed.join(", ") };
     }
-    return null;
+    return infra;
   }
 
   /**
