@@ -65,20 +65,6 @@ export function openStepTones(runs: readonly RunSummary[], columns: readonly Col
   return columns.map((column) => (!column.block && column.stepIds.length === 1 && inOpen.has(column.stepIds[0]!) ? columnTone(runs, column.stepIds[0]!) : undefined));
 }
 
-/**
- * The tone of every dot on a run line, by column: a step's own tone (inside or outside an open block, with or without
- * groups); a folded block's column its aggregate, the worst of its steps. Never the group's or the run's colour: an
- * expanded group does not recolour its children. Undefined when nothing started there (a neutral dot).
- */
-export function dotTones(runs: readonly RunSummary[], columns: readonly Column[]): (StepTone | undefined)[] {
-  return columns.map((column) => {
-    const tones = column.stepIds.map((id) => columnTone(runs, id));
-    const live = tones.filter((tone): tone is CollapseState => tone !== "skipped");
-    const tone = live.length === 0 && tones.length > 0 ? "skipped" : worstState(live);
-    return tone === "pending" ? undefined : tone;
-  });
-}
-
 /** A block of steps shown as one column when collapsed. `id` is stable per playbook (a sub-playbook's prefix). */
 export interface ColumnBlock {
   id: string;
