@@ -41,6 +41,30 @@ export function stepState(run: RunSummary, stepId: string): CollapseState {
   return step.status === "running" && step.dependencyWait ? "dependency" : "running";
 }
 
+/** The tone of one step once its block is open: a skipped step is its own muted tone, not the green of a done one. */
+export type StepTone = CollapseState | "skipped";
+
+export function stepTone(run: RunSummary, stepId: string): StepTone {
+  return run.steps[stepId]?.status === "skipped" ? "skipped" : stepState(run, stepId);
+}
+
+/** The tone of a step column over some runs: its worst state; `skipped` only if no run did anything there but skip. */
+export function columnTone(runs: readonly RunSummary[], stepId: string): StepTone {
+  const tones = runs.map((run) => stepTone(run, stepId));
+  const live = tones.filter((tone): tone is CollapseState => tone !== "skipped");
+  return live.length === 0 && tones.length > 0 ? "skipped" : worstState(live);
+}
+
+/**
+ * The tone of every column of an expanded block's steps (ADR 2026-12-02-collapsible-runs-panel): each step keeps its own
+ * tone, and nothing but the chip carries the block's aggregate. Undefined for a folded block's column and for a step in
+ * no block, which keep their previous look.
+ */
+export function openStepTones(runs: readonly RunSummary[], columns: readonly Column[], blocks: readonly ColumnBlock[], open: ReadonlySet<string>): (StepTone | undefined)[] {
+  const inOpen = new Set(blocks.filter((block) => open.has(block.id)).flatMap((block) => block.stepIds));
+  return columns.map((column) => (!column.block && column.stepIds.length === 1 && inOpen.has(column.stepIds[0]!) ? columnTone(runs, column.stepIds[0]!) : undefined));
+}
+
 /** A block of steps shown as one column when collapsed. `id` is stable per playbook (a sub-playbook's prefix). */
 export interface ColumnBlock {
   id: string;

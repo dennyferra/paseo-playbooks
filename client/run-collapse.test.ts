@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunSummary } from "../shared/types";
-import { blocksOf, columnAt, columnState, columnsOf, expandedBlocksOf, runState, stepState, summarizeGroup, toggleKey, worstState } from "./run-collapse";
+import { blocksOf, columnTone, openStepTones, columnAt, columnState, columnsOf, expandedBlocksOf, runState, stepState, summarizeGroup, toggleKey, worstState } from "./run-collapse";
 
 type StepStatus = "pending" | "ready" | "running" | "waiting" | "queued" | "completed" | "failed" | "skipped";
 
@@ -139,5 +139,42 @@ describe("expanded keys", () => {
     expect(toggleKey(["a"], "b")).toEqual(["a", "b"]);
     expect(toggleKey(["a", "b"], "a")).toEqual(["b"]);
     expect([...expandedBlocksOf({ playbooks: [], blocks: ["p/pr", "q/x", "p/other"] }, "p")].sort()).toEqual(["other", "pr"]);
+  });
+});
+
+describe("expanded group keeps each step's tone", () => {
+  const ids = ["a", "b", "c", "d", "e", "f", "g"];
+  const playbook = { steps: ids.map((id) => ({ id, title: id })), blocks: {}, groups: [{ id: "grp", title: "Group", steps: ids }] };
+  const statuses = ["completed", "skipped", "running", "running", "running", "failed", "pending"];
+  const run = {
+    playbook,
+    status: "running",
+    pausedAt: null,
+    after: {},
+    gates: [{ id: "g", stepId: "c", status: "pending", kind: "decide", decider: { by: "human" }, escalated: null }],
+    steps: Object.fromEntries(ids.map((id, i) => [id, { status: statuses[i], dependencyWait: id === "d" }])),
+  } as unknown as RunSummary;
+  const steps = playbook.steps as never;
+
+  it("resolves one tone per step, and keeps the chip's aggregate", () => {
+    const blocks = blocksOf(playbook as never, steps);
+    const shape = columnsOf(playbook.steps as never, blocks, new Set(["grp"]));
+    expect(openStepTones([run], shape.columns, blocks, new Set(["grp"]))).toEqual(["done", "skipped", "waiting", "dependency", "running", "failed", "pending"]);
+    const folded = columnsOf(playbook.steps as never, blocks, new Set());
+    expect(openStepTones([run], folded.columns, blocks, new Set())).toEqual([undefined]);
+    expect(columnState([run], folded.columns[0]!)).toBe("failed");
+  });
+
+  it("does not tint steps outside an open group, nor those of a folded one", () => {
+    const wide = { ...playbook, steps: [...playbook.steps, { id: "z", title: "z" }] };
+    const wideRun = { ...run, playbook: wide, steps: { ...run.steps, z: { status: "running" } } } as unknown as RunSummary;
+    const blocks = blocksOf(wide as never, wide.steps as never);
+    const shape = columnsOf(wide.steps as never, blocks, new Set(["grp"]));
+    expect(openStepTones([wideRun], shape.columns, blocks, new Set(["grp"])).at(-1)).toBeUndefined();
+  });
+
+  it("columnTone: skipped only when every run skipped it", () => {
+    expect(columnTone([run], "b")).toBe("skipped");
+    expect(columnTone([run, run], "f")).toBe("failed");
   });
 });
