@@ -437,6 +437,16 @@ seen) or **Start time** (the playbook with the newest run first). The choice is 
 "Needs you" follows the same order. Playbooks never leave the list because of the sort, only their order changes (and, with
 Last activity or Status, as runs change). The Runs sort inside each playbook is separate and unchanged.
 
+**Collapsed by default.** In the Runs tab each playbook is one row until you click it (chevron, or the title). The row shows
+the number of runs, then how many are blocked on you (amber, with a **Needs you** badge while a gate is open), waiting for a
+slot (amber), running (blue), waiting on other PRs or runs (teal), paused (violet), failed (red) and done (green), where the
+most recently updated live run is, and the titles of the steps waiting for you or failed, so nothing that needs a person is
+hidden. Inside an expanded playbook, the steps of a sub-playbook (a block) are one column each: its label is tinted with the
+worst state of its steps (failed, waiting on you or a slot, running, waiting on dependencies, paused, done), the run's line
+marks that column while one of its steps is live, and a click on the label or on the block's chip unfolds it (the chip folds it
+again). What you unfolded is kept by the host (the `expanded` setting of the `overview` settings, per user and shared by every
+client), so it survives reloads. ADR `docs/adrs/2026-12-02-collapsible-runs-panel.md`.
+
 **Waiting (deferred gates).** "Needs you" lists only the gates to decide now. On a Needs you row, **Defer…** sets a gate you
 reviewed aside in **Waiting** with a required reason and what it waits for. The gate stays open and can still be decided
 there (**Decide**), by the same rules; deferring is not an answer. What it waits for is *tracked* when it is a date, the end

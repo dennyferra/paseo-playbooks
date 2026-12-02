@@ -15,6 +15,7 @@ import { blockersText, isActive, isPaused, isPipeline, isTerminal, type Gate, ty
 import { slowDetail, slowView } from "../shared/slow";
 import { useSlowSteps } from "./slow";
 import { groupByProject, type ProjectCounts } from "./project-groups";
+import { ATTENTION_SHOWN, blockKey, blocksOf, columnAt, columnsOf, columnState, expandedBlocksOf, mainSteps, NOTHING_EXPANDED, summarizeGroup, toggleKey, type CollapseState, type Column, type Expanded, type GroupSummary } from "./run-collapse";
 import { laneTone } from "./lane-tone";
 import { TONE_RANK } from "./tone-color";
 import { AnalyticsView } from "./analytics";
@@ -212,12 +213,6 @@ function useRegistryProjects(): RegistryProject[] {
     };
   }, [paseo]);
   return projects;
-}
-
-/** Main-graph steps in declared order: the columns of a playbook's progression line. */
-/** The steps on a run's line: not after-tasks, nor steps its `when` skipped (a dev batch has no prd go). */
-function mainSteps(run: RunSummary): StepSummary[] {
-  return run.playbook.steps.filter((step) => !step.afterTask && !(step.when && run.steps[step.id]?.status === "skipped"));
 }
 
 /** The open gates a human is asked for: one still with its role decider (the advisor) is not a question until it escalates. */
@@ -463,6 +458,14 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
   // Group by project: off by default, kept by the host with the sort; a pick shows at once, before the save lands.
   const [pickedGrouping, setPickedGrouping] = useState<boolean | null>(null);
   const grouped = pickedGrouping ?? (settings.status === "ready" ? settings.values.groupByProject : false);
+  // Collapsed playbooks and blocks (ADR 2026-12-02-collapsible-runs-panel): what the user unfolded is kept by the host, like the grouping; a click shows at once.
+  const [pickedExpanded, setPickedExpanded] = useState<Expanded | null>(null);
+  const expanded: Expanded = pickedExpanded ?? (settings.status === "ready" ? settings.values.expanded : NOTHING_EXPANDED);
+  const toggleExpanded = (kind: keyof Expanded, key: string) => {
+    const next: Expanded = { ...expanded, [kind]: toggleKey(expanded[kind], key) };
+    setPickedExpanded(next);
+    if (settings.status === "ready") void settings.save({ ...settings.values, expanded: { playbooks: [...next.playbooks], blocks: [...next.blocks] } }, settings.revision);
+  };
   const [collapsedProjects, setCollapsedProjects] = useState<ReadonlySet<string>>(new Set());
   const playbookGroupsOf = (list: RunSummary[]) => {
     const byPlaybook = new Map<string, RunSummary[]>();
@@ -704,6 +707,8 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
                           runs={group.runs}
                           pipeline={group.pipeline}
                           allRuns={overview.runs ?? []}
+                          expanded={expanded}
+                          onToggle={toggleExpanded}
                           names={names}
                           onOpenWorkspace={onOpenWorkspace}
                           onOpenAgent={onOpenAgent}
@@ -722,6 +727,8 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
             runs={group.runs}
             pipeline={group.pipeline}
             allRuns={overview.runs ?? []}
+            expanded={expanded}
+            onToggle={toggleExpanded}
             names={names}
             onOpenWorkspace={onOpenWorkspace}
             onOpenAgent={onOpenAgent}
@@ -1222,6 +1229,9 @@ function PlaybookGroup(props: {
   /** A singleton's active pipeline: shown as its stages, its batches as the rows. */
   pipeline?: RunSummary | undefined;
   allRuns: RunSummary[];
+  /** What the user unfolded: a playbook and its blocks are collapsed until then. */
+  expanded: Expanded;
+  onToggle(kind: keyof Expanded, key: string): void;
   names: Map<string, string>;
   onOpenWorkspace?: (workspaceId: string) => void;
   onOpenAgent?: (agentId: string) => void;
@@ -1235,29 +1245,56 @@ function PlaybookGroup(props: {
   // older runs of an edited playbook keep their own steps.
   const playbook = props.pipeline?.playbook ?? props.runs[0]!.playbook;
   const rows = useMemo(() => props.runs.filter((run) => !isPipeline(run)), [props.runs]);
-  const columns = rows[0] ? [...mainSteps(rows[0]).map(stepShortTitle), t("cards.status.done")] : [t("cards.status.done")];
+  const open = props.expanded.playbooks.includes(playbook.id);
+  const openBlocks = useMemo(() => expandedBlocksOf(props.expanded, playbook.id), [props.expanded, playbook.id]);
+  const shape = useMemo(() => {
+    const steps = rows[0] ? mainSteps(rows[0]) : [];
+    const blocks = rows[0] ? blocksOf(rows[0].playbook, steps) : [];
+    return { blocks, ...columnsOf(steps, blocks, openBlocks) };
+  }, [rows, openBlocks]);
+  const columns = [...shape.columns.map((column) => column.label), t("cards.status.done")];
+  const tints = shape.columns.map((column) => (column.block ? stateTint(theme, columnState(rows, column)) : undefined));
+  const summary = useMemo(() => summarizeGroup(rows, openBlocks), [rows, openBlocks]);
+  const toggleBlock = (id: string) => props.onToggle("blocks", blockKey(playbook.id, id));
   const runs = useMemo(() => sortRuns(t, locale, rows, sort), [t, locale, rows, sort]);
   const runsById = useMemo(() => new Map(props.allRuns.map((run) => [run.id, run])), [props.allRuns]);
   const working = runs.filter((run) => isActive(run) && !isPaused(run) && pendingGates(run).length === 0).length;
   return (
     <Raised style={{ gap: 8, zIndex: props.zIndex }}>
-      <SectionTitle
-        theme={theme}
-        title={playbook.title}
-        count={props.pipeline ? undefined : runs.length}
-        description={compact ? undefined : playbook.description}
-        extra={
-          props.pipeline
-            ? `${openJobsLabel(props.pipeline, t)} · ${t("cards.group.batchesRunning", { count: working })}`
-            : working > 0
-              ? t("cards.group.working", { count: working })
-              : undefined
-        }
-        extraColor={semanticColor(theme, "running")}
-      />
-      {props.pipeline ? <Stages theme={theme} pipeline={props.pipeline} runs={props.allRuns} /> : null}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={t(open ? "cards.collapse.collapsePlaybook" : "cards.collapse.expandPlaybook", { title: playbook.title })}
+        accessibilityState={{ expanded: open }}
+        onPress={() => props.onToggle("playbooks", playbook.id)}
+        style={{ gap: 4 }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Icon name={open ? "ChevronDown" : "ChevronRight"} size={16} color={theme.colors.foregroundMuted} />
+          <View style={{ flex: 1 }}>
+            <SectionTitle
+              theme={theme}
+              title={playbook.title}
+              count={props.pipeline ? undefined : runs.length}
+              description={compact || !open ? undefined : playbook.description}
+              extra={
+                !open
+                  ? undefined
+                  : props.pipeline
+                    ? `${openJobsLabel(props.pipeline, t)} · ${t("cards.group.batchesRunning", { count: working })}`
+                    : working > 0
+                      ? t("cards.group.working", { count: working })
+                      : undefined
+              }
+              extraColor={semanticColor(theme, "running")}
+            />
+          </View>
+        </View>
+        {open ? null : <GroupSummaryLine theme={theme} summary={summary} />}
+      </Pressable>
+      {open && props.pipeline ? <Stages theme={theme} pipeline={props.pipeline} runs={props.allRuns} /> : null}
+      {open && shape.blocks.length > 0 ? <BlockChips theme={theme} blocks={shape.blocks} playbookId={playbook.id} columns={shape.columns} tints={tints} openBlocks={openBlocks} onToggle={toggleBlock} /> : null}
       {/* No overflow clipping: the sort menu opens over the rows below. */}
-      {runs.length > 0 ? (
+      {open && runs.length > 0 ? (
       <View style={{ borderRadius: 10, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }}>
         <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 12, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: theme.colors.border, zIndex: 10 }}>
           <View style={{ width: compact ? undefined : TITLE_WIDTH, flex: compact ? 1 : undefined }}>
@@ -1265,7 +1302,7 @@ function PlaybookGroup(props: {
           </View>
           {compact ? null : (
             <>
-              <StepLabels theme={theme} columns={columns} />
+              <StepLabels theme={theme} columns={columns} tints={tints} onPressLabel={(index) => shape.columns[index]?.block && toggleBlock(shape.columns[index]!.block!.id)} />
               <View style={{ width: ACTIONS_WIDTH }} />
             </>
           )}
@@ -1279,6 +1316,8 @@ function PlaybookGroup(props: {
             compact={compact}
             workspace={props.names.get(run.workspaceId) ?? run.workspaceId}
             runs={runsById}
+            openBlocks={openBlocks}
+            onToggleBlock={toggleBlock}
             onOpenWorkspace={props.onOpenWorkspace}
             onOpenAgent={props.onOpenAgent}
           />
@@ -1289,11 +1328,93 @@ function PlaybookGroup(props: {
   );
 }
 
+/** A state as a colour; undefined for a step that has not started. */
+function stateTint(theme: Theme, state: CollapseState): string | undefined {
+  switch (state) {
+    case "failed":
+    case "running":
+    case "paused":
+    case "dependency":
+    case "done":
+      return semanticColor(theme, state);
+    case "waiting":
+      return semanticColor(theme, "waiting");
+    default:
+      return undefined;
+  }
+}
+
+/** A collapsed playbook's second line: what is in each state (blue running, amber waiting, teal dependency wait, violet paused, green done, red failed), a badge while a gate is open, where it is, and the steps that need a person. */
+function GroupSummaryLine(props: { theme: Theme; summary: GroupSummary }) {
+  const { t } = useTranslation(messages);
+  const { theme, summary } = props;
+  const parts = [
+    { key: "needsYou", count: summary.needsYou, tone: "waiting" as const, text: t("cards.byProject.needsYou", { count: summary.needsYou }) },
+    { key: "queued", count: summary.queued, tone: "waiting" as const, text: t("cards.collapse.queued", { count: summary.queued }) },
+    { key: "running", count: summary.running, tone: "running" as const, text: t("cards.byProject.running", { count: summary.running }) },
+    { key: "dependency", count: summary.dependency, tone: "dependency" as const, text: t("cards.byProject.waiting", { count: summary.dependency }) },
+    { key: "paused", count: summary.paused, tone: "paused" as const, text: t("cards.collapse.paused", { count: summary.paused }) },
+    { key: "failed", count: summary.failed, tone: "failed" as const, text: t("cards.byProject.failed", { count: summary.failed }) },
+    { key: "done", count: summary.done, tone: "done" as const, text: t("cards.collapse.done", { count: summary.done }) },
+  ].filter((part) => part.count > 0);
+  const waiting = summary.attention.filter((item) => item.state === "waiting").map((item) => item.title);
+  const failed = summary.attention.filter((item) => item.state === "failed").map((item) => item.title);
+  const titles = (list: string[]) => list.slice(0, ATTENTION_SHOWN).join(", ") + (list.length > ATTENTION_SHOWN ? ` ${t("cards.collapse.more", { count: list.length - ATTENTION_SHOWN })}` : "");
+  const amber = semanticColor(theme, "waiting");
+  return (
+    <View style={{ gap: 2, paddingLeft: 22 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        {summary.needsYou > 0 ? (
+          <View style={{ borderRadius: 8, paddingHorizontal: 7, paddingVertical: 1, backgroundColor: withAlpha(amber, 0.2) ?? amber }}>
+            <Text style={{ color: amber, fontSize: 11, fontWeight: "700" }}>{t("cards.collapse.gate")}</Text>
+          </View>
+        ) : null}
+        {parts.map((part) => (
+          <Text key={part.key} style={{ color: semanticColor(theme, part.tone), fontSize: 12, fontWeight: "600" }}>
+            {part.text}
+          </Text>
+        ))}
+        {summary.current ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{t("cards.collapse.at", { place: summary.current })}</Text> : null}
+      </View>
+      {waiting.length > 0 ? <Text style={{ color: amber, fontSize: 12 }}>{t("cards.collapse.waitingOn", { titles: titles(waiting) })}</Text> : null}
+      {failed.length > 0 ? <Text style={{ color: semanticColor(theme, "failed"), fontSize: 12 }}>{t("cards.collapse.failedAt", { titles: titles(failed) })}</Text> : null}
+    </View>
+  );
+}
+
+/** One chip per block of the playbook: a folded block shows its worst state and unfolds on a click, an unfolded one folds again. */
+function BlockChips(props: { theme: Theme; blocks: { id: string; title: string }[]; playbookId: string; columns: Column[]; tints: (string | undefined)[]; openBlocks: ReadonlySet<string>; onToggle(id: string): void }) {
+  const { t } = useTranslation(messages);
+  const { theme } = props;
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{t("cards.collapse.blocks")}</Text>
+      {props.blocks.map((block) => {
+        const open = props.openBlocks.has(block.id);
+        const tint = props.tints[props.columns.findIndex((column) => column.block?.id === block.id)];
+        return (
+          <Pressable
+            key={block.id}
+            accessibilityRole="button"
+            accessibilityLabel={t(open ? "cards.collapse.collapseBlock" : "cards.collapse.expandBlock", { title: block.title })}
+            accessibilityState={{ expanded: open }}
+            onPress={() => props.onToggle(block.id)}
+            style={{ flexDirection: "row", alignItems: "center", gap: 3, borderRadius: 8, borderWidth: 1, borderColor: tint ?? theme.colors.border, paddingHorizontal: 7, paddingVertical: 2 }}
+          >
+            <Icon name={open ? "ChevronDown" : "ChevronRight"} size={12} color={tint ?? theme.colors.foregroundMuted} />
+            <Text style={{ color: tint ?? theme.colors.foregroundMuted, fontSize: 11 }}>{block.title}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
 function at(index: number, total: number): `${number}%` {
   return `${total <= 1 ? 0 : (index / (total - 1)) * 100}%`;
 }
 
-function StepLabels(props: { theme: Theme; columns: string[] }) {
+function StepLabels(props: { theme: Theme; columns: string[]; /** The colour of a folded block's label (its worst state), by column. */ tints?: (string | undefined)[]; /** A press on a column's label: a folded block unfolds. */ onPressLabel?: (index: number) => void }) {
   const { theme, columns } = props;
   const [width, setWidth] = useState(0);
   const { rows, labelWidth } = labelLayout(width, columns);
@@ -1309,6 +1430,7 @@ function StepLabels(props: { theme: Theme; columns: string[] }) {
               key={`${label}-${index}`}
               numberOfLines={1}
               accessibilityLabel={label}
+              onPress={props.tints?.[index] && props.onPressLabel ? () => props.onPressLabel!(index) : undefined}
               style={{
                 position: "absolute",
                 left: at(index, columns.length),
@@ -1316,11 +1438,12 @@ function StepLabels(props: { theme: Theme; columns: string[] }) {
                 width: labelWidth,
                 marginLeft: -labelWidth / 2,
                 textAlign: "center",
-                color: theme.colors.foregroundMuted,
+                color: props.tints?.[index] ?? theme.colors.foregroundMuted,
                 fontSize: 11,
+                fontWeight: props.tints?.[index] ? "600" : "400",
               }}
             >
-              {label}
+              {props.tints?.[index] ? `▸ ${label}` : label}
             </Text>
           ))
         : null}
@@ -1336,6 +1459,9 @@ function RunRow(props: {
   workspace: string;
   /** Every run, to draw the lanes of a fan-out from its children's own progress. */
   runs: Map<string, RunSummary>;
+  /** The playbook's unfolded blocks: the others are one column each. */
+  openBlocks: ReadonlySet<string>;
+  onToggleBlock(id: string): void;
   onOpenWorkspace?: (workspaceId: string) => void;
   onOpenAgent?: (agentId: string) => void;
 }) {
@@ -1347,7 +1473,16 @@ function RunRow(props: {
   const history = useMemo(() => [...props.runs.values()].map(slowView), [props.runs]);
   const slow = useSlowSteps(slowView(run), history);
   const slowIds = Object.keys(slow);
-  const columns = [...mainSteps(run).map(stepShortTitle), t("cards.status.done")];
+  const shape = useMemo(() => {
+    const steps = mainSteps(run);
+    return columnsOf(steps, blocksOf(run.playbook, steps), props.openBlocks);
+  }, [run, props.openBlocks]);
+  const columns = [...shape.columns.map((column) => column.label), t("cards.status.done")];
+  const tints = shape.columns.map((column) => (column.block ? stateTint(theme, columnState([run], column)) : undefined));
+  // The line is drawn on the folded columns: a folded block holds the marks of the steps inside it.
+  const doneColumn = shape.columns.length;
+  const position = columnAt(shape.columnOfStep, doneColumn, state.position);
+  const marks = [...new Set(state.marks.map((mark) => columnAt(shape.columnOfStep, doneColumn, mark)))];
   const markSeen = useRpc(markRunSeenRpc);
   const refresh = useStoreRefresh();
   /** Opening a finished run from here marks it seen: a green done run turns grey. */
@@ -1438,16 +1573,16 @@ function RunRow(props: {
           </View>
           {/* In rows: both stretch with `flex: 1`, which in this column would collapse their height. */}
           <View style={{ flexDirection: "row" }}>
-            <StepLabels theme={theme} columns={columns} />
+            <StepLabels theme={theme} columns={columns} tints={tints} onPressLabel={(index) => shape.columns[index]?.block && props.onToggleBlock(shape.columns[index]!.block!.id)} />
           </View>
           <View style={{ flexDirection: "row" }}>
-            <ProgressLine theme={theme} total={columns.length} position={state.position} marks={state.marks} color={color} moving={isMoving(state.tone)} />
+            <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} moving={isMoving(state.tone)} />
           </View>
         </>
       ) : (
         <View style={{ flexDirection: "row", alignItems: "center" }}>
           {title}
-          <ProgressLine theme={theme} total={columns.length} position={state.position} marks={state.marks} color={color} moving={isMoving(state.tone)} />
+          <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} moving={isMoving(state.tone)} />
           {actions}
         </View>
       )}
