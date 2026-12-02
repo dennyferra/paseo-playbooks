@@ -14,7 +14,7 @@ import { clampColumnWidth } from "./width";
 import { resolveSelected, sidekickUi, useSidekickUi } from "./ui-state";
 
 /** How often the tabs refresh which projects have runs or a Sidekick. */
-const POLL_MS = 15_000;
+const POLL_MS = 30_000; // the heavy part (the Sidekick files) is cached on the daemon for 15 s; this only refreshes agent and run state
 
 /** A workspace of the host, as the Playbooks screen lists them. */
 export interface PaneWorkspace {

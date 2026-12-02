@@ -1,4 +1,6 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, rename, writeFile } from "node:fs/promises";
+import { readFile, stat } from "./fsio";
+import { invalidateDisplayCache } from "./display-cache";
 import path from "node:path";
 import { z } from "zod";
 import { SIDEKICK_PROMPT_START } from "../shared/sidekick-marker";
@@ -203,11 +205,20 @@ export class SidekickRegistry {
 
   constructor(private readonly file: string) {}
 
+  /** The parsed file with the stat it was read at: while one stat says it is unchanged, the parse is reused (this plugin is its only writer, and `write` updates it). */
+  private cached: { signature: string; value: Record<string, SidekickRecord> } | null = null;
+
   private async load(): Promise<Record<string, SidekickRecord>> {
     try {
-      const parsed = RegistrySchema.safeParse(JSON.parse(await readFile(this.file, "utf8")));
-      return parsed.success ? parsed.data : {};
+      const info = await stat(this.file);
+      const signature = `${info.ino}:${info.size}:${info.mtimeMs}`;
+      if (this.cached?.signature !== signature) {
+        const parsed = RegistrySchema.safeParse(JSON.parse(await readFile(this.file, "utf8")));
+        this.cached = { signature, value: parsed.success ? parsed.data : {} };
+      }
+      return structuredClone(this.cached.value); // a copy: callers change what they get
     } catch {
+      this.cached = null;
       return {};
     }
   }
@@ -235,6 +246,8 @@ export class SidekickRegistry {
       const temp = `${this.file}.tmp`;
       await writeFile(temp, JSON.stringify(all, null, 2));
       await rename(temp, this.file);
+      this.cached = null;
+      invalidateDisplayCache();
     });
     this.queue = next.catch(() => undefined);
     return next;

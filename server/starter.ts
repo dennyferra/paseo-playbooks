@@ -1,5 +1,6 @@
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { invalidateDisplayCache } from "./display-cache";
 import { hasPlaybooks, loadSidekick, PLAYBOOKS_DIRS } from "./loader";
 import { SIDEKICK_STARTER_FILES } from "./sidekick";
 import { UserError } from "./runtime";
@@ -56,6 +57,7 @@ export async function createStarter(workspaceDir: string): Promise<string[]> {
       throw error;
     }
     created.push(`${root}/${name}`);
+    invalidateDisplayCache();
   }
   return created;
 }
@@ -85,6 +87,7 @@ export async function createSidekickStarter(projectDir: string): Promise<string[
       throw error;
     }
     created.push(`${root}/${name}`);
+    invalidateDisplayCache();
   }
   return created;
 }
