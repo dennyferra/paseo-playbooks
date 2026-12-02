@@ -31,7 +31,7 @@ import { PreReleaseFlag } from "./pre-release";
 import { ProfilesView } from "./profiles";
 import { SidekickPane } from "./sidekick/pane";
 import { sidekickUi, useSidekickUi } from "./sidekick/ui-state";
-import { defaultProject, projectsOf, runButtonState, runnablePlaybooks } from "./run-form";
+import { defaultProject, projectTarget, projectsOf, runButtonState, runnablePlaybooks } from "./run-form";
 import { Button, GateActions } from "./sheet";
 import { messages } from "./i18n";
 import { OverviewRunForm, RunPlaybookButton } from "./start-form";
@@ -183,6 +183,35 @@ function useWorkspaces(): WorkspaceInfo[] {
     return () => lifetime.abort();
   }, [paseo]);
   return useMemo(() => [...workspaces.values()], [workspaces]);
+}
+
+interface RegistryProject {
+  projectId: string;
+  label: string;
+  root: string;
+}
+
+/** The daemon's registered projects, workspace or not: listed on mount and again after each project update. */
+function useRegistryProjects(): RegistryProject[] {
+  const paseo = usePaseo();
+  const [projects, setProjects] = useState<RegistryProject[]>([]);
+  useEffect(() => {
+    let alive = true;
+    const load = () =>
+      paseo.projects
+        .list()
+        .then(({ projects: listed }) => {
+          if (alive) setProjects(listed.map((project) => ({ projectId: project.projectId, label: project.projectCustomName || project.projectDisplayName, root: project.projectRootPath })));
+        })
+        .catch((error) => console.error("[playbooks] project list failed", error));
+    void load();
+    const stop = paseo.projects.subscribe(() => void load());
+    return () => {
+      alive = false;
+      stop();
+    };
+  }, [paseo]);
+  return projects;
 }
 
 /** Main-graph steps in declared order: the columns of a playbook's progression line. */
@@ -394,18 +423,19 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
   const setSidekickOpen = sidekickUi.setOpen;
   useEffect(() => store.watchRuns(), [store]);
   const queryClient = useQueryClient();
-  // Run Playbook: each project's playbooks are listed from its first workspace (the panel's query, same cache key).
+  // Run Playbook: each project's playbooks are listed from its first workspace (the panel's query, same cache key), or from its root checkout when it has none.
   const listDefinitions = useRpc(listPlaybooks);
-  const runProjects = useMemo(() => projectsOf(workspaces), [workspaces]);
+  const registry = useRegistryProjects();
+  const runProjects = useMemo(() => projectsOf(workspaces, registry), [workspaces, registry]);
   const [refreshTick, setRefreshTick] = useState(0);
-  const quotaWorkspaces = useMemo(() => runProjects.map(({ projectId, workspaceId }) => ({ projectId, workspaceId })), [runProjects]);
+  const quotaWorkspaces = useMemo(() => runProjects.filter(({ workspaceId }) => workspaceId !== "").map(({ projectId, workspaceId }) => ({ projectId, workspaceId })), [runProjects]);
   // The Sidekick column and the runs go first: the definitions of every project (a read of each project's files) start after a short head start.
   const definitionsReady = useAfter(DEFINITIONS_DELAY_MS);
   const definitions = useQueries({
     queries: runProjects.map((candidate) => ({
       enabled: definitionsReady,
-      queryKey: ["playbooks", "definitions", candidate.workspaceId],
-      queryFn: () => listDefinitions({ workspaceId: candidate.workspaceId }),
+      queryKey: ["playbooks", "definitions", candidate.workspaceId || `project:${candidate.projectId}`],
+      queryFn: () => listDefinitions(projectTarget(candidate)),
       refetchInterval: 30_000,
     })),
   });
