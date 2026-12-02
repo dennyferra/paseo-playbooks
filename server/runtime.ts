@@ -238,8 +238,28 @@ function errorText(error: unknown): string {
 /** A start refused only because the playbook's `concurrency` slots are taken: a fan-out waits and tries again. */
 class ConcurrencyError extends UserError {}
 
+/** How long a start_playbook `request_id` is remembered. */
+const START_REQUEST_TTL_MS = 10 * 60 * 1000;
+
 /** A fan-out child whose run does not exist this long after its start is given up on. */
 const FANOUT_START_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** JSON of a value with object keys sorted at every level: two inputs are "identical" when this is equal. */
+export function canonicalJson(value: unknown): string {
+  const sorted = (v: unknown): unknown =>
+    Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted((v as Record<string, unknown>)[k])])) : v;
+  return JSON.stringify(sorted(value));
+}
+
+/** What `startFromPanel` answers when an identical run is already active or still being created: nothing is started. */
+export interface DuplicateStart {
+  status: "duplicate";
+  runId: string;
+  /** The run's status, or "starting" while it only has a reservation or its workspace is still being created. */
+  runStatus: string;
+  workspaceId: string | null;
+  message: string;
+}
 
 interface Reservation {
   runId: string;
@@ -503,6 +523,10 @@ export class Runtime {
   private readonly watches = new Map<string, ReturnType<typeof setTimeout>>();
   /** Start reserves a run id and playbook snapshot for the worktree it creates. */
   private readonly reservations = new Map<string, Reservation[]>();
+  /** Starts in a new workspace whose reservation does not exist yet (the workspace is still being created): key (project, playbook, canonical inputs) -> the run id it will have. */
+  private readonly startsInFlight = new Map<string, { runId: string }>();
+  /** `start_playbook` `request_id`s of the last 10 minutes: caller + id -> what that call is starting or started. */
+  private readonly startRequests = new Map<string, { at: number; fingerprint: string; result: Promise<unknown> }>();
   /** Where isolated runs' worktrees live: `<plugin data>/worktrees/<runId>`. */
   readonly worktreesDir: string;
   /** Per-run copies of the scripts taken by `refresh_scripts`: `<dir>/run-scripts/<runId>`. */
@@ -3323,7 +3347,62 @@ export class Runtime {
 
   /** The reservation of a started run whose record does not exist yet, for exactly this playbook and inputs. */
   private reservedSame(projectId: string, playbookId: string, inputs: Record<string, VarValue>): Reservation | undefined {
-    return [...this.reservations.values()].flat().find((r) => r.projectId === projectId && r.playbook.id === playbookId && JSON.stringify(r.inputs) === JSON.stringify(inputs) && !this.store.get(r.runId));
+    return [...this.reservations.values()].flat().find((r) => r.projectId === projectId && r.playbook.id === playbookId && canonicalJson(r.inputs) === canonicalJson(inputs) && !this.store.get(r.runId));
+  }
+
+  /**
+   * An identical start that is already there: an ACTIVE run of the playbook in the project with the same inputs
+   * (canonical JSON: keys in any order), a start whose run record does not exist yet (reservation), or one whose
+   * workspace is still being created. None for an ended run.
+   */
+  private duplicateOf(projectId: string | null, playbookId: string, inputs: Record<string, VarValue>): DuplicateStart | undefined {
+    const canon = canonicalJson(inputs);
+    const same = this.store.list().find((run) => run.projectId === projectId && run.playbook.id === playbookId && !isTerminal(run.status) && canonicalJson(run.inputs) === canon);
+    if (same) return { status: "duplicate", runId: same.id, runStatus: same.status, workspaceId: same.workspaceId ?? null, message: `Run ${same.id} of "${playbookId}" is already active with the same inputs.` };
+    const reserved = projectId ? this.reservedSame(projectId, playbookId, inputs) : undefined;
+    if (reserved) return { status: "duplicate", runId: reserved.runId, runStatus: "starting", workspaceId: [...this.reservations.entries()].find(([, list]) => list.includes(reserved))?.[0] ?? null, message: `Run ${reserved.runId} of "${playbookId}" was started with the same inputs and is still starting (its manager creates the run record within a minute).` };
+    const flying = this.startsInFlight.get(this.inFlightKey(projectId, playbookId, inputs));
+    if (flying) return { status: "duplicate", runId: flying.runId, runStatus: "starting", workspaceId: null, message: `Run ${flying.runId} of "${playbookId}" was started with the same inputs and its workspace is still being created.` };
+    return undefined;
+  }
+
+  private inFlightKey(projectId: string | null, playbookId: string, inputs: Record<string, VarValue>): string {
+    return `${projectId ?? ""}\u0000${playbookId}\u0000${canonicalJson(inputs)}`;
+  }
+
+  /** Runs a start in a new workspace with its run id known and registered up front, so an identical start made while the (slow) workspace creation runs finds it. */
+  private async trackNewStart<T>(projectId: string | null, playbookId: string, inputs: Record<string, VarValue>, start: (runId: string) => Promise<T>): Promise<T> {
+    const key = this.inFlightKey(projectId, playbookId, inputs);
+    const entry = { runId: `run_${shortId()}` };
+    this.startsInFlight.set(key, entry);
+    try {
+      return await start(entry.runId);
+    } finally {
+      if (this.startsInFlight.get(key) === entry) this.startsInFlight.delete(key);
+    }
+  }
+
+  /**
+   * `start_playbook` `request_id`: the first call with an id (per caller) runs `start`; a call with the same id within 10
+   * minutes gets that same outcome (it waits for it when it is still going) instead of starting anything. Same id with
+   * another playbook, inputs or target is refused. A failed start forgets its id, so a retry really retries.
+   */
+  startOnce<T>(callerId: string, requestId: string, fingerprint: string, start: () => Promise<T>): Promise<{ result: T; reused: boolean }> {
+    const now = Date.now();
+    for (const [k, v] of this.startRequests) if (now - v.at > START_REQUEST_TTL_MS) this.startRequests.delete(k);
+    const key = `${callerId}\u0000${requestId}`;
+    const known = this.startRequests.get(key);
+    if (known) {
+      if (known.fingerprint !== fingerprint) return Promise.reject(new UserError(`request_id "${requestId}" was already used by a start_playbook call with other arguments: use a new request_id for a different start`));
+      return (known.result as Promise<T>).then((result) => ({ result, reused: true }));
+    }
+    const result = start();
+    const entry = { at: now, fingerprint, result };
+    this.startRequests.set(key, entry);
+    result.catch(() => {
+      if (this.startRequests.get(key) === entry) this.startRequests.delete(key);
+    });
+    return result.then((r) => ({ result: r, reused: false }));
   }
 
   private isReservedRun(runId: string): boolean {
@@ -6774,7 +6853,7 @@ export class Runtime {
     return (await this.sidekickRegistry.findByAgent(agentId)) !== null;
   }
 
-  async startPlaybookInWorkspace(caller: { id: string; workspaceId: string | null }, input: { playbook: string; inputs: Record<string, VarValue>; workspaceId: string | undefined; newWorkspace: boolean; autoStart?: boolean; workspaceName?: string | undefined; priority?: number | undefined; quotaExempt?: boolean | undefined }) {
+  async startPlaybookInWorkspace(caller: { id: string; workspaceId: string | null }, input: { playbook: string; inputs: Record<string, VarValue>; workspaceId: string | undefined; newWorkspace: boolean; autoStart?: boolean; workspaceName?: string | undefined; priority?: number | undefined; quotaExempt?: boolean | undefined; allowDuplicate?: boolean | undefined; reuseDuplicate?: boolean | undefined }) {
     const isSidekick = await this.isSidekick(caller.id);
     if (input.workspaceName && !input.newWorkspace) throw new UserError("workspaceName names the new workspace: pass it with newWorkspace");
     // Without workspaceId a Sidekick branches the new workspace off its own (hidden) one, which is the project's root checkout.
@@ -6789,7 +6868,8 @@ export class Runtime {
     const callerProject = (await this.lookupWorkspace(caller.workspaceId))?.projectId;
     if (!callerProject) throw new UserError("cannot check that workspace against the caller's project: the caller's own workspace is not listed (list_workspaces)");
     if (workspace.projectId !== callerProject) throw new UserError("that workspace belongs to another project");
-    const started = await this.startFromPanel({ workspaceId: workspace.id, playbook: input.playbook, inputs: input.inputs, force: false, sameWorkspace: !input.newWorkspace, autoStart: input.autoStart !== false, workspaceName: input.workspaceName, priority: input.priority, quotaExempt: input.quotaExempt });
+    const started = await this.startFromPanel({ workspaceId: workspace.id, playbook: input.playbook, inputs: input.inputs, force: input.allowDuplicate === true, sameWorkspace: !input.newWorkspace, autoStart: input.autoStart !== false, workspaceName: input.workspaceName, priority: input.priority, quotaExempt: input.quotaExempt });
+    if (started.status === "duplicate" && input.reuseDuplicate) return started;
     if (started.status === "duplicate") throw new UserError(`${started.message} Not started again.`);
     return started;
   }
@@ -6832,24 +6912,11 @@ export class Runtime {
     }
     const resolved = engine.resolveRunInputs(playbook, input.inputs);
     if (!resolved.ok) throw new UserError(resolved.errors.join("; "));
+    if (!input.force) {
+      const duplicate = this.duplicateOf(workspace.projectId, playbook.id, resolved.inputs);
+      if (duplicate) return duplicate;
+    }
     this.checkConcurrency(playbook, workspace.projectId);
-    const same = this.store
-      .list()
-      .find(
-        (run) =>
-          run.projectId === workspace.projectId &&
-          run.playbook.id === playbook.id &&
-          !isTerminal(run.status) &&
-          JSON.stringify(run.inputs) === JSON.stringify(resolved.inputs),
-      );
-    if (same && !input.force) {
-      return { status: "duplicate" as const, runId: same.id, message: `Run ${same.id} of "${playbook.id}" is already active with the same inputs.` };
-    }
-    // A start that returned "started" has no run record until its manager agent creates the run (several seconds later): its reservation counts as that run.
-    const starting = input.force ? undefined : this.reservedSame(workspace.projectId, playbook.id, resolved.inputs);
-    if (starting) {
-      return { status: "duplicate" as const, runId: starting.runId, message: `Run ${starting.runId} of "${playbook.id}" was started with the same inputs and is still starting (its manager creates the run record within a minute).` };
-    }
     if (input.agentId && playbook.managerMode === "none") throw new UserError(`"${playbook.id}" has no Playbook Manager (manager.mode: none): no agent manages it; start it without choosing one`);
     if (input.agentId) return this.startWithAgent(workspace.id, input.agentId, playbook, resolved.inputs);
     if (input.sameWorkspace && playbook.managerMode === "none") {
@@ -6872,7 +6939,8 @@ export class Runtime {
       });
       return { status: "started" as const, workspaceId: workspace.id, managerAgentId: manager.id, runId, queued: false };
     }
-    return this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, input.child, input.priority, input.quotaExempt);
+    if (input.child) return this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, input.child, input.priority, input.quotaExempt);
+    return this.trackNewStart(workspace.projectId, playbook.id, resolved.inputs, (runId) => this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId));
   }
 
 
@@ -7517,8 +7585,8 @@ export class Runtime {
     }
   }
 
-  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]> }, priority?: number, quotaExempt?: boolean) {
-    const runId = child?.runId ?? `run_${shortId()}`;
+  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]> }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string) {
+    const runId = child?.runId ?? preassignedRunId ?? `run_${shortId()}`;
     const id = runId.replace(/^run_/, "");
     const branch = worktreeBranch(playbook.id, id);
     const base = (await currentRef(workspaceDir)) ?? undefined;
@@ -7552,7 +7620,7 @@ export class Runtime {
    * start_playbook with `newWorkspace`: the run gets its own workspace and its own Playbook
    * Manager, so any manager can start one, a batch's included (rework for an ejected job).
    */
-  async startPlaybookElsewhere(manager: { cwd: string; workspaceId: string | null }, playbookId: string, inputs: Record<string, unknown>, workspaceName?: string, priority?: number, quotaExempt?: boolean) {
+  async startPlaybookElsewhere(manager: { cwd: string; workspaceId: string | null }, playbookId: string, inputs: Record<string, unknown>, workspaceName?: string, priority?: number, quotaExempt?: boolean, allowDuplicate = true) {
     let workspaceDir = manager.cwd;
     let projectId: string | null = null;
     if (manager.workspaceId) {
@@ -7572,8 +7640,12 @@ export class Runtime {
     if (playbook.singleton) throw new UserError(`"${playbookId}" is a singleton: it runs in its own pipeline workspace; start it without newWorkspace`);
     const resolved = engine.resolveRunInputs(playbook, inputs);
     if (!resolved.ok) throw new UserError(resolved.errors.join("; "));
+    if (!allowDuplicate) {
+      const duplicate = this.duplicateOf(projectId, playbook.id, resolved.inputs);
+      if (duplicate) return duplicate;
+    }
     if (projectId) this.checkConcurrency(playbook, projectId);
-    return this.startInNewWorkspace(projectId, workspaceDir, playbook, resolved.inputs, workspaceName, undefined, priority, quotaExempt);
+    return this.trackNewStart(projectId, playbook.id, resolved.inputs, (runId) => this.startInNewWorkspace(projectId, workspaceDir, playbook, resolved.inputs, workspaceName, undefined, priority, quotaExempt, runId));
   }
 
   /** Whether the playbook, as the workspace has it, declares `isolation: { mode: worktree }` (false when the workspace or playbook is missing or invalid). */
