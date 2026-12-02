@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunSummary } from "../shared/types";
-import { blocksOf, columnTone, openStepTones, columnAt, columnState, columnsOf, expandedBlocksOf, runState, stepState, summarizeGroup, toggleKey, worstState } from "./run-collapse";
+import { blocksOf, columnTone, dotTones, openStepTones, columnAt, columnState, columnsOf, expandedBlocksOf, runState, stepState, summarizeGroup, toggleKey, worstState } from "./run-collapse";
 
 type StepStatus = "pending" | "ready" | "running" | "waiting" | "queued" | "completed" | "failed" | "skipped";
 
@@ -176,5 +176,41 @@ describe("expanded group keeps each step's tone", () => {
   it("columnTone: skipped only when every run skipped it", () => {
     expect(columnTone([run], "b")).toBe("skipped");
     expect(columnTone([run, run], "f")).toBe("failed");
+  });
+});
+
+describe("dotTones: every dot of a line has its own step's tone", () => {
+  const ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
+  const statuses = ["completed", "skipped", "running", "running", "running", "failed", "pending", "queued"];
+  const mk = (groups: { id: string; title: string; steps: string[] }[], paused = false) =>
+    ({
+      playbook: { steps: ids.map((id) => ({ id, title: id })), blocks: {}, groups },
+      status: "running",
+      pausedAt: paused ? "2026-12-02T09:00:00Z" : null,
+      after: {},
+      gates: [{ id: "g", stepId: "c", status: "pending", kind: "decide", decider: { by: "human" }, escalated: null }],
+      steps: Object.fromEntries(ids.map((id, i) => [id, { status: statuses[i], dependencyWait: id === "d" }])),
+    }) as unknown as RunSummary;
+  const tones = (r: RunSummary, open: string[]) => {
+    const blocks = blocksOf(r.playbook as never, r.playbook.steps as never);
+    return dotTones([r], columnsOf(r.playbook.steps as never, blocks, new Set(open)).columns);
+  };
+
+  it("no groups: each step's status, nothing for a step not started", () => {
+    expect(tones(mk([]), [])).toEqual(["done", "skipped", "waiting", "dependency", "running", "failed", undefined, "waiting"]);
+  });
+
+  it("a paused run: its live steps are violet", () => {
+    expect(tones(mk([], true), []).slice(2, 5)).toEqual(["waiting", "paused", "paused"]);
+  });
+
+  it("an open group does not recolour its children; steps outside it keep their own tone", () => {
+    const r = mk([{ id: "grp", title: "G", steps: ["a", "b", "c", "d"] }]);
+    expect(tones(r, ["grp"])).toEqual(tones(mk([]), []));
+  });
+
+  it("a folded group is one dot with the aggregate (worst) tone; a done group is green", () => {
+    expect(tones(mk([{ id: "grp", title: "G", steps: ["a", "b", "c", "d"] }]), [])).toEqual(["waiting", "running", "failed", undefined, "waiting"]);
+    expect(tones(mk([{ id: "grp", title: "G", steps: ["a", "b"] }]), [])[0]).toBe("done");
   });
 });
