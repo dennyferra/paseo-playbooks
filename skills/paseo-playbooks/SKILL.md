@@ -262,6 +262,8 @@ workspace: { archive: on_end }             # optional: overrides defaults/main.y
 permissions: { on_request: escalate }      # optional: overrides defaults/main.yaml's permissions block (authorize | escalate | deny)
 isolation: { mode: worktree, submodules: none }  # optional: each run works in its own git worktree (see "Isolated runs"); the string form `isolation: worktree` also works
 hidden: false                              # optional: true moves it to the panel's collapsed "Hidden playbooks" section (for one meant as a sub-playbook or after-task; also left out of the Run Playbook form; it can still be started from the panel section or by start_playbook)
+groups:                                    # optional, presentation only: neighbouring steps the Runs panel folds into one column (see "Step groups")
+  - { id: build, title: Build and check, steps: [implement, review] }
 
 inputs:                                    # the Start form; the manager fills them from chat
   request: { type: string, required: true, description: What to change }
@@ -468,6 +470,34 @@ The script contract:
   check: first run, poll, or "woken by <type>". Nothing is emitted for a wake-up.
 - Pausing the run lets a running script keep checking; its result waits for the resume.
   Canceling the run, or a `goto` that resets the step, kills it.
+
+### Step groups
+
+`groups` names runs of neighbouring steps so the Runs panel can fold them into one column and the graph can say which steps
+belong together. It is presentation only: scheduling, `needs`, `goto`, `max_loops` (and the loop counters), `when`, `end`
+and outcomes behave exactly as without it, and a playbook without `groups` is unchanged. It is not a sub-playbook (a
+`playbook:` step, whose steps are the "blocks" of the graph): a group costs no file and no inputs.
+
+```yaml
+groups:
+  - { id: build, title: Build and check, steps: [implement, review, local_qa] }   # title optional (default: the id, capitalised)
+steps:
+  - { id: investigate, ... }
+  - { id: implement, ... }   # the group's steps are listed in the order of `steps`, with none in between
+  - { id: review, ... }
+  - { id: local_qa, ... }
+  - { id: babysit, ... }
+```
+
+- `steps` lists main steps in the order of the `steps` list, with nothing between them (file order, not the graph). A
+  `playbook:` step may be a member; it stands for all its steps. After-tasks cannot be.
+- One level, no nesting; a step is in at most one group; a group id is not a step id.
+- Refused at load (and by `validate_playbooks`): `groups: duplicate group id "x"`, `groups.x: no steps (a group lists at least one step)`,
+  `groups.x: unknown step "s" (a group lists steps of \`steps\`, not after-tasks)`, `groups.x: step "s" is already in group "y"`,
+  `groups.x: step "s" is listed twice`, `groups.x: not contiguous: "b" sits between "a" and "c" in the steps list`,
+  `groups.x: steps must be listed in the order of the \`steps\` list (...)`, `groups.x: the id is also a step id: name the group differently`.
+- A goto into the middle of a group, a goto back across groups, or one entering a group from outside does not reset any loop counter
+  (only entering a sub-playbook does, ADR 2026-11-09-block-loop-reset).
 
 ### Conditional steps
 

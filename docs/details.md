@@ -444,8 +444,14 @@ most recently updated live run is, and the titles of the steps waiting for you o
 hidden. Inside an expanded playbook, the steps of a sub-playbook (a block) are one column each: its label is tinted with the
 worst state of its steps (failed, waiting on you or a slot, running, waiting on dependencies, paused, done), the run's line
 marks that column while one of its steps is live, and a click on the label or on the block's chip unfolds it (the chip folds it
-again). What you unfolded is kept by the host (the `expanded` setting of the `overview` settings, per user and shared by every
+again; a playbook's declared `groups` fold the same way). What you unfolded is kept by the host (the `expanded` setting of the `overview` settings, per user and shared by every
 client), so it survives reloads. ADR `docs/adrs/2026-12-02-collapsible-runs-panel.md`.
+
+**Step groups.** A playbook may declare `groups: [{ id, title?, steps: [...] }]` (ADR `docs/adrs/2026-12-02-step-groups.md`): neighbouring
+steps, in the order of the `steps` list, that the Runs panel folds into one column (the same fold as a sub-playbook's block) and that
+the graph labels with the group's title. Presentation only: scheduling, `needs`, gotos and their loop counters, `when` and `end` are the
+same with and without it. Load refuses a duplicate or empty group, an unknown step, a step in two groups, a non-contiguous group and a group
+id that is also a step id. See the skill's "Step groups".
 
 **Waiting (deferred gates).** "Needs you" lists only the gates to decide now. On a Needs you row, **Defer…** sets a gate you
 reviewed aside in **Waiting** with a required reason and what it waits for. The gate stays open and can still be decided

@@ -871,6 +871,18 @@ function resolveWarden(raw: RawWarden | undefined, base: WardenConfig, where: st
   return out;
 }
 
+/** A group of steps shown together: its steps are neighbours in the `steps` list, in that order. */
+const RawGroupSchema = z
+  .object({
+    /** Names the group; not a step id. */
+    id: z.string(),
+    /** Shown in place of the id. */
+    title: z.string().optional(),
+    /** Ids of main steps (a `playbook:` step counts with all its steps), in the order of the `steps` list, with none in between. */
+    steps: z.array(z.string()),
+  })
+  .strict();
+
 const RawPlaybookSchema = z.object({
     title: z.string().optional(),
     description: z.string().optional(),
@@ -932,6 +944,8 @@ const RawPlaybookSchema = z.object({
     agent_rules: z.unknown().optional(),
     outcomes: z.array(z.string()).min(1).optional(),
     steps: z.array(RawStepSchema).min(1),
+    /** Presentation only: named runs of neighbouring steps the Playbooks screen can fold into one column (ADR 2026-12-02-step-groups). Scheduling, loops and `needs` ignore them. */
+    groups: z.array(RawGroupSchema).optional(),
     /** Tasks run once the main graph ends (completed or failed); they never change the run's status. */
     after: z.array(RawAfterSchema).optional(),
   });
@@ -2593,6 +2607,8 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     Object.assign(blockInfo, expanded.blocks);
     for (const sub of blocks.values()) Object.assign(roles, sub.roles);
   }
+  const groupInfo: Playbook["groups"] = [];
+  if (errors.length === 0 && pb.groups) groupInfo.push(...checkGroups(pb.groups, pb.steps.map((raw) => raw.id), finalSteps, err));
   if (errors.length === 0) {
     // Concurrency rule: two steps that may run together must not both edit files. Main steps
     // and after-tasks never run together; after-tasks may run with each other.
@@ -2780,6 +2796,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     isolation,
     permissions: { onRequest: pb.permissions?.on_request ?? defaults.permissions?.on_request ?? DEFAULT_PERMISSION_POLICY },
     blocks: blockInfo,
+    groups: groupInfo,
     after: (pb.after ?? []).map((raw) => ({
       id: raw.id,
       title: raw.title ?? blocks.get(raw.id)?.title ?? stepLabel(raw.id),
@@ -2791,6 +2808,59 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
   if (pb.concurrency !== undefined && !singleton) entry.playbook.concurrency = pb.concurrency;
   if (singleton) entry.playbook.singleton = { ...singleton, stages };
   return { entry };
+}
+
+/**
+ * The `groups` of a playbook (ADR 2026-12-02-step-groups): presentation only. Refuses what would make the panel
+ * ambiguous: a bad or duplicate id, an id that is also a step (a block's key in the panel), an empty group, an unknown
+ * step (after-tasks included), a step twice or in two groups, steps out of file order or not next to each other.
+ * Contiguity is the order of the `steps` list as written, not the graph. Returns the groups with their run step ids:
+ * a `playbook:` step stands for all the steps it expanded into.
+ */
+function checkGroups(groups: Array<z.infer<typeof RawGroupSchema>>, order: string[], finalSteps: Step[], err: (message: string) => void): Playbook["groups"] {
+  const result: Playbook["groups"] = [];
+  const ids = new Set<string>();
+  const owner = new Map<string, string>();
+  for (const group of groups) {
+    const where = `groups.${group.id}`;
+    if (!ID.test(group.id)) err(`groups: "${group.id}": invalid id (lowercase letters, digits, - and _)`);
+    if (ids.has(group.id)) err(`groups: duplicate group id "${group.id}"`);
+    ids.add(group.id);
+    if (order.includes(group.id)) err(`${where}: the id is also a step id: name the group differently`);
+    if (group.steps.length === 0) {
+      err(`${where}: no steps (a group lists at least one step)`);
+      continue;
+    }
+    let sound = true;
+    for (const [index, id] of group.steps.entries()) {
+      if (group.steps.indexOf(id) !== index) {
+        err(`${where}: step "${id}" is listed twice`);
+        sound = false;
+      } else if (!order.includes(id)) {
+        err(`${where}: unknown step "${id}" (a group lists steps of \`steps\`, not after-tasks)`);
+        sound = false;
+      } else if (owner.has(id)) {
+        err(`${where}: step "${id}" is already in group "${owner.get(id)}"`);
+        sound = false;
+      } else owner.set(id, group.id);
+    }
+    if (!sound) continue;
+    const positions = group.steps.map((id) => order.indexOf(id));
+    if (positions.some((position, index) => index > 0 && position < positions[index - 1]!)) {
+      err(`${where}: steps must be listed in the order of the \`steps\` list (${[...group.steps].sort((a, b) => order.indexOf(a) - order.indexOf(b)).join(", ")})`);
+      continue;
+    }
+    const gap = positions.findIndex((position, index) => index > 0 && position !== positions[index - 1]! + 1);
+    if (gap > 0) {
+      const between = order.slice(positions[gap - 1]! + 1, positions[gap]!);
+      err(`${where}: not contiguous: ${between.map((id) => `"${id}"`).join(", ")} sit${between.length === 1 ? "s" : ""} between "${group.steps[gap - 1]}" and "${group.steps[gap]}" in the steps list`);
+      continue;
+    }
+    const members = new Set(group.steps);
+    const stepIds = finalSteps.filter((step) => !step.afterTask && (members.has(step.id) || [...members].some((id) => step.id.startsWith(`${id}.`)))).map((step) => step.id);
+    result.push({ id: group.id, title: group.title ?? stepLabel(group.id), steps: stepIds });
+  }
+  return result;
 }
 
 type RawStep = z.infer<typeof RawStepSchema>;

@@ -54,15 +54,24 @@ export function mainSteps(run: Pick<RunSummary, "playbook" | "steps">): StepSumm
 }
 
 /**
- * The blocks of a playbook that can fold into one column: its expanded sub-playbooks, the outermost level only
- * (a nested one folds with its parent). Only blocks with at least two of the given steps fold.
+ * What can fold into one column: the playbook's declared `groups` (ADR 2026-12-02-step-groups), and its expanded
+ * sub-playbooks, outermost level only (a nested one folds with its parent). A sub-playbook inside a group is part of
+ * that group, not a block of its own. Only blocks with at least two of the given steps fold.
  */
-export function blocksOf(playbook: Pick<PlaybookSummary, "blocks">, steps: readonly Pick<StepSummary, "id">[]): ColumnBlock[] {
+export function blocksOf(playbook: { blocks: PlaybookSummary["blocks"]; groups?: PlaybookSummary["groups"] }, steps: readonly Pick<StepSummary, "id">[]): ColumnBlock[] {
+  const shown = new Set(steps.map((step) => step.id));
   const found: ColumnBlock[] = [];
+  const grouped = new Set<string>();
+  for (const group of playbook.groups ?? []) {
+    const stepIds = group.steps.filter((id) => shown.has(id));
+    if (stepIds.length < 2) continue;
+    stepIds.forEach((id) => grouped.add(id));
+    found.push({ id: group.id, title: group.title, stepIds });
+  }
   for (const [prefix, block] of Object.entries(playbook.blocks)) {
     if (prefix.includes(".")) continue;
     const stepIds = steps.filter((step) => inBlock(prefix, step.id)).map((step) => step.id);
-    if (stepIds.length >= 2) found.push({ id: prefix, title: block.title, stepIds });
+    if (stepIds.length >= 2 && !stepIds.every((id) => grouped.has(id))) found.push({ id: prefix, title: block.title, stepIds });
   }
   return found;
 }
