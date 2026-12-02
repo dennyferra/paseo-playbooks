@@ -15,7 +15,7 @@ import { blockersText, isActive, isPaused, isPipeline, isTerminal, type Gate, ty
 import { slowDetail, slowView } from "../shared/slow";
 import { useSlowSteps } from "./slow";
 import { groupByProject, type ProjectCounts } from "./project-groups";
-import { ATTENTION_SHOWN, blockKey, blocksOf, columnAt, columnsOf, columnState, expandedBlocksOf, mainSteps, NOTHING_EXPANDED, summarizeGroup, toggleKey, type CollapseState, type Column, type Expanded, type GroupSummary } from "./run-collapse";
+import { ATTENTION_SHOWN, blockKey, blocksOf, columnAt, columnsOf, columnState, openStepTones, expandedBlocksOf, mainSteps, NOTHING_EXPANDED, summarizeGroup, toggleKey, type CollapseState, type StepTone, type Column, type Expanded, type GroupSummary } from "./run-collapse";
 import { laneTone } from "./lane-tone";
 import { TONE_RANK } from "./tone-color";
 import { AnalyticsView } from "./analytics";
@@ -1254,6 +1254,7 @@ function PlaybookGroup(props: {
   }, [rows, openBlocks]);
   const columns = [...shape.columns.map((column) => column.label), t("cards.status.done")];
   const tints = shape.columns.map((column) => (column.block ? stateTint(theme, columnState(rows, column)) : undefined));
+  const stepTints = openStepTones(rows, shape.columns, shape.blocks, openBlocks).map((tone) => stepTint(theme, tone));
   const summary = useMemo(() => summarizeGroup(rows, openBlocks), [rows, openBlocks]);
   const toggleBlock = (id: string) => props.onToggle("blocks", blockKey(playbook.id, id));
   const runs = useMemo(() => sortRuns(t, locale, rows, sort), [t, locale, rows, sort]);
@@ -1302,7 +1303,7 @@ function PlaybookGroup(props: {
           </View>
           {compact ? null : (
             <>
-              <StepLabels theme={theme} columns={columns} tints={tints} onPressLabel={(index) => shape.columns[index]?.block && toggleBlock(shape.columns[index]!.block!.id)} />
+              <StepLabels theme={theme} columns={columns} tints={tints} stepTints={stepTints} onPressLabel={(index) => shape.columns[index]?.block && toggleBlock(shape.columns[index]!.block!.id)} />
               <View style={{ width: ACTIONS_WIDTH }} />
             </>
           )}
@@ -1326,6 +1327,11 @@ function PlaybookGroup(props: {
       ) : null}
     </Raised>
   );
+}
+
+/** A step's tone in an open block as a colour: its own state's, muted for a skipped step; undefined (the line's own look) for one that has not started or is in no open block. */
+function stepTint(theme: Theme, tone: StepTone | undefined): string | undefined {
+  return tone === "skipped" ? theme.colors.foregroundMuted : tone ? stateTint(theme, tone) : undefined;
 }
 
 /** A state as a colour; undefined for a step that has not started. */
@@ -1399,7 +1405,7 @@ function BlockChips(props: { theme: Theme; blocks: { id: string; title: string }
             accessibilityLabel={t(open ? "cards.collapse.collapseBlock" : "cards.collapse.expandBlock", { title: block.title })}
             accessibilityState={{ expanded: open }}
             onPress={() => props.onToggle(block.id)}
-            style={{ flexDirection: "row", alignItems: "center", gap: 3, borderRadius: 8, borderWidth: 1, borderColor: tint ?? theme.colors.border, paddingHorizontal: 7, paddingVertical: 2 }}
+            style={{ flexDirection: "row", alignItems: "center", gap: 3, borderRadius: 8, borderWidth: 1, borderColor: tint ?? theme.colors.border, backgroundColor: open && tint ? (withAlpha(tint, 0.12) ?? undefined) : undefined, paddingHorizontal: 7, paddingVertical: 2 }}
           >
             <Icon name={open ? "ChevronDown" : "ChevronRight"} size={12} color={tint ?? theme.colors.foregroundMuted} />
             <Text style={{ color: tint ?? theme.colors.foregroundMuted, fontSize: 11 }}>{block.title}</Text>
@@ -1414,7 +1420,7 @@ function at(index: number, total: number): `${number}%` {
   return `${total <= 1 ? 0 : (index / (total - 1)) * 100}%`;
 }
 
-function StepLabels(props: { theme: Theme; columns: string[]; /** The colour of a folded block's label (its worst state), by column. */ tints?: (string | undefined)[]; /** A press on a column's label: a folded block unfolds. */ onPressLabel?: (index: number) => void }) {
+function StepLabels(props: { theme: Theme; columns: string[]; /** The colour of a folded block's label (its worst state), by column. */ tints?: (string | undefined)[]; /** The colour of each step of an open block, by column. */ stepTints?: (string | undefined)[]; /** A press on a column's label: a folded block unfolds. */ onPressLabel?: (index: number) => void }) {
   const { theme, columns } = props;
   const [width, setWidth] = useState(0);
   const { rows, labelWidth } = labelLayout(width, columns);
@@ -1438,9 +1444,9 @@ function StepLabels(props: { theme: Theme; columns: string[]; /** The colour of 
                 width: labelWidth,
                 marginLeft: -labelWidth / 2,
                 textAlign: "center",
-                color: props.tints?.[index] ?? theme.colors.foregroundMuted,
+                color: props.tints?.[index] ?? props.stepTints?.[index] ?? theme.colors.foregroundMuted,
                 fontSize: 11,
-                fontWeight: props.tints?.[index] ? "600" : "400",
+                fontWeight: props.tints?.[index] || props.stepTints?.[index] ? "600" : "400",
               }}
             >
               {props.tints?.[index] ? `▸ ${label}` : label}
@@ -1475,10 +1481,12 @@ function RunRow(props: {
   const slowIds = Object.keys(slow);
   const shape = useMemo(() => {
     const steps = mainSteps(run);
-    return columnsOf(steps, blocksOf(run.playbook, steps), props.openBlocks);
+    const blocks = blocksOf(run.playbook, steps);
+    return { blocks, ...columnsOf(steps, blocks, props.openBlocks) };
   }, [run, props.openBlocks]);
   const columns = [...shape.columns.map((column) => column.label), t("cards.status.done")];
   const tints = shape.columns.map((column) => (column.block ? stateTint(theme, columnState([run], column)) : undefined));
+  const stepTints = openStepTones([run], shape.columns, shape.blocks, props.openBlocks).map((tone) => stepTint(theme, tone));
   // The line is drawn on the folded columns: a folded block holds the marks of the steps inside it.
   const doneColumn = shape.columns.length;
   const position = columnAt(shape.columnOfStep, doneColumn, state.position);
@@ -1573,16 +1581,16 @@ function RunRow(props: {
           </View>
           {/* In rows: both stretch with `flex: 1`, which in this column would collapse their height. */}
           <View style={{ flexDirection: "row" }}>
-            <StepLabels theme={theme} columns={columns} tints={tints} onPressLabel={(index) => shape.columns[index]?.block && props.onToggleBlock(shape.columns[index]!.block!.id)} />
+            <StepLabels theme={theme} columns={columns} tints={tints} stepTints={stepTints} onPressLabel={(index) => shape.columns[index]?.block && props.onToggleBlock(shape.columns[index]!.block!.id)} />
           </View>
           <View style={{ flexDirection: "row" }}>
-            <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} moving={isMoving(state.tone)} />
+            <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} columnColors={stepTints} moving={isMoving(state.tone)} />
           </View>
         </>
       ) : (
         <View style={{ flexDirection: "row", alignItems: "center" }}>
           {title}
-          <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} moving={isMoving(state.tone)} />
+          <ProgressLine theme={theme} total={columns.length} position={position} marks={marks} color={color} columnColors={stepTints} moving={isMoving(state.tone)} />
           {actions}
         </View>
       )}
@@ -1847,10 +1855,11 @@ const TICK = 5;
  * A track with a tick per column, filled in the run's colour up to its position, and a ring on
  * each live step (several when parallel steps run at once) that pulses while the run moves.
  */
-function ProgressLine(props: { theme: Theme; total: number; position: number; marks: number[]; color: string; moving: boolean }) {
+function ProgressLine(props: { theme: Theme; total: number; position: number; marks: number[]; color: string; /** Per column, the colour of a step of an open block: it overrides the run's colour for that tick or mark. */ columnColors?: (string | undefined)[]; moving: boolean }) {
   const { theme, total, position, marks, color } = props;
   const filled = withAlpha(color, 0.75) ?? color;
   const pulse = usePulse(props.moving);
+  const own = (index: number) => props.columnColors?.[index];
   return (
     <View
       accessibilityRole="progressbar"
@@ -1870,14 +1879,16 @@ function ProgressLine(props: { theme: Theme; total: number; position: number; ma
               width: TICK,
               height: TICK,
               borderRadius: TICK / 2,
-              backgroundColor: index <= position ? filled : theme.colors.surface1,
+              backgroundColor: own(index) ?? (index <= position ? filled : theme.colors.surface1),
               borderWidth: 1,
-              borderColor: index <= position ? filled : theme.colors.border,
+              borderColor: own(index) ?? (index <= position ? filled : theme.colors.border),
             }}
           />
         ),
       )}
-      {marks.map((index) => (
+      {marks.map((index) => {
+        const color = own(index) ?? props.color;
+        return (
         <View key={`mark-${index}`} style={{ position: "absolute", left: at(index, total), marginLeft: -RING / 2, width: RING, height: RING }}>
           {props.moving ? (
             <Animated.View
@@ -1907,7 +1918,8 @@ function ProgressLine(props: { theme: Theme; total: number; position: number; ma
             <View style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: color }} />
           </View>
         </View>
-      ))}
+        );
+      })}
     </View>
   );
 }
