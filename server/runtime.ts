@@ -2030,7 +2030,8 @@ export class Runtime {
   /**
    * Isolated run ended: deletes its worktree (and its branch, unless that holds unpushed commits).
    * Kept, with the reason in the history, when the run failed and `workspace.keep_failed` is true,
-   * when the worktree has uncommitted changes, or when the original checkout changed during the run.
+   * when the worktree has uncommitted changes or commits made during a canceled run that are not
+   * pushed, or when the original checkout changed during the run.
    */
   private async cleanupEndedWorktrees(): Promise<void> {
     let pressure: boolean | null = null;
@@ -2126,6 +2127,7 @@ export class Runtime {
     }
     if (existsSync(wt.path)) {
       const dirty = await dirtyPaths(wt.path, wt.linked);
+      if (run.status === "canceled" && (await gitOutput(wt.path, ["rev-list", "--max-count=1", "HEAD", `^${wt.baseSha}`, "--not", "--remotes"])).trim()) return { reason: "it has unpushed commits" };
       if (dirty.length > 0) return { reason: `it has uncommitted changes (${dirty.slice(0, 5).join(", ")}${dirty.length > 5 ? ", …" : ""}); remove it by hand once they are saved`, keptFor: undefined };
     }
     return null;
@@ -3312,7 +3314,7 @@ export class Runtime {
    */
   private async archiveEndedWorkspaces(): Promise<void> {
     for (const candidate of this.store.list()) {
-      if (candidate.workspaceArchive !== null || !candidate.workspaceCreated || !isTerminal(candidate.status) || candidate.batch || isPipeline(candidate)) continue;
+      if (candidate.workspaceArchive !== null || !candidate.workspaceCreated || !isTerminal(candidate.status) || isActive(candidate) || candidate.batch || isPipeline(candidate)) continue;
       if (candidate.playbook.workspace.archive !== "on_end") continue;
       const verdict = await this.workspaceArchiveVerdict(candidate.id).catch((error: unknown) => ({ skip: `could not check: ${errorText(error)}` }));
       if (verdict === "wait") continue;
@@ -3355,6 +3357,10 @@ export class Runtime {
     const foreign = agents.filter((agent) => !(agent.labels?.[MANAGER_LABEL] === "true" || (agent.labels?.[RUN_LABEL] && runIds.has(agent.labels[RUN_LABEL]))));
     if (foreign.length > 0) return { skip: `it holds agents the plugin did not create: ${foreign.map((agent) => agent.id).join(", ")}` };
     if (agents.some((agent) => agent.status === "running" || agent.status === "initializing")) return "wait";
+    if (run.status === "canceled" && workspace.workspaceDirectory) {
+      const unsaved = await unsavedWork(workspace.workspaceDirectory, true);
+      if (unsaved) return { skip: unsaved };
+    }
     return "ok";
   }
 
@@ -5063,15 +5069,17 @@ export class Runtime {
    * Answers the manager's open questions (asked in chat for a gate) once the panel made them
    * moot: its turn is blocked on them, so the queued wake-up could not reach it otherwise.
    */
-  private async dismissQuestions(managerId: string, message: string): Promise<void> {
+  private async dismissQuestions(managerId: string, message: string): Promise<boolean> {
     const manager = this.api().agents.ref(managerId);
     const current = await manager.refresh().catch(() => null);
-    for (const request of current?.agent.pendingPermissions ?? []) {
+    if (!current || current.agent.archivedAt) return false;
+    for (const request of current.agent.pendingPermissions ?? []) {
       if (request.kind !== "question") continue;
       await manager
         .respondToPermission({ requestId: request.id, response: { behavior: "deny", message } })
         .catch((error) => console.error(`[playbooks] could not dismiss the question of manager ${managerId}:`, errorText(error)));
     }
+    return true;
   }
 
   /**
@@ -5153,8 +5161,8 @@ export class Runtime {
     const foreign = agents.filter((agent) => !own(agent));
     if (foreign.length > 0) return skip(`it holds agents that are not part of a run: ${foreign.map((agent) => agent.id).join(", ")}`);
     const dir = workspace.workspaceDirectory;
-    if (dir && dir !== workspace.projectRootPath) {
-      const unsaved = await unsavedWork(dir).catch((error: unknown) => `could not check its git state: ${errorText(error)}`);
+    if (dir && (dir !== workspace.projectRootPath || run.status === "canceled")) {
+      const unsaved = await unsavedWork(dir, run.status === "canceled").catch((error: unknown) => `could not check its git state: ${errorText(error)}`);
       if (unsaved) return skip(unsaved);
     }
     // Leftover agents of the run (idle or finished: none is busy, checked above) are archived first, so they are not left listed
@@ -5370,22 +5378,27 @@ export class Runtime {
 
   /** `by` (e.g. "from the panel") tells the manager who canceled; null when the manager did it or is gone. */
   async cancelRun(runId: string, reason: string, by: string | null): Promise<Run> {
-    const effects = await this.store.mutate(runId, (current) => engine.cancelRun(current, reason, nowIso()));
-    // The record as the cancel left it: applying the effects can archive the workspace, whose hook deletes the run record.
-    const canceled = this.store.get(runId)!;
-    await this.applyEffects(runId, effects);
-    await this.admitQueued(runId);
-    const run = this.store.get(runId);
-    if (!run) return canceled;
-    if (by && !isPipeline(run)) {
-      if (run.managerAgentId) await this.dismissQuestions(run.managerAgentId, `The run was canceled ${by}. End your turn.`);
-      if (!this.store.get(runId)) return run;
-      await this.enqueue(runId, [
-        run.status === "canceled"
-          ? `The run was canceled ${by}: ${reason}. Tell the human${runningAfterTasks(run).length > 0 ? ", then run its after-tasks (they do not change the run's status)" : " and stop"}.`
-          : `The after-tasks were canceled ${by}: ${reason}. The run stays ${run.status}. Tell the human and stop.`,
-      ]);
-      await this.deliver(runId);
+    const { effects, canceled } = await this.store.mutate(runId, (current) => ({
+      effects: engine.cancelRun(current, reason, nowIso()),
+      canceled: current,
+    }));
+    // Cancellation is committed. A failed cleanup or notification must not turn it into a tool error.
+    await this.applyEffects(runId, effects).catch((error: unknown) => console.error(`[playbooks] cancellation cleanup of ${runId} failed:`, errorText(error)));
+    await this.admitQueued(runId).catch((error: unknown) => console.error(`[playbooks] admission after cancellation of ${runId} failed:`, errorText(error)));
+    const run = this.store.get(runId) ?? canceled;
+    if (by && !isPipeline(run) && run.managerAgentId) {
+      try {
+        if (await this.dismissQuestions(run.managerAgentId, `The run was canceled ${by}. End your turn.`)) {
+          await this.enqueue(runId, [
+            run.status === "canceled"
+              ? `The run was canceled ${by}: ${reason}. Tell the human${runningAfterTasks(run).length > 0 ? ", then run its after-tasks (they do not change the run's status)" : " and stop"}.`
+              : `The after-tasks were canceled ${by}: ${reason}. The run stays ${run.status}. Tell the human and stop.`,
+          ]);
+          await this.deliver(runId);
+        }
+      } catch (error) {
+        console.error(`[playbooks] could not notify the manager of canceled run ${runId}:`, errorText(error));
+      }
     }
     return this.store.get(runId) ?? run;
   }
@@ -6640,7 +6653,9 @@ export class Runtime {
 
   async onWorkspaceArchived(workspaceId: string): Promise<void> {
     for (const run of this.store.list().filter((candidate) => candidate.workspaceId === workspaceId)) {
+      // A cancellation can trigger workspace archiving. Keep its saved run for get_run and restart_run.
       if (isActive(run)) await this.cancelRun(run.id, "worktree archived", null).catch(() => undefined);
+      if (run.status === "canceled") continue;
       const wt = this.store.get(run.id)?.worktree;
       if (wt && wt.state !== "removed") await this.dropWorktree(run.id, wt, await this.repoOf(run, wt), true).catch((error: unknown) => console.error(`[playbooks] could not remove the worktree of ${run.id}:`, errorText(error)));
       await this.dropRunScripts(run.id);
