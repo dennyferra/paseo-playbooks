@@ -84,7 +84,7 @@ import { buildQuotaLimitation } from "./quota-limitation";
 import type { QuotaBurnRate, QuotaLimitation } from "../shared/quota-limitation";
 import { LimitSwitches, withSwitches, type LimitSwitchKind } from "./limit-switches";
 import { candidateCost, CostHistory, type Erased, type StepNeed, exhaustionVerdict, planPace, type Admitted as AdmittedRun, orderCandidates, planHeadroom, windowKey, ZERO_COST_POINTS, type Candidate as RateCandidate, type PlanContext } from "./rate-budget";
-import { gateWaiting, limitVerdict, parentIds, priorityViewOf, QuotaPacer, runPriority, runProviders, usedPct, type HoldVerdict, type ReadChange } from "./rate-limit";
+import { gateWaiting, limitVerdict, parentIds, priorityViewOf, QuotaPacer, runPriority, roomHeadroom, usedPct, type HoldVerdict, type ReadChange } from "./rate-limit";
 import { pluginDataDir } from "./data-dir";
 
 /** `workspace.metadata` as the `metadata` option of workspace creation; nothing when the playbook sets none. */
@@ -156,6 +156,19 @@ export interface RefreshResult {
   definition: "refreshed" | "unchanged" | "pinned";
   /** The warning or reason behind a fallback or a definition that was not replaced. */
   note: string | null;
+}
+
+interface PaceFallback {
+  target: AgentTarget;
+  provider: string;
+  model: string;
+  reason: string;
+}
+
+interface PaceStart {
+  stepId: string;
+  pinned: boolean;
+  fallback?: PaceFallback;
 }
 
 export interface ModelChoice {
@@ -2528,7 +2541,7 @@ export class Runtime {
    * or null, which also lifts a hold the run had. Only agent and script steps count and are held; a gate, a hand-off or a
    * fan-out is never held (a fan-out's own step would deadlock the runs it started). `starting` reserves the quota of work that passes.
    */
-  private async rateCheck(run: Run, exceptKey = "", quota = true): Promise<HoldVerdict | null> {
+  private async rateCheck(run: Run, exceptKey = "", quota = true, start?: PaceStart): Promise<HoldVerdict | null> {
     await this.userQuotaLayer();
     const config = this.limitsOf(run);
     // A run exempt from burn rate limiting (ADR 2026-11-23-quota-exempt-runs) is never held: no cap, no exhausted or unavailable window, no
@@ -2541,11 +2554,65 @@ export class Runtime {
     let verdict: HoldVerdict | null = null;
     if (config.steps !== null || config.playbooks !== null) verdict = limitVerdict(run, this.store.list(), config, this.reservedStarts(exceptKey));
     if (!verdict && quota && config.quota.pacing) verdict = this.paceVerdict(this.store.get(run.id) ?? run, config, exceptKey !== "");
+    if ((verdict?.kind === "pace" || verdict?.kind === "headroom") && !start?.pinned) {
+      const current = this.store.get(run.id) ?? run;
+      for (const stepId of start ? [start.stepId] : engine.readySteps(current)) {
+        const alternative = await this.paceFallback(current, stepId, verdict, config, start ? exceptKey : undefined);
+        if (!alternative) continue;
+        if (start) start.fallback = alternative;
+        verdict = null;
+        break;
+      }
+    }
     await this.noteUnreported(run.id, config);
     // A check that skips the quota (script starts) never lifts a quota hold: it only looked at the limits, so the hold it did not look at stays.
     if (!verdict && !quota && this.store.get(run.id)?.rateHold && ["quota", "headroom", "pace"].includes(this.store.get(run.id)!.rateHold!.kind)) return null;
     await this.applyHold(run.id, verdict);
     return verdict;
+  }
+
+  private canPaceFallback(run: Run, step: Step): boolean {
+    return step.kind === "agent" && Boolean(step.role && step.agent.fallback?.length) && (step.paceOnHold ?? run.playbook.paceOnHold) === "fallback";
+  }
+
+  /** Admit just this step on an alternate while keeping the pending steps' usual demand. */
+  private async paceFallback(run: Run, stepId: string, hold: HoldVerdict, config: RateLimitsConfig, startKey?: string): Promise<PaceFallback | null> {
+    const step = engine.stepDef(run, stepId);
+    if (!this.canPaceFallback(run, step)) return null;
+    if (run.steps[stepId]?.status !== "ready" || run.steps[stepId]?.nextModel) return null;
+    if (this.stepProvider(run, stepId) !== hold.provider) return null;
+    const [primary, ...alternates] = await this.stepCandidates(run, step);
+    if (!primary || primary.provider !== hold.provider) return null;
+    const targets = alternates.slice(0, step.agent.fallback?.length ?? 0).filter(({ provider, model }) => provider !== primary.provider && model);
+    const blocks = await this.usageBlocks(run.playbook, targets);
+    const current = this.store.get(run.id);
+    if (!current || current.steps[stepId]?.status !== "ready" || current.steps[stepId]?.nextModel) return null;
+    if (startKey && limitVerdict(current, this.store.list(), config, this.reservedStarts(startKey))) return null;
+
+    // Check and reserve synchronously so concurrent starts see one another's demand.
+    this.refreshAdmittedNeeds();
+    this.pruneQuotaReservations();
+    const context = this.planContext(config);
+    const candidates = this.rateCandidates(current);
+    const exhausted = engine.activeExhausted(current);
+    for (const { target, provider, model } of targets) {
+      if (!model || exhausted.includes(`${provider}/${model}`) || blocks.has(`${provider}/${model}`)) continue;
+      const probe = context.probe(provider, current);
+      if (probe.state !== "ok" || probe.rooms.length === 0 || probe.rooms.some((room) => roomHeadroom(room) <= context.reserved(provider, room.id))) continue;
+      const plan = planHeadroom(candidates.map((candidate) =>
+        candidate.run.id === current.id ? { ...candidate, demand: new Map([[provider, 1]]) } : candidate
+      ), {
+        ...context,
+        runCost: (candidate, provider, windowId) => candidate.id === current.id
+          ? this.costs.remainingNeed(candidate.playbook.id, provider, windowId, [{ stepId, running: false, elapsedMs: 0 }])?.points ?? null
+          : context.runCost?.(candidate, provider, windowId) ?? null,
+      });
+      const est = plan.admitted.get(current.id);
+      if (!est) continue;
+      if (startKey) this.reservedQuota.set(`pace-start:${startKey}`, { runId: current.id, est, spent: {}, at: Date.now(), endedAt: null });
+      return { target, provider, model, reason: hold.reason };
+    }
+    return null;
   }
 
   /**
@@ -2586,9 +2653,12 @@ export class Runtime {
     };
   }
 
-  /** The provider each agent step of the run starts on (the step's, else the default). */
+  /** The provider of a running pace fallback, or the provider the step normally starts on. */
   private stepProvider(run: Run, stepId: string): string {
     const step = engine.stepDef(run, stepId);
+    const state = run.steps[stepId];
+    const attempt = state?.status === "running" || state?.status === "reported" ? state.attempts.at(-1) : undefined;
+    if (attempt?.target && attempt.agents[0]?.why === "pace_fallback") return splitTarget(attempt.target)[0];
     return step.kind === "agent" ? step.agent.provider ?? DEFAULT_PROVIDER : DEFAULT_PROVIDER;
   }
 
@@ -2678,7 +2748,7 @@ export class Runtime {
 
   /** The quota hold for work wanting to start, or null; with `reserve`, work that passes has its estimated cost reserved. */
   private paceVerdict(run: Run, config: RateLimitsConfig, reserve: boolean): HoldVerdict | null {
-    const providers = runProviders(run, DEFAULT_PROVIDER);
+    const providers = [...this.rateDemand(run).keys()];
     if (providers.length === 0) return null;
     this.refreshAdmittedNeeds();
     const ctx = this.planContext(config);
@@ -2700,7 +2770,8 @@ export class Runtime {
    * the same order as the pace relaxes or a run ends. A running step is never interrupted: such a run is only left as it is.
    */
   private paceFit(run: Run, ctx: PlanContext): HoldVerdict | null {
-    if (Object.values(run.steps).some((state) => state.status === "running")) return null;
+    // A fallback admits one step. Its running attempt does not waive pacing for the rest of the run.
+    if (Object.values(run.steps).some((state) => state.status === "running" && state.attempts.at(-1)?.agents[0]?.why !== "pace_fallback")) return null;
     const runs = this.store.list();
     const admitted: AdmittedRun[] = [];
     for (const other of runs) {
@@ -2709,7 +2780,7 @@ export class Runtime {
       const reserved = this.reservedQuota.get(`run:${other.id}`);
       const need: Record<string, number> = {};
       for (const [key, est] of Object.entries(reserved?.est ?? {})) need[key] = Math.max(0, est - (reserved?.spent[key] ?? 0));
-      admitted.push({ run: other, priority: runPriority(other, runs), providers: runProviders(other, DEFAULT_PROVIDER), need });
+      admitted.push({ run: other, priority: runPriority(other, runs), providers: [...this.rateDemand(other).keys()], need });
     }
     const counted = new Set(admitted.map((entry) => `run:${entry.run.id}`));
     const others = (provider: string, windowId: string) => {
@@ -2797,7 +2868,7 @@ export class Runtime {
     if (!run) return;
     let note: string | null = null;
     if (config.quota.pacing) {
-      const silent = runProviders(run, DEFAULT_PROVIDER).filter((provider) => this.pacer.probe(provider, config.quota).state === "unreported");
+      const silent = [...this.rateDemand(run).keys()].filter((provider) => this.pacer.probe(provider, config.quota).state === "unreported");
       for (const provider of silent) {
         if (!this.warnedUnreported.has(provider)) console.warn(`[playbooks] rate limiting: provider "${provider}" reports no usage, so its work is not paced`);
         this.warnedUnreported.add(provider);
@@ -3081,7 +3152,10 @@ export class Runtime {
           await this.startStep(run.managerAgentId, run.id, stepId, "");
         } catch (error) {
           // Held by rate limiting: the step stays ready and the plugin starts it when the hold is lifted.
-          if (error instanceof RateHeldError) break;
+          if (error instanceof RateHeldError) {
+            if ((error.hold.kind === "pace" || error.hold.kind === "headroom") && run.playbook.steps.some((step) => run.steps[step.id]?.status === "ready" && this.canPaceFallback(run, step))) continue;
+            break;
+          }
           // Started by someone else meanwhile: nothing failed.
           if (this.store.get(run.id)?.steps[stepId]?.status !== "ready" || this.startingSteps.has(key)) continue;
           this.autoStartFailed.set(key, errorText(error));
@@ -3171,7 +3245,10 @@ export class Runtime {
           try {
             await this.startStep("", runId, stepId, "");
           } catch (error) {
-            if (error instanceof RateHeldError) break;
+            if (error instanceof RateHeldError) {
+              if ((error.hold.kind === "pace" || error.hold.kind === "headroom") && run.playbook.steps.some((step) => run.steps[step.id]?.status === "ready" && this.canPaceFallback(run, step))) continue;
+              break;
+            }
             await this.stopRunByPlugin(runId, `step "${stepId}" could not start: ${errorText(error)}`);
           }
         }
@@ -4832,21 +4909,26 @@ export class Runtime {
     if (this.startingSteps.has(startKey)) throw new UserError(`step "${stepId}" is being started right now (the plugin starts ready agent steps by itself)`);
     this.startingSteps.add(startKey);
     try {
-      const held = await this.rateCheck(run, startKey, true);
+      const start: PaceStart = { stepId, pinned: model !== undefined };
+      const held = await this.rateCheck(run, startKey, true, start);
       if (held) throw new RateHeldError(held);
-      return await this.startStepNow(managerId, run, step, brief, model);
+      return await this.startStepNow(managerId, run, step, brief, model, start.fallback);
     } finally {
+      this.reservedQuota.delete(`pace-start:${startKey}`);
       this.startingSteps.delete(startKey);
     }
   }
 
-  private async startStepNow(managerId: string, run: Run, step: Step, brief: string, model?: ModelChoice): Promise<{ agentId: string; attempt: number; target: string; skipped?: string[] }> {
+  private async startStepNow(managerId: string, run: Run, step: Step, brief: string, model?: ModelChoice, fallback?: PaceFallback): Promise<{ agentId: string; attempt: number; target: string; skipped?: string[] }> {
     const stepId = step.id;
     const role = run.playbook.roles[step.role!]!;
     // The manager's model, else the one restart_run left for this step, else the role's chain.
     const chosen = model ?? run.steps[stepId]!.nextModel ?? undefined;
     const skips: string[] = [];
-    const config = await this.stepAgentConfig(run, step, isManagerless(run) ? MANAGERLESS_STEP_TOOL_NAMES : STEP_TOOL_NAMES, chosen ? await this.checkModel(chosen) : undefined, skips);
+    const tools = isManagerless(run) ? MANAGERLESS_STEP_TOOL_NAMES : STEP_TOOL_NAMES;
+    const config = fallback
+      ? this.configForStepTarget(step.id, fallback, tools)
+      : await this.stepAgentConfig(run, step, tools, chosen ? await this.checkModel(chosen) : undefined, skips);
     if (run.worktree && (run.worktree.state !== "active" || !existsSync(run.worktree.path))) {
       // An after-task or a late step of an ended run: its worktree was deleted or kept; work needs it back.
       const worktree = await this.ensureWorktree(run, run.workspaceDir);
@@ -4871,6 +4953,14 @@ export class Runtime {
       started = await this.store.mutate(run.id, (current) => {
         const begun = engine.startAttempt(current, stepId, { agentId: agent.id, brief, now: nowIso(), readonlySnapshot: snapshot, guardUnarmed });
         current.held = (current.held ?? []).filter((id) => id !== stepId);
+        const attempt = begun.attempt;
+        attempt.target = config.provider ?? "";
+        attempt.agents.push({ agentId: agent.id, target: attempt.target, at: attempt.startedAt, why: fallback ? "pace_fallback" : chosen ? "model" : "chain" });
+        current.steps[stepId]!.nextModel = null;
+        if (fallback) {
+          const note = `Started on ${attempt.target} after ${fallback.reason}`;
+          engine.noteEvent(current, "provider_pace_fallback", stepId, note, attempt.startedAt);
+        }
         return begun;
       });
     } catch (error) {
@@ -4878,12 +4968,10 @@ export class Runtime {
       await this.archiveStepAgent(agent.id).catch(() => undefined);
       throw error;
     }
-    await this.store.mutate(run.id, (current) => {
-      const attempt = engine.currentAttempt(current, stepId)!;
-      attempt.target = config.provider ?? "";
-      attempt.agents.push({ agentId: agent.id, target: attempt.target, at: attempt.startedAt, why: chosen ? "model" : "chain" });
-      current.steps[stepId]!.nextModel = null;
-    });
+    if (fallback) {
+      this.reservedQuota.delete(`pace-start:${run.id}/${stepId}`);
+      this.refreshAdmittedNeeds();
+    }
     await agent.send(withPreamble(started.prompt, run));
     this.armTimeout(this.store.get(run.id)!, stepId);
     // The previous attempt's agent is done: the step's history keeps its outcome.
@@ -4962,8 +5050,11 @@ export class Runtime {
       const base = inheritTarget({ ...candidates[0]!.target, provider: candidates[0]!.provider }, provider, id);
       chosen = { target: override.thinking ? { ...base, thinking: override.thinking } : base, provider, model: id };
     }
-    const { target, provider, model } = chosen;
-    if (!model) throw new UserError(`step "${step.id}": no model for provider "${provider}"; set agent.model in the playbook`);
+    return this.configForStepTarget(step.id, chosen, tools);
+  }
+
+  private configForStepTarget(stepId: string, { target, provider, model }: { target: AgentTarget; provider: string; model: string | undefined }, tools: string[]) {
+    if (!model) throw new UserError(`step "${stepId}": no model for provider "${provider}"; set agent.model in the playbook`);
     const config: AgentConfig = { provider: `${provider}/${model}` };
     if (target.mode) config.modeId = target.mode;
     if (target.thinking) config.thinkingOptionId = target.thinking;

@@ -328,6 +328,7 @@ export const DependencyWaitSchema = z.object({
 export type DependencyWait = z.infer<typeof DependencyWaitSchema>;
 
 export const StepSchema = z.object({
+  paceOnHold: z.enum(["wait", "fallback"]).optional(),
   id: z.string(),
   /** Full name (details panel, graph). Unset = stepLabel(id). */
   title: z.string().optional(),
@@ -581,6 +582,7 @@ export const PlaybookSchema = z.object({
   /** `warden`: the periodic checks. Unset on runs from before it (= off). */
   warden: WardenConfigSchema.default(DEFAULT_WARDEN),
   /** `quota_limit` (was `rate_limit`): the queue priority of the playbook's runs when rate limiting holds work (higher first) (costs come only from measured history). Unset on runs from before it (= 0). */
+  paceOnHold: z.enum(["wait", "fallback"]).optional(),
   rateLimit: z.object({ priority: z.number() }).default({ priority: 0 }),
   /** `quota_limits` of the playbook's `defaults/main.yaml` (ADR 2026-11-23-quota-limits-in-defaults): the fields it sets; the run's effective limits are these over the user config over the built-in defaults. Unset on runs from before it (= nothing set). */
   quotaLimits: z
@@ -781,7 +783,7 @@ export const AttemptAgentSchema = z.object({
   agentId: z.string(),
   target: z.string(),
   at: z.string(),
-  why: z.enum(["chain", "model", "failover", "resumed"]),
+  why: z.enum(["chain", "model", "failover", "resumed", "pace_fallback"]),
 });
 
 export const AttemptSchema = z.object({

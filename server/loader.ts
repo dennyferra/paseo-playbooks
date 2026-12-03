@@ -160,6 +160,11 @@ const RawManageSchema = z
   .strict();
 
 /** An agent step: the role and the options that only apply to its agent. */
+const RawPacingSchema = z.object({
+  /** What to do when the primary provider has insufficient pace headroom. */
+  on_hold: z.enum(["wait", "fallback"]),
+}).strict();
+
 const RawRoleStepSchema = z
   .object({
     /** A role in the folder's roles/. */
@@ -170,6 +175,7 @@ const RawRoleStepSchema = z
     /** Archive the step's agents once it completes or its flow ends, and each attempt's once the next starts. Default true. */
     archive_agents: z.boolean().optional(),
     agent: RawAgentSchema.optional(),
+    pacing: RawPacingSchema.optional(),
     /** How the step's reported outcome is applied. */
     completion: z
       .object({
@@ -382,6 +388,7 @@ const RawStepSchema = z.object({
     description: z.string().trim().min(1).max(STEP_DESCRIPTION_MAX).optional(),
     needs: z.array(z.string()).default([]),
     role: kindBlock(RawRoleStepSchema).optional(),
+    pacing: z.unknown().refine((value) => value === undefined, "step pacing belongs under role.pacing").optional(),
     gate: kindBlock(RawGateStepSchema).optional(),
     playbook: kindBlock(RawPlaybookStepSchema).optional(),
     script: kindBlock(RawScriptStepSchema).optional(),
@@ -935,6 +942,7 @@ const RawPlaybookSchema = z.object({
     manager_recovery: RawManagerRecoverySchema.optional(),
     /** The warden's periodic checks; see RawWardenSchema. Off unless `enabled: true`. */
     warden: RawWardenSchema.optional(),
+    pacing: RawPacingSchema.optional(),
     /** Queue priority of the playbook's runs when burn rate limiting holds work; see RawRateLimitSchema. */
     quota_limit: RawRateLimitSchema.optional(),
     /** Deprecated name of `quota_limit`. */
@@ -2574,7 +2582,10 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (rawStep.title !== undefined) step.title = rawStep.title;
     if (rawStep.description !== undefined) step.description = rawStep.description;
     if (rawStep.short_title !== undefined) step.shortTitle = rawStep.short_title;
-    if (roleStep) step.role = roleStep.name;
+    if (roleStep) {
+      step.role = roleStep.name;
+      if (roleStep.pacing) step.paceOnHold = roleStep.pacing.on_hold;
+    }
     if (autoOutcomes) step.autoComplete = [...new Set(autoOutcomes)];
     if (gateStep) step.gate = gateStep.question;
     const gateDecider = gateStep ? parseDecider(`${where}: gate.decider`, gateStep.decider) : undefined;
@@ -2839,6 +2850,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     warden,
     rateLimit: { priority: pb.quota_limit?.priority ?? pb.rate_limit?.priority ?? defaults.quota_limit?.priority ?? defaults.rate_limit?.priority ?? 0 },
     quotaLimits: defaults.quotaLimits ?? {},
+    ...(pb.pacing ? { paceOnHold: pb.pacing.on_hold } : {}),
     managerMode,
     exhaustedForMs: (defaults.providers?.exhausted_for ? parseDuration(defaults.providers.exhausted_for) : null) ?? DEFAULT_EXHAUSTED_FOR_MS,
     onExhausted: defaults.providers?.on_exhausted ?? "fail",
@@ -3335,6 +3347,7 @@ function expandBlocks(
       const branch = innerBranch && { cases: innerBranch.cases.map((candidate) => ({ ...candidate, ...(candidate.when ? { when: candidate.when.map((condition) => ({ ...condition, source: inner(step.id, sub, condition.source) })) } : {}) })) };
       result.push({
         ...rest,
+        ...(innerStep.kind === "agent" && !innerStep.paceOnHold && sub.paceOnHold ? { paceOnHold: sub.paceOnHold } : {}),
         id: `${step.id}.${innerStep.id}`,
         needs: innerStep.needs.length === 0 ? mapNeeds(step.needs) : innerStep.needs.map((need) => `${step.id}.${need}`),
         inputs,

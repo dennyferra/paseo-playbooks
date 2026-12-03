@@ -1414,6 +1414,14 @@ The plugin may hold a run's new steps (not enough headroom, a provider at its us
 (kind headroom | pace | quota | steps | playbooks, reason, provider, window, retryAt, estimatedCost, headroom, position, priority) and `rateNote` (a used provider reports no usage, so it is not paced); `run.held` / `run.released` are events. A held run needs nothing from an agent: running steps finish, the
 plugin starts the ready steps itself when capacity or quota returns. Never start, retry, restart or cancel because of a hold.
 
+Use `pacing: { on_hold: fallback }` at the playbook level to start a ready agent
+step on the first eligible provider in its tier's fallback chain when its
+primary causes a `headroom` or `pace` hold. The alternate needs reported quota
+headroom after reservations and must fit the estimated cost of one step. The
+run history records the chosen target and the hold reason. The default is
+`wait`. A step can override the policy with
+`role: { name: reviewer, pacing: { on_hold: wait } }`.
+
 ## Slow steps
 
 The panel marks a step with a yellow "attention" triangle when it takes more than `factor` (default 2) times the

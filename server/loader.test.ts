@@ -28,6 +28,25 @@ afterEach(async () => {
 });
 
 describe("loadPlaybooks", () => {
+  it("loads playbook pacing with an explicit role step override", async () => {
+    const dir = await workspace({
+      "pacing.yaml": "pacing: { on_hold: fallback }\nsteps: [{ id: a, role: { name: implementer, pacing: { on_hold: wait } } }]\n",
+    });
+    const [entry] = (await loadPlaybooks(dir)).entries;
+    expect(entry!.errors).toEqual([]);
+    expect(entry!.playbook).toMatchObject({ paceOnHold: "fallback", steps: [{ paceOnHold: "wait" }] });
+  });
+
+  it.each([
+    "pacing: { on_hold: skip }\nsteps: [{ id: a, role: { name: implementer } }]\n",
+    "pacing: { on_hold: fallback, typo: wait }\nsteps: [{ id: a, role: { name: implementer } }]\n",
+    "steps: [{ id: a, gate: { question: OK? }, pacing: { on_hold: fallback } }]\n",
+  ])("rejects invalid or misplaced pacing options", async (yaml) => {
+    const dir = await workspace({ "pacing.yaml": yaml });
+    const [entry] = (await loadPlaybooks(dir)).entries;
+    expect(entry!.errors.join("\n")).toContain("pacing");
+  });
+
   it("loads the example PR playbook with wiring resolved", async () => {
     const result = await loadPlaybooks(EXAMPLES);
     expect(result.exists).toBe(true);
