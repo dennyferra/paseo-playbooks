@@ -71,6 +71,11 @@ More: [the PR workflow](examples/.paseo/plugins/playbooks/pr.yaml),
 More (burn rate limiting, warden, usage log, fan-out, isolation, panel languages):
 [what makes it different](docs/details.md#what-makes-it-different).
 
+With quota pacing enabled, `pacing: { on_hold: fallback }` lets a playbook
+start a pace-held agent step on the first provider in its tier's fallback chain
+with enough headroom. Waiting is the default. Set `role.pacing: { on_hold: wait }`
+to keep a model-sensitive step on the normal wait policy.
+
 ## Get started
 
 Requires [Paseo](https://github.com/getpaseo/paseo) `0.16` or later, and a repository whose
