@@ -591,6 +591,9 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
             return ok(`Same request_id "${requestId}" as an earlier call: that call's outcome is returned, nothing was started again. ${once.result.text ?? ""}`, { ...data, reused: true, reason: "request_id" });
           }
           const run = await runtime.startPlaybook(agent, playbook, inputs, { name, hold: !autoStart, ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt: true } : {}) });
+          if (run.status === "failed") {
+            return ok(`Run ${run.id} of "${playbook}" failed at start. ${run.failure}`, runListing(run));
+          }
           if (run.playbook.singleton) {
             return ok(
               `"${playbook}" is a singleton: its pipeline is run ${run.id}, in its own workspace. Hand-off steps give it jobs; each stage's batches get their own Playbook Manager there. You do not manage it.`,

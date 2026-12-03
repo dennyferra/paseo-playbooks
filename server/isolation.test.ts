@@ -397,6 +397,85 @@ describe("isolated runs", () => {
     await expect(ctx.runtime.startPlaybook(mgr("m5", ctx.dir), "iso", {})).rejects.toThrow(/without isolation/);
   });
 
+  it("fails an isolated start visibly and requires a readable baseline before restart", async () => {
+    const ctx = await runtimeSetup();
+    const index = path.join(ctx.dir, ".git", "index");
+    const backup = await readFile(index);
+    await writeFile(index, "unreadable index");
+    let run;
+    try {
+      run = await ctx.runtime.startPlaybook(mgr("m1", ctx.dir), "iso", {});
+      expect(run).toMatchObject({ status: "failed", failure: expect.stringContaining("Infrastructure error") });
+      expect(run.history).toContainEqual(expect.objectContaining({ type: "guard_not_armed", stepId: null }));
+      expect(run.steps.work!.attempts).toHaveLength(0);
+
+      await expect(ctx.runtime.restartRun(run.id, "work", null, "m1")).rejects.toThrow("Infrastructure error");
+      expect(ctx.store.get(run.id)!.status).toBe("failed");
+      expect(ctx.created).toHaveLength(0);
+    } finally {
+      await writeFile(index, backup);
+    }
+
+    const { run: restarted } = await ctx.runtime.restartRun(run.id, "work", null, "m1");
+    expect(restarted.worktree!.workspaceSnapshot).toContain(await git(ctx.dir, "rev-parse", "HEAD"));
+    const { agentId } = await ctx.runtime.startStep("m1", run.id, "work", "");
+    await writeFile(path.join(ctx.dir, "wrong-tree.txt"), "wrong tree");
+    await ctx.runtime.report(agentId, { outcome: "success", summary: "done", outputs: {} });
+    await ctx.runtime.onTurnEnded(agentId, "completed");
+    expect(ctx.store.get(run.id)!.history).toContainEqual(expect.objectContaining({
+      type: "isolation_violation",
+      detail: expect.stringContaining("wrong-tree.txt"),
+    }));
+  });
+
+  it("tells the manager about persistent end-of-step unreadability, retries, and allows restart", async () => {
+    const ctx = await runtimeSetup({
+      extraFiles: { ".paseo/plugins/playbooks/retry.yaml": ISO_PLAYBOOK.replace("  - id: work", "  - id: work\n    retries: 0") },
+    });
+    await ctx.runtime.watchEvents();
+    const run = await ctx.runtime.startPlaybook(mgr("m1", ctx.dir), "retry", {});
+    const index = path.join(ctx.dir, ".git", "index");
+    const backup = await readFile(index);
+    try {
+      for (let n = 1; n <= 4; n += 1) {
+        const { agentId, attempt } = await ctx.runtime.startStep("m1", run.id, "work", "");
+        expect(attempt).toBe(n);
+        if (n === 1) await writeFile(index, "unreadable index");
+        await ctx.runtime.report(agentId, { outcome: "success", summary: "done", outputs: {} });
+        const sentBefore = ctx.sent.length;
+        await ctx.runtime.onTurnEnded(agentId, "completed");
+        expect(ctx.store.get(run.id)!.steps.work!.attempts.at(-1)).toMatchObject({
+          infraFailure: "infra_unreadable_checkout",
+          report: { outcome: "failure" },
+        });
+        expect(ctx.sent.slice(sentBefore).some(({ agentId, text }) => agentId === "m1" && text.includes("Infrastructure error (infra_unreadable_checkout)"))).toBe(true);
+        const after = await ctx.runtime.completeStep("m1", run.id, "work", { outcome: "failure" });
+        expect(after.steps.work!.status).toBe(n <= 3 ? "ready" : "failed");
+        await ctx.runtime.onTurnEnded("m1", "completed");
+      }
+
+      const ended = ctx.store.get(run.id)!;
+      expect(ended.status).toBe("failed");
+      expect(ended.worktree!.keptFor).not.toBe("violation");
+      expect(ended.history.some(({ type }) => type.endsWith("_violation"))).toBe(false);
+      await ctx.runtime.watchEvents();
+      expect((await ctx.runtime.bus.recent()).events).toContainEqual(expect.objectContaining({
+        type: "run.failed",
+        runId: run.id,
+        payload: expect.objectContaining({ restartableFrom: ["work"] }),
+      }));
+    } finally {
+      await writeFile(index, backup);
+    }
+
+    const { run: restarted } = await ctx.runtime.restartRun(run.id, "work", null, "m1");
+    const { agentId } = await ctx.runtime.startStep("m1", restarted.id, "work", "");
+    await ctx.runtime.report(agentId, { outcome: "success", summary: "recovered", outputs: {} });
+    await ctx.runtime.onTurnEnded(agentId, "completed");
+    const completed = await ctx.runtime.completeStep("m1", restarted.id, "work", { outcome: "success" });
+    expect(completed.status).toBe("completed");
+  }, 15_000);
+
   it("fails the step, naming the paths, when an agent edited the original workspace instead", async () => {
     const ctx = await runtimeSetup();
     const run = await ctx.runtime.startPlaybook(mgr("m1", ctx.dir), "iso", {});

@@ -235,6 +235,8 @@ interface Violation {
   detail: string;
 }
 
+const ISOLATION_BASELINE_ERROR = "Infrastructure error (infra_unreadable_checkout): the isolation guard could not read the workspace checkout after retries. Restore access to the checkout, then restart the run.";
+
 function violationLine(violation: Violation): string {
   if (violation.kind === "gitlink") {
     return `Gitlink guard failed: the run's branch deletes submodule entries (${violation.detail}); complete the step with "failure" and have it restore them (\`git restore --staged --worktree --source=<base> -- <path>\`, or \`git checkout <base> -- <path>\`). Set \`isolation.allow_gitlink_removal: true\` if the removal is intended.`;
@@ -1957,6 +1959,11 @@ export class Runtime {
       });
       // start_playbook with autoStart: false: the manager starts the steps ready now; later ones start by themselves.
       if (options.hold) run.held = engine.readySteps(run);
+      if (worktree?.workspaceSnapshot === null) {
+        const now = nowIso();
+        engine.noteEvent(run, "guard_not_armed", null, ISOLATION_BASELINE_ERROR, now);
+        engine.failRun(run, ISOLATION_BASELINE_ERROR, now);
+      }
       await this.store.create(run);
     } catch (error) {
       if (worktree) await this.dropWorktree(runId, worktree, workspaceDir, true).catch(() => undefined);
@@ -1965,6 +1972,7 @@ export class Runtime {
       this.creatingWorktrees.delete(runId);
     }
     if (reservation) this.dropReservation(workspace.id, reservation);
+    if (worktree?.workspaceSnapshot === null) return run;
     if (run.definition?.warning) {
       await this.store.mutate(run.id, (current) => engine.noteEvent(current, "definition_fallback", null, current.definition?.warning ?? "", nowIso()));
       await this.announceDefinitionFallback(run.id, "start");
@@ -2022,10 +2030,14 @@ export class Runtime {
     const wt = run.worktree;
     if (!wt) return null;
     const workspaceSnapshot = await checkoutSnapshot(workspaceDir);
+    if (workspaceSnapshot === null) {
+      await this.store.mutate(run.id, (current) => engine.noteEvent(current, "guard_not_armed", null, ISOLATION_BASELINE_ERROR, nowIso()));
+      throw new UserError(ISOLATION_BASELINE_ERROR);
+    }
     if (wt.state !== "removed" && existsSync(wt.path)) return { ...wt, state: "active", keptFor: null, workspaceSnapshot };
     this.creatingWorktrees.add(run.id);
     try {
-      const created = await createWorktree({ workspaceDir, worktreesDir: this.worktreesDir, runId: run.id, branch: wt.branch, isolation: run.playbook.isolation, reuseBranch: true });
+      const created = await createWorktree({ workspaceDir, worktreesDir: this.worktreesDir, runId: run.id, branch: wt.branch, isolation: run.playbook.isolation, reuseBranch: true, workspaceSnapshot });
       const { fetchError: _fetchError, ...recreated } = created;
       return { ...recreated, base: wt.base, baseSha: wt.baseSha, state: "active", keptFor: null };
     } catch (error) {
@@ -5908,11 +5920,11 @@ export class Runtime {
     const manager = managerless || takeOver || move ? null : await this.api().agents.ref(run.managerAgentId).refresh().catch(() => null);
     // A run moved to another workspace always gets a manager there.
     const managerGone = !managerless && !takeOver && (Boolean(move) || !manager || Boolean(manager.agent.archivedAt));
+    // Re-arm the guard before creating a replacement manager or reopening the run.
+    const worktree = await this.ensureWorktree(run, move?.dir ?? run.workspaceDir);
     // The original manager was archived (which also archives its runs): a new one takes over.
     // It is created without a prompt, so it cannot look for the run before the run is its own.
     const replacement = managerGone ? await this.createReplacementManager(homeId, run.playbook) : null;
-    // An isolated run gets its worktree back (the ended run's was deleted), with a fresh baseline for the guard.
-    const worktree = await this.ensureWorktree(run, move?.dir ?? run.workspaceDir);
     // A pending after-task (held, not started) is canceled by the restart: its quota reservation goes with it, the run's own check makes a new one.
     if (runningAfterTasks(run).length > 0) this.reservedQuota.delete(`run:${runId}`);
     const effects = await this.store.mutate(runId, (current) => {
