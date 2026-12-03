@@ -1451,6 +1451,25 @@ function askChoiceOutputs(run: Run, step: Step, choice: AskChoice, comment: stri
   return checked.outputs;
 }
 
+/**
+ * The labels of a gate step's choices that contain a template, rendered like the gate text. A label whose
+ * references are unset or empty, or that renders to nothing, keeps its declared text (the buttons never go blank).
+ */
+function renderChoiceLabels(step: Step, context: Record<string, unknown>): Record<string, string> | undefined {
+  const labels: Array<[string, string]> = [];
+  for (const choice of step.choices) {
+    const refs = templateRefs(choice.label);
+    if (refs.length === 0) continue;
+    if (refs.some((ref) => {
+      const value = lookup(context, ref);
+      return value === undefined || value === null || value === "";
+    })) continue;
+    const rendered = renderTemplate(choice.label, context).trim();
+    if (rendered) labels.push([choice.id, rendered]);
+  }
+  return labels.length > 0 ? Object.fromEntries(labels) : undefined;
+}
+
 /** Opens the human gate of a ready gate step. */
 export function requestGate(run: Run, stepId: string, summary: string, now: string, details = ""): Gate {
   assertLive(run, stepId);
@@ -1459,7 +1478,9 @@ export function requestGate(run: Run, stepId: string, summary: string, now: stri
   if (step.kind !== "gate") throw new EngineError(`step "${stepId}" is not a gate`);
   if (state.status !== "ready") throw new EngineError(`gate "${stepId}" is ${state.status}, not ready`);
   // The question may read the run's inputs and the outputs of earlier steps ({{ steps.<id>.outputs.<name> }}).
-  const question = step.gate ? renderTemplate(step.gate, templateContext(run)) : step.gate;
+  const context = templateContext(run);
+  const question = step.gate ? renderTemplate(step.gate, context) : step.gate;
+  const choiceLabels = renderChoiceLabels(step, context);
   const gate: Gate = {
     id: `${stepId}-${state.attempts.length + run.gates.filter((g) => g.stepId === stepId).length + 1}`,
     kind: "gate",
@@ -1476,6 +1497,7 @@ export function requestGate(run: Run, stepId: string, summary: string, now: stri
     decidedBy: null,
     decidedVia: null,
     decidedAt: null,
+    ...(choiceLabels ? { choiceLabels } : {}),
     ...openDecider(step.decider),
   };
   run.gates.push(gate);
