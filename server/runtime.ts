@@ -3357,7 +3357,7 @@ export class Runtime {
     const foreign = agents.filter((agent) => !(agent.labels?.[MANAGER_LABEL] === "true" || (agent.labels?.[RUN_LABEL] && runIds.has(agent.labels[RUN_LABEL]))));
     if (foreign.length > 0) return { skip: `it holds agents the plugin did not create: ${foreign.map((agent) => agent.id).join(", ")}` };
     if (agents.some((agent) => agent.status === "running" || agent.status === "initializing")) return "wait";
-    if (run.status === "canceled" && workspace.workspaceDirectory) {
+    if (run.status === "canceled" && workspace.workspaceDirectory && workspace.workspaceDirectory !== workspace.projectRootPath) {
       const unsaved = await unsavedWork(workspace.workspaceDirectory, true);
       if (unsaved) return { skip: unsaved };
     }
@@ -5161,7 +5161,7 @@ export class Runtime {
     const foreign = agents.filter((agent) => !own(agent));
     if (foreign.length > 0) return skip(`it holds agents that are not part of a run: ${foreign.map((agent) => agent.id).join(", ")}`);
     const dir = workspace.workspaceDirectory;
-    if (dir && (dir !== workspace.projectRootPath || run.status === "canceled")) {
+    if (dir && dir !== workspace.projectRootPath) {
       const unsaved = await unsavedWork(dir, run.status === "canceled").catch((error: unknown) => `could not check its git state: ${errorText(error)}`);
       if (unsaved) return skip(unsaved);
     }
