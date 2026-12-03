@@ -469,6 +469,18 @@ describe("isolated runs", () => {
     expect(existsSync(canceled.worktree!.path)).toBe(false);
   });
 
+  it("keeps the worktree of a canceled run with an unpushed commit", async () => {
+    const ctx = await runtimeSetup();
+    const run = await ctx.runtime.startPlaybook(mgr("m1", ctx.dir), "iso", {});
+    const dir = run.worktree!.path;
+    await git(dir, "commit", "-qm", "local work", "--allow-empty");
+    const tip = await git(dir, "rev-parse", "HEAD");
+    await ctx.runtime.cancelRun(run.id, "stop", null);
+    await ctx.runtime.onTurnEnded("m1", "completed");
+    expect(ctx.store.get(run.id)!.worktree!.state).toBe("kept");
+    expect(await git(dir, "rev-parse", "HEAD")).toBe(tip);
+  });
+
   it("waits while an agent of the run is still running", async () => {
     const ctx = await runtimeSetup();
     const run = await ctx.runtime.startPlaybook(mgr("m1", ctx.dir), "iso", {});

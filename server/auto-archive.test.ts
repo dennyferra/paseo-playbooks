@@ -130,11 +130,12 @@ describe("auto_archive", () => {
     }
   });
 
-  it("archives a workspace holding unpushed commits (they stay on the branch)", async () => {
-    const { store, sweep, archived } = await setup({ defaults: ON, work: "unpushed" });
+  it("keeps a canceled run’s workspace with unpushed commits when auto-archiving the run", async () => {
+    const { store, sweep, archived, events } = await setup({ defaults: ON, work: "unpushed" });
     await sweep(60);
-    expect(archived).toEqual(["ws"]);
+    expect(archived).toEqual([]);
     expect(store.get("run_x")!.archivedAt).not.toBeNull();
+    expect((await events("run.auto_archived"))[0]!.payload.workspaceReason).toMatch(/unpushed commits/);
   });
 
   it("never archives a workspace holding uncommitted changes (the run is archived, the workspace kept, and the event says why)", async () => {
