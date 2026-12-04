@@ -857,6 +857,15 @@ export function getSidekickTool(): AgentToolDefinition {
 export function runTools(runtime: Runtime): AgentToolDefinition[] {
   return [
     defineAgentTool({
+      name: "recover_launch",
+      description: "Resume a failed standalone playbook launch on its original new worktree. Use only at the human's request after confirming the original launch stopped and the sandbox is ready. Supply the original run id, workspace, playbook and exact inputs. After a plugin reload verify the original inputs and playbook definition because the reservation is gone. Requires an empty workspace or the single idle manager previously created by this recovery. If a matching run record already exists, returns its state.",
+      input: z.object({ runId: IdArg, workspaceId: z.string().min(1), playbook: z.string().min(1), inputs: z.record(z.string(), VarValueSchema) }),
+      execute: (input, { agent }) => guard(async () => {
+        const result = await runtime.recoverLaunch(agent.workspaceId, input);
+        return ok(JSON.stringify(result), result);
+      }),
+    }),
+    defineAgentTool({
       name: "recover_manager",
       description: "Replace an idle quota-stuck manager of an active run without restarting any steps or changing gates, reports, outputs, jobs, pinned definition or scripts. Requires expectedManagerId (CAS) and a confirmed quota exit in the manager timeline. Uses the run's configured manager tier then providers.fallback, skipping exhausted/usage-blocked targets; model may select only an available configured target. Refuses paused runs and pending agent questions/permissions. Repeating the same completed recovery is idempotent. The old manager is never archived (its children must survive). Returns the exact model and thinking selected, or blocked when no fallback is available.",
       input: z.object({ runId: IdArg, expectedManagerId: z.string().min(1), reason: z.string().min(1), model: z.string().optional().describe("Optional provider/model from the run's existing fallback chain; no tier or thinking override") }),

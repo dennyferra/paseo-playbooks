@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { scriptLaunch } from "./script-launch";
@@ -199,6 +199,8 @@ function preapprove(config: AgentConfig, provider: string, tools: string[]): Age
 }
 
 const MANAGER_LABEL = "playbooks/manager";
+const LAUNCH_RECOVERY_LABEL = "playbooks/launch-recovery";
+const LAUNCH_RECOVERY_INPUTS_LABEL = "playbooks/launch-recovery-inputs";
 /** `auto_archive`: runs looked into per tick, and how long one that was not archived waits before it is looked into again. */
 const AUTO_ARCHIVE_PER_TICK = 3;
 const AUTO_ARCHIVE_RETRY_MS = 10 * 60_000;
@@ -543,6 +545,8 @@ export class Runtime {
   private readonly reservations = new Map<string, Reservation[]>();
   /** Starts in a new workspace whose reservation does not exist yet (the workspace is still being created): key (project, playbook, canonical inputs) -> the run id it will have. */
   private readonly startsInFlight = new Map<string, { runId: string }>();
+  private readonly recoveringLaunches = new Map<string, string>();
+  private readonly workspaceStarts = new Map<string, number>();
   /** `start_playbook` `request_id`s of the last 10 minutes: caller + id -> what that call is starting or started. */
   private readonly startRequests = new Map<string, { at: number; fingerprint: string; result: Promise<unknown> }>();
   /** Where isolated runs' worktrees live: `<plugin data>/worktrees/<runId>`. */
@@ -1907,13 +1911,33 @@ export class Runtime {
     manager: { id: string; workspaceId: string | null; cwd: string },
     playbookId: string,
     inputs: Record<string, unknown>,
-    options: { playbook?: Playbook; name?: string; hold?: boolean; priority?: number; quotaExempt?: boolean } = {},
+    options: { playbook?: Playbook; name?: string; hold?: boolean; priority?: number; quotaExempt?: boolean; recoveredLaunchId?: string } = {},
   ): Promise<Run> {
     if (!manager.workspaceId) throw new UserError("this agent has no workspace");
+    const workspaceId = manager.workspaceId;
+    const recovering = this.recoveringLaunches.get(workspaceId);
+    if (recovering && recovering !== options.recoveredLaunchId) throw new UserError("a launch recovery is in progress in this workspace");
+    this.workspaceStarts.set(workspaceId, (this.workspaceStarts.get(workspaceId) ?? 0) + 1);
+    try {
+      return await this.createRunInWorkspace({ ...manager, workspaceId }, playbookId, inputs, options);
+    } finally {
+      const count = this.workspaceStarts.get(workspaceId)!;
+      if (count === 1) this.workspaceStarts.delete(workspaceId);
+      else this.workspaceStarts.set(workspaceId, count - 1);
+    }
+  }
+
+  private async createRunInWorkspace(
+    manager: { id: string; workspaceId: string; cwd: string },
+    playbookId: string,
+    inputs: Record<string, unknown>,
+    options: NonNullable<Parameters<Runtime["startPlaybook"]>[3]>,
+  ): Promise<Run> {
     const workspace = await this.lookupWorkspace(manager.workspaceId);
     if (!workspace) throw new UserError("workspace not found");
     const workspaceDir = workspace.workspaceDirectory ?? manager.cwd;
     const reservation = this.reservationFor(workspace.id, playbookId, inputs);
+    if (options.recoveredLaunchId && reservation?.runId !== options.recoveredLaunchId) throw new UserError("the launch reservation changed during recovery");
     let playbook: Playbook | null = options.playbook ?? (reservation && reservation.playbook.id === playbookId ? reservation.playbook : null);
     if (!playbook) {
       const loaded = await loadPlaybooks(workspaceDir, { projectId: workspace.projectId });
@@ -1944,7 +1968,7 @@ export class Runtime {
         branch: worktree?.branch ?? reservation?.branch ?? (await currentRef(workspaceDir)),
         // manager.mode: none: the run has no manager agent (the plugin drives it); `manager` here is only the caller.
         managerAgentId: playbook.managerMode === "none" ? "" : manager.id,
-        workspaceCreated: reservation?.created === true,
+        workspaceCreated: !options.recoveredLaunchId && reservation?.created === true,
         ...(worktree ? { worktree } : {}),
         ...(chosen ? { definition: chosen.definition } : {}),
         name: runName(options.name),
@@ -6009,13 +6033,14 @@ export class Runtime {
   }
 
   /** A new Playbook Manager in the run's workspace, created without a prompt so it cannot look for the run before the run is its own. */
-  private async createReplacementManager(workspaceId: string, playbook: Playbook) {
+  private async createReplacementManager(workspaceId: string, playbook: Playbook, recovery?: { runId: string; fingerprint: string }) {
     return this.api()
       .workspaces.ref(workspaceId)
       .agents.create({
+        ...(recovery ? { idempotencyKey: `playbooks:recover-launch:${workspaceId}:${recovery.runId}` } : {}),
         config: this.managerConfig(playbook, await this.managerSkips(playbook)),
         title: `Playbook Manager · ${playbook.title}`,
-        labels: { [MANAGER_LABEL]: "true" },
+        labels: { [MANAGER_LABEL]: "true", ...(recovery ? { [LAUNCH_RECOVERY_LABEL]: recovery.runId, [LAUNCH_RECOVERY_INPUTS_LABEL]: recovery.fingerprint } : {}) },
       })
       .catch((error: unknown) => {
         throw new UserError(`could not create a new Playbook Manager in the run's workspace: ${errorText(error)}`);
@@ -7087,6 +7112,7 @@ export class Runtime {
       if (duplicate) return duplicate;
     }
     this.checkConcurrency(playbook, workspace.projectId);
+    if ((input.agentId || input.sameWorkspace) && this.recoveringLaunches.has(workspace.id)) throw new UserError("a launch recovery is in progress in this workspace");
     if (input.agentId && playbook.managerMode === "none") throw new UserError(`"${playbook.id}" has no Playbook Manager (manager.mode: none): no agent manages it; start it without choosing one`);
     if (input.agentId) return this.startWithAgent(workspace.id, input.agentId, playbook, resolved.inputs);
     if (input.sameWorkspace && playbook.managerMode === "none") {
@@ -7807,6 +7833,92 @@ export class Runtime {
       else if (result.updated) console.log(`[playbooks] new workspace ${workspaceId} fast-forwarded to origin/${branch}`);
     } catch (error) {
       console.warn(`[playbooks] could not bring new workspace ${workspaceId} up to date:`, errorText(error));
+    }
+  }
+
+  /** Resumes a failed top-level new-workspace launch, including one whose reservation was lost on reload. */
+  async recoverLaunch(callerWorkspaceId: string | null, input: { runId: string; workspaceId: string; playbook: string; inputs: Record<string, VarValue> }) {
+    const { runId, workspaceId } = input;
+    if (!/^run_[a-f0-9]{6}$/.test(runId)) throw new UserError("invalid run id");
+    if (this.recoveringLaunches.has(workspaceId) || [...this.recoveringLaunches.values()].includes(runId)) throw new UserError(`launch recovery for ${runId} or workspace ${workspaceId} is already in progress`);
+    if (this.workspaceStarts.has(workspaceId)) throw new UserError("a playbook start is already in progress in this workspace");
+    this.recoveringLaunches.set(workspaceId, runId);
+    try {
+      const workspace = await this.lookupWorkspace(workspaceId);
+      if (!workspace?.workspaceDirectory || workspace.workspaceKind !== "worktree") throw new UserError("recovery requires the original worktree workspace");
+      const callerWorkspace = callerWorkspaceId ? await this.lookupWorkspace(callerWorkspaceId) : null;
+      if (!callerWorkspace || callerWorkspace.projectId !== workspace.projectId) throw new UserError("recovery must be requested from the same project");
+      const saved = this.store.get(runId);
+      if (saved) {
+        const resolved = engine.resolveRunInputs(saved.playbook, input.inputs);
+        if (saved.workspaceId !== workspaceId || saved.playbook.id !== input.playbook || !resolved.ok || canonicalJson(saved.inputs) !== canonicalJson(resolved.inputs)) {
+          throw new UserError("the persisted run does not match the requested workspace, playbook and inputs");
+        }
+        return { runId, workspaceId, managerAgentId: saved.managerAgentId, status: saved.status, reused: true };
+      }
+      const branch = worktreeBranch(input.playbook, runId.slice(4));
+      if (await currentRef(workspace.workspaceDirectory) !== branch) throw new UserError(`the original workspace must be on branch ${branch}`);
+      if (this.store.list().some((run) => Object.values(run.steps).some((step) =>
+        step.fanout?.children.some((child) => child.runId === runId) || step.fanout?.pool?.passes.some((pass) => pass.runId === runId),
+      ))) throw new UserError("launch recovery is only for standalone runs");
+      const reservations = this.reservations.get(workspaceId) ?? [];
+      const reserved = reservations.find((entry) => entry.runId === runId);
+      if (reservations.some((entry) => entry !== reserved) || (reserved && (!reserved.created || reserved.parent || reserved.playbook.id !== input.playbook))) {
+        throw new UserError("the workspace has an incompatible launch reservation");
+      }
+      const playbook = reserved?.playbook ?? lookup((await loadPlaybooks(workspace.workspaceDirectory, { projectId: workspace.projectId })).entries, input.playbook)?.playbook;
+      if (!playbook || playbook.id !== input.playbook || playbook.singleton || playbook.managerMode === "none") throw new UserError("recovery requires the exact id of a valid playbook with a manager and its own workspace");
+      const resolved = engine.resolveRunInputs(playbook, input.inputs);
+      if (!resolved.ok) throw new UserError(resolved.errors.join("; "));
+      if (reserved && canonicalJson(resolved.inputs) !== canonicalJson(reserved.inputs)) throw new UserError("inputs do not match the original launch");
+      const key = this.inFlightKey(workspace.projectId, playbook.id, resolved.inputs);
+      const fingerprint = createHash("sha256").update(key).digest("hex");
+      if (this.store.list().some((run) => run.workspaceId === workspaceId || run.id === runId)) throw new UserError("a run already exists for this workspace or run id");
+      if (this.startsInFlight.has(key) || [...this.startsInFlight.values()].some((start) => start.runId === runId)) throw new UserError("a matching launch is still in progress");
+      if ([...this.reservations.values()].some((entries) => entries.some((entry) =>
+        entry !== reserved && (entry.runId === runId || (entry.projectId === workspace.projectId && entry.playbook.id === playbook.id && canonicalJson(entry.inputs) === canonicalJson(resolved.inputs))),
+      ))) throw new UserError("another matching launch reservation exists");
+      const duplicate = this.duplicateOf(workspace.projectId, playbook.id, resolved.inputs);
+      if (duplicate && (duplicate.runId !== runId || duplicate.workspaceId !== workspaceId)) throw new UserError(duplicate.message);
+      this.checkConcurrency(playbook, workspace.projectId);
+      const entry = { runId };
+      this.startsInFlight.set(key, entry);
+      try {
+        let cursor: string | undefined;
+        let retainedManagerId: string | undefined;
+        do {
+          const listed = await this.api().agents.list({
+            includeBackground: true,
+            filter: { projectKeys: [workspace.projectId], includeArchived: true },
+            page: { limit: 100, ...(cursor ? { cursor } : {}) },
+          });
+          for (const { agent } of listed.entries) {
+            if (agent.workspaceId !== workspaceId) continue;
+            if (retainedManagerId || agent.archivedAt || agent.status !== "idle" || agent.pendingPermissions?.length ||
+              agent.labels?.[MANAGER_LABEL] !== "true" || agent.labels?.[LAUNCH_RECOVERY_LABEL] !== runId ||
+              agent.labels?.[LAUNCH_RECOVERY_INPUTS_LABEL] !== fingerprint ||
+              this.store.list().some((run) => run.managerAgentId === agent.id)) {
+              throw new UserError("an agent already exists in the launch workspace and cannot be reused for recovery");
+            }
+            retainedManagerId = agent.id;
+          }
+          cursor = listed.pageInfo.nextCursor ?? undefined;
+        } while (cursor);
+        if (this.store.list().some((run) => run.workspaceId === workspaceId || run.id === runId)) throw new UserError("a run appeared during recovery");
+        if (!reserved) this.addReservation(workspaceId, { runId, projectId: workspace.projectId, branch, playbook, inputs: resolved.inputs, created: true });
+        const managerId = retainedManagerId ?? (await this.createReplacementManager(workspaceId, playbook, { runId, fingerprint })).id;
+        try {
+          await this.startPlaybook({ id: managerId, workspaceId, cwd: workspace.workspaceDirectory }, playbook.id, resolved.inputs, { playbook, recoveredLaunchId: runId });
+        } catch (error) {
+          throw new UserError(`recovery retained manager ${managerId} in workspace ${workspaceId}; inspect it and run ${runId} before retrying: ${errorText(error)}`);
+        }
+        await this.handOff(managerId, runId, true);
+        return { runId, workspaceId, managerAgentId: managerId, status: this.store.get(runId)!.status, reused: false };
+      } finally {
+        if (this.startsInFlight.get(key) === entry) this.startsInFlight.delete(key);
+      }
+    } finally {
+      this.recoveringLaunches.delete(workspaceId);
     }
   }
 
