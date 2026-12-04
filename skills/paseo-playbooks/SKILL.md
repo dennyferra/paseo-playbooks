@@ -591,6 +591,7 @@ workspace** with its own Playbook Manager, keeps at most `max_active` going, and
     inputs: { item_id: "{{ item.id }}", title: "{{ item.title }}" }   # the child's inputs
     workspace_name: "Batch: {{ item.id }}"                # optional, per item
     max_active: 3                                         # default 1, at most 50
+    background: true                                       # optional, inherited by descendant fan-outs
     cancel_children: true                                 # default true
   on: { some_failed: complete }                           # default: some_failed fails the run
   timeout: 8h

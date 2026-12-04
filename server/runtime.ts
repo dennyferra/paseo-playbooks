@@ -7109,7 +7109,12 @@ export class Runtime {
       });
       return { status: "started" as const, workspaceId: workspace.id, managerAgentId: manager.id, runId, queued: false };
     }
-    if (input.child) return this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, input.child, input.priority, input.quotaExempt);
+    if (input.child) {
+      const parent = this.store.get(input.child.parent.runId);
+      const fanout = parent && engine.stepDef(parent, input.child.parent.stepId).fanout;
+      const background = fanout?.background === true || ("background" in workspace && workspace.background === true);
+      return this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, { ...input.child, background }, input.priority, input.quotaExempt);
+    }
     return this.trackNewStart(workspace.projectId, playbook.id, resolved.inputs, (runId) => this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId));
   }
 
@@ -7805,13 +7810,14 @@ export class Runtime {
     }
   }
 
-  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]> }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string) {
+  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string) {
     const runId = child?.runId ?? preassignedRunId ?? `run_${shortId()}`;
     const id = runId.replace(/^run_/, "");
     const branch = worktreeBranch(playbook.id, id);
     const base = (await currentRef(workspaceDir)) ?? undefined;
     const created = await this.createWorkspace({
       title: workspaceTitle(playbook.title, inputs, workspaceName, playbook.workspace.title),
+      ...(child?.background ? { background: true } : {}),
       ...workspaceMetadata(playbook),
       source: { kind: "worktree", cwd: workspaceDir, action: "branch-off", branchName: branch, ...(base ? { refName: base } : {}) },
     });
