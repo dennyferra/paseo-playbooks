@@ -1,4 +1,4 @@
-import { useHosts, useTranslation, useWorkspace, type PluginClientContext, type PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
+import { useAgents, useHosts, useTranslation, useWorkspace, type PluginClientContext, type PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
 import { Icon, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
 import { messages } from "./i18n";
@@ -8,6 +8,7 @@ import type { OverviewStore } from "./overview-store";
 import { semanticColor, type SemanticTone } from "./semantic-colors";
 import type { Theme } from "./theme";
 import type { BadgeTone } from "../shared/workspace-badges";
+import { SIDEKICK_LABEL } from "../shared/project-manager";
 
 /** The Playbooks icon (the sidebar item's and the panel's). */
 const ICON = "Workflow";
@@ -118,15 +119,30 @@ function AttentionBadgeItem(props: PluginWorkspaceRowBadgeItemProps & { store: B
   );
 }
 
-/** The three badges read one shared store: the host mounts them once per workspace row. */
+function ProjectManagerBadgeItem(props: PluginWorkspaceRowBadgeItemProps & { store: BadgeStore }) {
+  const { t } = useTranslation(messages);
+  const managers = useAgents({
+    hosts: [props.host.id],
+    where: (agent) => agent.workspaceId === props.workspaceId && Boolean(agent.labels[SIDEKICK_LABEL]),
+  });
+  const visible = managers.length > 0;
+  const hostItem = useHostItemBefore(props.workspaceId);
+  const dot = useLeadingDot(props.store, props.workspaceId, "project-playbooks-manager", visible) && hostItem;
+  if (!visible) return null;
+  return <Badge theme={props.theme} tone="muted" rowTone={null} icon={ICON} label={t("cards.ppm.short")} accessibilityLabel={t("cards.ppm.name")} dot={dot} />;
+}
+
+/** The badges share the leading separator registry. */
 export function contributeWorkspaceBadges(client: PluginClientContext, overview: OverviewStore) {
   const store = createBadgeStore(overview);
   const run = client.addWorkspaceRowBadgeItem({ id: "playbook-run", title: messages.message("shell.badge.runTitle"), icon: ICON, Component: (props) => <RunBadgeItem {...props} store={store} /> });
   const state = client.addWorkspaceRowBadgeItem({ id: "playbook-state", title: messages.message("shell.badge.stateTitle"), icon: "Play", Component: (props) => <StateBadgeItem {...props} store={store} /> });
   const attention = client.addWorkspaceRowBadgeItem({ id: "playbook-attention", title: messages.message("shell.badge.attentionTitle"), icon: "TriangleAlert", Component: (props) => <AttentionBadgeItem {...props} store={store} /> });
+  const manager = client.addWorkspaceRowBadgeItem({ id: "project-playbooks-manager", title: messages.message("cards.ppm.name"), icon: ICON, Component: (props) => <ProjectManagerBadgeItem {...props} store={store} /> });
   return () => {
     run();
     state();
     attention();
+    manager();
   };
 }

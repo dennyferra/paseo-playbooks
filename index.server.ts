@@ -39,6 +39,8 @@ import {
   addFanoutItemRpc,
   createSidekickFilesRpc,
   listSidekicksRpc,
+  listProjectManagersRpc,
+  openProjectManagerRpc,
   openSidekickRpc,
   restartSidekickRpc,
   saveSidekickAttachmentRpc,
@@ -293,6 +295,8 @@ export default function contribute(server: PluginServerContext) {
     await runtime.askManagerToRetry(runId, stepId);
     return { queued: true };
   });
+  handle(listProjectManagersRpc, async () => ({ managers: await runtime.projectManagerStatuses() }));
+  handle(openProjectManagerRpc, ({ projectId }) => runtime.openProjectManager(projectId));
   handle(listSidekicksRpc, async ({ workspaces }) => ({ projects: await runtime.sidekickProjects(workspaces) }));
   handle(openSidekickRpc, ({ workspaceId }) => runtime.openSidekick(workspaceId));
   handle(restartSidekickRpc, ({ workspaceId }) => runtime.restartSidekick(workspaceId));

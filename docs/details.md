@@ -106,22 +106,23 @@ How the Playbook Manager drives steps, human gates and nested playbooks:
 | `examples/.paseo/plugins/playbooks/sidekick/` | A starter Sidekick (`sidekick.yaml`, `instructions.md`) |
 | `skills/paseo-playbooks/SKILL.md` | Agent skill for writing playbooks; copy or symlink it into a repo's `.agents/skills/` or `.claude/skills/` |
 
-## The Sidekick
+## Project Playbooks Manager
 
-The Playbooks screen has a **Sidekick** button that opens a chat column on its right, with one tab per project
-that has active runs or a Sidekick, and a **+** tab to add another project. A project's Sidekick is a
-coordinator agent defined by a `sidekick/` folder beside its playbooks (`sidekick/sidekick.yaml` for provider,
-model, mode, thinking and the events it `watch`es; `sidekick/instructions.md` for the repository's rules). It
-runs in a hidden background workspace on the project root, watches the project's runs, judges which decisions
-could be automated, and sends subagents to change the playbooks in pull requests that you merge. Its prompt
-forbids it to edit files or run commands itself. A project without the folder shows a short tutorial and a button that writes
-starter files. The `sidekick/` folder is not a playbook, so a playbook named `sidekick` still works.
+The **Project Playbooks Manager** dropdown lists the daemon's projects. Existing manager conversations appear
+first, with a status dot. Select a project to open its native Paseo conversation. On the first selection, the
+plugin creates a manager in a foreground workspace at the project root.
 
-Call `get_sidekick` with the destination daemon's `projectId` and an optional `serverId` from `list_hosts`. Omit `serverId` to look on the current daemon. Use the returned `serverId` and full `agentId` together to inspect the Sidekick. The lookup also returns the agent's status. If the project has no Sidekick on that daemon, the result has `status: "not_found"` and `agentId: null`.
+The manager watches the project's runs and coordinates subagents that propose playbook improvements in pull
+requests. The optional `sidekick/` folder beside the playbooks supplies agent settings in `sidekick/sidekick.yaml`
+and repository instructions in `sidekick/instructions.md`. Projects without that folder use built-in defaults.
+
+Call `get_sidekick` with the destination daemon's `projectId` and an optional `serverId` from `list_hosts`.
+Omit `serverId` to look on the current daemon. The response includes the conversation's status and agent ID.
+When no conversation exists, the result has `status: "not_found"` and `agentId: null`.
 
 A Sidekick may also live in `profiles/<id>/sidekick/`. Only active profiles participate; the first
 alphabetically wins, ahead of the top-level folder, with warnings for ignored folders. Use
-`sidekick: { tier: worker, subagents: { tier: worker } }` to resolve targets from the containing
+`project_playbooks_manager: { tier: worker, subagents: { tier: worker } }` to resolve targets from the containing
 repository/profile's `defaults/main.yaml`. Multi-entry tiers cannot have inline agent overrides.
 Profile `agent_rules` apply to the Sidekick and its subagent briefs. The Sidekick skips targets at
 the configured provider usage threshold and, on quota failure, moves through its tier followed by
@@ -139,9 +140,7 @@ mode id such as `default`, `acceptEdits`, `plan`, `auto` or `bypassPermissions`,
 inherit the Sidekick's own `sidekick.mode`, and if that is unset too the plugin sends none and Paseo's default mode
 for the provider applies; a value that is not a mode id is ignored with a warning); their finish notices wait
 until it is idle. It can answer an open human gate of its project with `resume_gate` (also available to any agent outside the runs; set `gates: { on_behalf: deny }` in `defaults/main.yaml` to turn it off), only with the human's own answer given through its question tool; `gate.decided` shows `decidedBy: "agent <name> on behalf of the human"`. It saves a short decision ledger with `sidekick_handoff`. When its context passes
-`sidekick.session.compact_above_tokens` (default 300000; its older name `restart_above_tokens` still works) its own conversation is compacted (`/compact`, sent while it is idle, with the ledger in the instructions and repeated to it afterwards): it stays the same agent, tab and chat, and the column shows "Compacting…". Only if compaction fails, or leaves it above `session.hard_limit_tokens` (default 1.5× the threshold), is it replaced by a new agent from the ledger, the old one archived first. A project never has two live Sidekicks (duplicates found at startup are archived).
-
-The chat opens on the last 40 entries and reads 40 older ones each time you scroll near the top ("Loading older…", then "Start of the conversation"); your place is kept, and the view only follows new text while you are at the bottom.
+`sidekick.session.compact_above_tokens` (default 300000; its older name `restart_above_tokens` still works) its own conversation is compacted (`/compact`, sent while it is idle, with the ledger in the instructions and repeated to it afterwards): it stays the same agent, tab and chat. Only if compaction fails, or leaves it above `session.hard_limit_tokens` (default 1.5× the threshold), is it replaced by a new agent from the ledger, the old one archived first. A project never has two live Sidekicks (duplicates found at startup are archived).
 
 A subagent that needs a place of its own gets a new hidden worktree workspace (the Sidekick creates it first with
 `create_workspace { isolation: worktree, background: true }`; it never calls `create_agent` without a `workspaceId`,

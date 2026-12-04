@@ -1332,50 +1332,54 @@ export interface LoadResult {
 export type { ProfileInfo };
 
 /** The `sidekick/sidekick.yaml` block: all optional. `watch` lists the event types the Sidekick is told about. */
-const RawSidekickSchema = z
+const ProjectManagerBlock = z
   .object({
-    sidekick: z
+    /** A tier of the profile's `defaults/main.yaml` (its fallback chain included); provider/model/mode/thinking here override a single-entry tier. */
+    tier: z.string().min(1).optional(),
+    provider: z.string().optional(),
+    model: z.string().optional(),
+    mode: z.string().optional(),
+    thinking: z.string().optional(),
+    /** Event types (or globs such as `gate.*`) it is subscribed to, for this project's runs. */
+    watch: z.array(z.string().min(1)).min(1).optional(),
+    /** Provider and model of the subagents the Sidekick creates (default: claude / claude-sonnet-5-5). */
+    subagents: z
       .object({
-        /** A tier of the profile's `defaults/main.yaml` (its fallback chain included); provider/model/mode/thinking here override a single-entry tier. */
+        /** A tier of the profile's `defaults/main.yaml`; the subagents start on its first available target and move down its chain. */
         tier: z.string().min(1).optional(),
-        provider: z.string().optional(),
-        model: z.string().optional(),
-        mode: z.string().optional(),
-        thinking: z.string().optional(),
-        /** Event types (or globs such as `gate.*`) it is subscribed to, for this project's runs. */
-        watch: z.array(z.string().min(1)).min(1).optional(),
-        /** Provider and model of the subagents the Sidekick creates (default: claude / claude-sonnet-5-5). */
-        subagents: z
-          .object({
-            /** A tier of the profile's `defaults/main.yaml`; the subagents start on its first available target and move down its chain. */
-            tier: z.string().min(1).optional(),
-            provider: z.string().min(1).optional(),
-            model: z.string().min(1).optional(),
-            mode: z.unknown().optional(),
-            /** Archive the hidden workspace of a subagent (and the subagent) once it finished and the Sidekick was told (default true). */
-            archive_workspace: z.boolean().optional(),
-            /** Grace period before that archive, such as 10m (default 10m, at most 24h): the Sidekick can still read the report. */
-            archive_after: z.string().optional(),
-          })
-          .strict()
-          .optional(),
-        /** `compact_above_tokens` (default 300000; `restart_above_tokens` is its older name) compacts the agent; `hard_limit_tokens` (default 1.5x that) replaces it by a new one when compaction fails or leaves it above. */
-        session: z.object({ restart_above_tokens: z.number().int().positive().optional(), compact_above_tokens: z.number().int().positive().optional(), hard_limit_tokens: z.number().int().positive().optional() }).strict().optional(),
-        /** Rules for the runs the Sidekick starts. Enforced by its prompt only. */
-        runs: z
-          .object({
-            /** At most this many runs of the project active at once (default: unlimited). */
-            max_concurrent: z.number().int().positive().optional(),
-            /** Ask the human before launching more than one run in a batch (default false). */
-            confirm_bulk: z.boolean().optional(),
-          })
-          .strict()
-          .optional(),
+        provider: z.string().min(1).optional(),
+        model: z.string().min(1).optional(),
+        mode: z.unknown().optional(),
+        /** Archive the hidden workspace of a subagent (and the subagent) once it finished and the Sidekick was told (default true). */
+        archive_workspace: z.boolean().optional(),
+        /** Grace period before that archive, such as 10m (default 10m, at most 24h): the Sidekick can still read the report. */
+        archive_after: z.string().optional(),
+      })
+      .strict()
+      .optional(),
+    /** `compact_above_tokens` (default 300000; `restart_above_tokens` is its older name) compacts the agent; `hard_limit_tokens` (default 1.5x that) replaces it by a new one when compaction fails or leaves it above. */
+    session: z.object({ restart_above_tokens: z.number().int().positive().optional(), compact_above_tokens: z.number().int().positive().optional(), hard_limit_tokens: z.number().int().positive().optional() }).strict().optional(),
+    /** Rules for the runs the Sidekick starts. Enforced by its prompt only. */
+    runs: z
+      .object({
+        /** At most this many runs of the project active at once (default: unlimited). */
+        max_concurrent: z.number().int().positive().optional(),
+        /** Ask the human before launching more than one run in a batch (default false). */
+        confirm_bulk: z.boolean().optional(),
       })
       .strict()
       .optional(),
   })
-  .strict();
+  .strict()
+  .optional();
+
+const RawSidekickSchema = z
+  .object({ project_playbooks_manager: ProjectManagerBlock, sidekick: ProjectManagerBlock })
+  .strict()
+  .refine(({ project_playbooks_manager, sidekick }) => !project_playbooks_manager || !sidekick, {
+    message: "use only project_playbooks_manager or its legacy alias sidekick",
+    path: ["project_playbooks_manager"],
+  });
 
 /** Event types a Sidekick watches when `sidekick.watch` is not set. */
 export const DEFAULT_SIDEKICK_WATCH = ["gate.escalated", "gate.returned", "run.failed", "run.manager_lost", "step.waiting_manager_stuck", "manager.question_pending", "run.held", "run.released"];
@@ -1507,20 +1511,21 @@ async function readSidekickDir(repoRel: string, repoRoot: string, profile: strin
         const parsed = RawSidekickSchema.safeParse(raw.value);
         if (!parsed.success) errors.push(...formatZodError(`${rel}/sidekick.yaml`, parsed.error));
         else {
-          const { watch, session, runs, subagents: rawSubagents, tier: ownTier, ...settings } = parsed.data.sidekick ?? {};
+          const key = parsed.data.sidekick ? "sidekick" : "project_playbooks_manager";
+          const { watch, session, runs, subagents: rawSubagents, tier: ownTier, ...settings } = parsed.data[key] ?? {};
           const usesTier = ownTier !== undefined || rawSubagents?.tier !== undefined;
           // The defaults of the repository that holds the Sidekick: a profile's always (rules, providers), the playbooks folder's only for its tiers.
           const loadedDefaults = profile !== null || usesTier ? await loadDefaults(repoRoot, relDir) : null;
           if (loadedDefaults && (profile !== null || usesTier)) errors.push(...loadedDefaults.errors);
           const tiers = loadedDefaults?.defaults.tiers ?? {};
           const fail = (message: string) => errors.push(`${rel}/sidekick.yaml: ${message}`);
-          const own = resolveAgent({ ...(ownTier !== undefined ? { tier: ownTier } : {}), ...settings }, tiers, "sidekick", fail) ?? {};
+          const own = resolveAgent({ ...(ownTier !== undefined ? { tier: ownTier } : {}), ...settings }, tiers, key, fail) ?? {};
           const { fallback: ownFallback, ...ownFields } = own;
           let subagents: SidekickSubagents | undefined;
           if (rawSubagents) {
             const { mode, archive_workspace, archive_after, tier: subTier, provider: subProvider, model: subModel, ...restSub } = rawSubagents;
             void restSub;
-            const resolved = resolveAgent({ ...(subTier !== undefined ? { tier: subTier } : {}), ...(subProvider !== undefined ? { provider: subProvider } : {}), ...(subModel !== undefined ? { model: subModel } : {}), ...(typeof mode === "string" && MODE_ID.test(mode) ? { mode } : {}) }, tiers, "sidekick.subagents", fail) ?? {};
+            const resolved = resolveAgent({ ...(subTier !== undefined ? { tier: subTier } : {}), ...(subProvider !== undefined ? { provider: subProvider } : {}), ...(subModel !== undefined ? { model: subModel } : {}), ...(typeof mode === "string" && MODE_ID.test(mode) ? { mode } : {}) }, tiers, `${key}.subagents`, fail) ?? {};
             const { fallback: subFallback, mode: tierMode, ...subFields } = resolved;
             subagents = { ...subFields };
             if (subTier !== undefined) subagents.tier = subTier;
@@ -1529,12 +1534,12 @@ async function readSidekickDir(repoRel: string, repoRoot: string, profile: strin
             if (archive_workspace !== undefined) subagents.archiveWorkspace = archive_workspace;
             if (archive_after !== undefined) {
               const ms = parseDuration(archive_after);
-              if (ms === null || ms > MAX_SUBAGENT_ARCHIVE_AFTER_MS) errors.push(`${rel}/sidekick.yaml: sidekick.subagents.archive_after must be a duration such as 30s, 10m or 2h, at most 24h (got "${archive_after}")`);
+              if (ms === null || ms > MAX_SUBAGENT_ARCHIVE_AFTER_MS) errors.push(`${rel}/sidekick.yaml: ${key}.subagents.archive_after must be a duration such as 30s, 10m or 2h, at most 24h (got "${archive_after}")`);
               else subagents.archiveAfterMs = ms;
             }
             if (mode !== undefined) {
               if (typeof mode === "string" && MODE_ID.test(mode)) subagents.mode = mode;
-              else warnings.push(`${rel}/sidekick.yaml: sidekick.subagents.mode must be a mode id such as default, acceptEdits, plan, auto or bypassPermissions; ignored`);
+              else warnings.push(`${rel}/sidekick.yaml: ${key}.subagents.mode must be a mode id such as default, acceptEdits, plan, auto or bypassPermissions; ignored`);
             }
           }
           const providers = loadedDefaults?.defaults.providers;
