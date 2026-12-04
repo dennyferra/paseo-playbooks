@@ -288,6 +288,8 @@ const RawFanoutStepSchema = z
     max_active: z.number().int().positive().max(50).default(1),
     /** Cancel the active child runs when the parent run is canceled or fails, or the step is reset. Default true. */
     cancel_children: z.boolean().default(true),
+    /** Create background workspaces for this fan-out and its descendants. */
+    background: z.boolean().optional(),
     /** Work pool: the fan-out stays open and refills as children finish. Default: a batch (the join waits for every child, then the step ends). */
     pool: z
       .object({
@@ -395,6 +397,7 @@ const RawStepSchema = z.object({
     handoff: kindBlock(RawHandoffStepSchema).optional(),
     branch: RawBranchStepSchema.optional(),
     fanout: RawFanoutStepSchema.optional(),
+    background: z.unknown().refine((value) => value === undefined, "step background belongs under fanout.background").optional(),
     /** A singleton's stage: which waiting jobs a batch takes. */
     queue: z
       .object({
@@ -2389,6 +2392,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
           ...(fan.workspace_name !== undefined ? { workspaceName: fan.workspace_name } : {}),
           maxActive: fan.max_active,
           cancelChildren: fan.cancel_children,
+          ...(fan.background === true ? { background: true } : {}),
           ...(pool ? { pool } : {}),
         },
         ...((timeoutMs ?? (pool && timeoutTemplate === undefined ? POOL_DEFAULT_TIMEOUT_MS : undefined)) !== undefined ? { timeoutMs: timeoutMs ?? POOL_DEFAULT_TIMEOUT_MS } : {}),

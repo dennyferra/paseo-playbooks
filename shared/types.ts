@@ -367,6 +367,8 @@ export const StepSchema = z.object({
       maxActive: z.number().int().positive(),
       /** Cancel the still-active child runs when the parent run is canceled or fails, or the step is reset. */
       cancelChildren: z.boolean(),
+      /** Create background workspaces for items and refill runs. */
+      background: z.boolean().optional(),
       /** Work pool: the fan-out stays open and a refill pass adds items as children finish (ADR 2026-11-13-open-fanout-pool). Unset = a batch. */
       pool: z
         .object({

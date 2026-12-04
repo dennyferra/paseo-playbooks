@@ -68,6 +68,8 @@ More: [the PR workflow](examples/.paseo/plugins/playbooks/pr.yaml),
 - **Run:** durable state, history, outputs, workspaces and recovery data; a failed step can be restarted without replaying the rest.
 - **Project Playbooks Manager** opens a project’s coordinator conversation from the Playbooks screen. It watches runs and proposes workflow changes in pull requests. Configure it with `project_playbooks_manager:` in `sidekick/sidekick.yaml`. Existing `sidekick:` blocks still work.
 
+Set `background: true` inside a `fanout` block to hide item and refill workspaces from the sidebar. Descendant fan-outs inherit background visibility.
+
 More (burn rate limiting, warden, usage log, fan-out, isolation, panel languages):
 [what makes it different](docs/details.md#what-makes-it-different).
 
