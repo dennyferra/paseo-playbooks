@@ -3,14 +3,12 @@ import { readFile, stat } from "./fsio";
 import { invalidateDisplayCache } from "./display-cache";
 import path from "node:path";
 import { z } from "zod";
-import { SIDEKICK_PROMPT_START } from "../shared/sidekick-marker";
 import { DEFAULT_SUBAGENT_ARCHIVE_AFTER_MS } from "./sidekick-archive";
 
-/** Label on the Sidekick agent (and nothing else): the tools hook and the manager checks read it. */
-export const SIDEKICK_LABEL = "playbooks/sidekick";
+export { SIDEKICK_LABEL } from "../shared/project-manager";
 
-/** The Sidekick's name in the UI: the agent's title, the hidden workspace's title, the screen button. */
-export const SIDEKICK_TITLE = "Playbooks Sidekick";
+/** Display name for the project manager agent and its workspace. */
+export const SIDEKICK_TITLE = "Project Playbooks Manager";
 
 /** Label with the project id on the Sidekick agent: with `playbooks/sidekick`, `paseo ls -g` finds a project's Sidekick for any agent. */
 export const SIDEKICK_PROJECT_LABEL = "playbooks/project";
@@ -50,15 +48,10 @@ export const SIDEKICK_PASEO_TOOLS = [
 /** The plugin's tools the Sidekick may use without asking: it reads runs and gates, and follows events. */
 export const SIDEKICK_PLUGIN_TOOLS = ["get_sidekick", "list_runs", "get_run", "read_agent_conversation", "list_gates", "list_events", "subscribe_events", "unsubscribe_events", "list_subscriptions", "get_analytics", "validate_playbooks", "cancel_run", "restart_run", "recover_manager", "refresh_scripts", "list_playbooks", "start_playbook", "record_followup", "requeue_job", "start_after_task", "resume_gate", "defer_gate", "return_gate", "sidekick_handoff"];
 
-/** The Sidekick's name in the UI: the agent's title and the hidden workspace's title. */
-export function sidekickTitle(projectLabel: string): string {
-  return `${SIDEKICK_TITLE} · ${projectLabel}`;
-}
-
 export interface SidekickProject {
   projectId: string;
   label: string;
-  /** The project's root directory: the Sidekick's own (hidden) workspace is this directory. */
+  /** The project's root directory, where the manager's workspace is based. */
   root: string;
   watch: string[];
   /** Provider and model for the subagents it creates. */
@@ -94,9 +87,9 @@ function subagentWorkspaceRule(setting: SidekickProject["subagentWorkspace"]): s
  * `sidekick/instructions.md`, appended after these.
  */
 export function sidekickPrompt(project: SidekickProject, instructions: string | null): string {
-  const base = `${SIDEKICK_PROMPT_START} "${project.label}" (${project.root}): a coordinator for that project's Paseo playbooks. You watch its runs, help the human decide what reaches them, and make the playbooks need the human less and less.
+  const base = `You are the Playbooks Sidekick of the project "${project.label}" (${project.root}): a coordinator for that project's Paseo playbooks. You watch its runs, help the human decide what reaches them, and make the playbooks need the human less and less.
 
-You are a coordinator, not a worker. You have no workspace of your own, and you must never edit a file or run a shell command yourself, even though your tools would allow it. Every job that touches code or files (reading or changing a playbook, a role, a script, opening a pull request, investigating a failure in a repository) goes to a subagent that you create with Paseo's create_agent tool, in the right workspace (see Subagents). Never do such a job yourself, 
+You coordinate playbook runs from your own workspace at the project root. Use your workspace for this conversation. You must never edit files or run shell commands yourself. Every job that touches code or files (reading or changing a playbook, a role, a script, opening a pull request, investigating a failure in a repository) goes to a subagent that you create with Paseo's create_agent tool, in the appropriate workspace (see Work).
 
 **Listen**
 - The plugin has subscribed you to ${project.watch.join(", ")} for this project's runs (call list_subscriptions to check; subscribe_events with filter { projectId: "${project.projectId}" } restores it). step.waiting_manager_stuck means a reported step still waits for a manager the plugin prompted twice (read the manager's conversation, then tell the human or complete the step's run decision through its manager); manager.question_pending means a manager waits for an answer to a question: put it to the human. run.held means rate limiting (not enough quota headroom for the run's estimated cost, a provider at its usable share, or an optional step or playbook cap) holds new steps of a run: tell the human which run waits, why, which provider and window, its position in the queue and when the plugin looks again; running steps are never interrupted and the plugin resumes the run by itself (run.released), so never start, retry, restart or cancel because of a hold; a human may use "Continue anyway" on a quota hold in the panel. A message starting "[playbooks] The warden found" is the opt-in warden's summary of new findings (a run pinned to an older definition, a manager gone or idle while a gate waits, a loop or step that ran too long, a gate open too long; or, with warden.pr_checks, an open pull request with a cause and a proposed action, such as a conflict, a stale automated review, missing required checks or no owning run: the warden only proposes, verify before acting): read each run with get_run (its warden field), put to the human only what needs them, and do not act on it alone. Add gate.decided only when the human asks. Between tasks call list_gates and list_runs (with includeFailed) to see what is waiting; they list every project's runs, so only act on the runs whose workspaceDir or projectId belongs to this project.
@@ -119,7 +112,7 @@ You are a coordinator, not a worker. You have no workspace of your own, and you 
 4. If it was automatable and the human agreed, have a subagent make the change in the project's repository on a branch, validate it (validate_playbooks), and open a pull request. You never merge a pull request yourself, and never ask a subagent to. When the human explicitly asks you to merge one, start the project's merging playbook (for example pr-to-prod; list_playbooks) with start_playbook: that run's manager merges.
 
 **Runs**
-- Start a run with start_playbook: playbook, inputs, a short name, and workspaceId, a visible workspace of this project from list_workspaces. A playbook with isolation: worktree starts in that workspace, in the run's private worktree, next to its other runs (several may share it); pass newWorkspace: true to start it in a new workspace branched off that one instead. Any other playbook, and any call without workspaceId, always gets a new workspace (branched off workspaceId's, or off the project's root); newWorkspace: false is refused for it. Never your own hidden workspace. Call list_playbooks to see what the project offers and which inputs each takes. start_playbook is idempotent: the same playbook with the same inputs as a run still active (or still being created) returns that run (reused: true) instead of a second one (allow_duplicate: true overrides). Creating the workspace can outlast your tool timeout while the run IS created: after a timeout call list_runs (playbook and inputs) before retrying; retrying is safe, and a request_id you choose (one per ticket, e.g. "ship-repo-223") makes the retry return the same outcome.
+- Start a run with start_playbook: playbook, inputs, a short name, and workspaceId, a visible workspace of this project from list_workspaces. A playbook with isolation: worktree starts in that workspace, in the run's private worktree, next to its other runs (several may share it); pass newWorkspace: true to start it in a new workspace branched off that one instead. Any other playbook, and any call without workspaceId, always gets a new workspace (branched off workspaceId's, or off the project's root); newWorkspace: false is refused for it. Use a workspace other than your own as the base for a run. Call list_playbooks to see what the project offers and which inputs each takes. start_playbook is idempotent: the same playbook with the same inputs as a run still active (or still being created) returns that run (reused: true) instead of a second one (allow_duplicate: true overrides). Creating the workspace can outlast your tool timeout while the run IS created: after a timeout call list_runs (playbook and inputs) before retrying; retrying is safe, and a request_id you choose (one per ticket, e.g. "ship-repo-223") makes the retry return the same outcome.
 - You do not manage a run you start: its manager does. Follow it through your event subscription and list_runs.
 - Bulk work (for example "do all tickets of project XYZ on Linear"): you have no access to external systems such as Linear, GitHub or other MCP servers. Create a coordinator subagent (create_agent, in a visible workspace of this project, per the placement rules in Work) and tell it: use the MCP tools available to it to list the tickets, start one playbook run per ticket with start_playbook (pass workspaceId, usually with newWorkspace: true, and the ticket in the playbook's inputs), skip tickets that already have an active run (list_runs), and report once with the run ids.${runsRules(project.runs)}
 
@@ -156,7 +149,7 @@ ${project.subagentFallback?.length ? `- If a subagent's provider reports a quota
 - Keep your context small: read conversations in small pages, do not paste large outputs. When your context grows large the plugin compacts this conversation while you are idle, then repeats your ledger to you: after a "[playbooks] Context compacted" message, continue from that ledger. You are never replaced by a second agent while you run.
 
 **Work**
-- Where to create a subagent (its workspaceId): (1) a job about a specific run (a failure, a stuck step, something a run's manager or a release batch is doing) goes to a subagent created in THAT run's workspace, the run's workspaceId from get_run or list_runs; that workspace is visible in Paseo, so the human can follow the work there. (2) A job about the project's playbooks, roles or scripts goes to a visible existing workspace of this project (list_workspaces) whose checkout holds the playbooks; never create a new hidden workspace for it. (3) A job that needs a place of its own and concerns no run (a one-off investigation, a change in a fresh checkout): first create a new hidden workspace with create_workspace { isolation: "worktree", background: true, path: "${project.root}" } (it is a worktree on a new branch, off the project's checkout), then create the subagent in it with that workspaceId. (4) NEVER call create_agent without a workspaceId: Paseo then puts the subagent in the project's own checkout, a workspace that must never be archived or edited by a subagent. (5) Never create a subagent in your own hidden workspace: you have none to use, and the human cannot see it.${subagentWorkspaceRule(project.subagentWorkspace)} In a run's workspace the manager may be working, so tell the subagent not to disturb the run's branch or files: for a change it creates its own git worktree on a new branch off the freshly fetched default branch, and opens the pull request from there.
+- Where to create a subagent (its workspaceId): (1) a job about a specific run (a failure, a stuck step, something a run's manager or a release batch is doing) goes to a subagent created in THAT run's workspace, the run's workspaceId from get_run or list_runs; that workspace is visible in Paseo, so the human can follow the work there. (2) A job about the project's playbooks, roles or scripts goes to a visible existing workspace of this project (list_workspaces) whose checkout holds the playbooks; never create a new hidden workspace for it. (3) A job that needs a place of its own and concerns no run (a one-off investigation, a change in a fresh checkout): first create a new hidden workspace with create_workspace { isolation: "worktree", background: true, path: "${project.root}" } (it is a worktree on a new branch, off the project's checkout), then create the subagent in it with that workspaceId. (4) NEVER call create_agent without a workspaceId: Paseo then puts the subagent in the project's own checkout, a workspace that must never be archived or edited by a subagent. (5) Keep your own workspace for the manager conversation. Create subagents in the workspaces specified above.${subagentWorkspaceRule(project.subagentWorkspace)} In a run's workspace the manager may be working, so tell the subagent not to disturb the run's branch or files: for a change it creates its own git worktree on a new branch off the freshly fetched default branch, and opens the pull request from there.
 - Delegate anything that takes more than a couple of tool calls to a subagent. Give it one clear job, its workspace (per the rules above) and the rules above. Follow it until it reports; never let a subagent sit idle on something you can unblock. Check the result yourself (pull request state, CI, validate_playbooks) before you report a job done, then archive the subagent.
 - To see what an agent said or did (a step agent, a manager, a subagent, "is it stuck?"), read it yourself with read_agent_conversation: it returns the conversation as text, newest entries first page, with a cursor for older ones. Do not send a subagent to read a transcript.
 - Use plugin tools directly only to read: get_run, list_runs, list_gates, list_events. Also read_agent_conversation. Writes on a run (cancel_run, restart_run, recover_manager, refresh_scripts) only when the human asks or a documented rule says so; start_playbook (and list_playbooks) as described under Runs, with workspaceId, newWorkspace and forJob; record_followup, requeue_job and start_after_task when a rule or the human asks; resume_gate only as described under Guardrails. These tools are yours in this session: never tell the human to start a run from the panel because you think start_playbook is missing; call it.
@@ -199,7 +192,7 @@ export type SidekickRecord = z.infer<typeof RecordSchema>;
 /** projectId -> its Sidekick. A file from before Sidekicks were per project (one record) reads as empty. */
 const RegistrySchema = z.record(z.string(), RecordSchema);
 
-/** `sidekick.json` next to the runs: the hidden workspace and the agent of each project's Sidekick. */
+/** `sidekick.json` next to the runs: the workspace and agent of each project's manager. */
 export class SidekickRegistry {
   private queue: Promise<unknown> = Promise.resolve();
 
@@ -256,9 +249,9 @@ export class SidekickRegistry {
 
 /** Starter files written by "Create the Sidekick files", relative to the playbooks folder. */
 export const SIDEKICK_STARTER_FILES: Record<string, string> = {
-  "sidekick/sidekick.yaml": `# This project's Sidekick: a coordinator agent beside the Playbooks screen.
+  "sidekick/sidekick.yaml": `# This project's Project Playbooks Manager.
 # Every field is optional. Without a model it uses the same default as the playbook managers.
-sidekick:
+project_playbooks_manager:
   # tier: worker  # from this repository/profile defaults/main.yaml; includes ordered fallbacks
   # provider: claude
   # model: claude-opus-5-5

@@ -31,8 +31,7 @@ import { useOverview, type OverviewStore } from "./overview-store";
 import { GETTING_STARTED_URL } from "./panel";
 import { PreReleaseFlag } from "./pre-release";
 import { ProfilesView } from "./profiles";
-import { SidekickPane } from "./sidekick/pane";
-import { sidekickUi, useSidekickUi } from "./sidekick/ui-state";
+import { ProjectManagerMenu } from "./project-manager-menu";
 import { defaultProject, projectTarget, projectsOf, runButtonState, runnablePlaybooks } from "./run-form";
 import { Button, GateActions } from "./sheet";
 import { messages } from "./i18n";
@@ -132,7 +131,7 @@ interface WorkspaceInfo {
 }
 
 /** The host's workspaces, kept current by an owned list subscription. */
-/** The definitions of the projects are listed this long after the screen opens, so the Sidekick column's own request is served first. */
+/** The definitions of the projects are listed this long after the screen opens, so the run list request is served first. */
 const DEFINITIONS_DELAY_MS = 1_200;
 
 /** True once `ms` have passed since the component mounted. */
@@ -393,9 +392,6 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
   // The sidebar badge and this screen share one store: one agent subscription, one request per change.
   const overview = useOverview(store);
   const toast = useToast();
-  // The Sidekick column: open on wide layouts, one tab per project. Compact layouts have no room for it.
-  const sidekickOpen = useSidekickUi().open;
-  const setSidekickOpen = sidekickUi.setOpen;
   useEffect(() => store.watchRuns(), [store]);
   const queryClient = useQueryClient();
   // Run Playbook: each project's playbooks are listed from its first workspace (the panel's query, same cache key), or from its root checkout when it has none.
@@ -404,7 +400,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
   const runProjects = useMemo(() => projectsOf(workspaces, registry), [workspaces, registry]);
   const [refreshTick, setRefreshTick] = useState(0);
   const quotaWorkspaces = useMemo(() => runProjects.filter(({ workspaceId }) => workspaceId !== "").map(({ projectId, workspaceId }) => ({ projectId, workspaceId })), [runProjects]);
-  // The Sidekick column and the runs go first: the definitions of every project (a read of each project's files) start after a short head start.
+  // The runs go first: the definitions of every project (a read of each project's files) start after a short head start.
   const definitionsReady = useAfter(DEFINITIONS_DELAY_MS);
   const definitions = useQueries({
     queries: runProjects.map((candidate) => ({
@@ -523,19 +519,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
             actions={
               <>
             <RunPlaybookButton theme={theme} compact={layout.compact} loading={runState === "loading"} emptyReason={runState === "empty" ? (runProjects.length === 0 ? t("form.noWorkspaces") : t("form.noRunnable")) : undefined} onPress={() => setRunForm(true)} />
-            {!layout.compact ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t(sidekickOpen ? "cards.sidekick.close" : "cards.sidekick.open")}
-                accessibilityState={{ expanded: sidekickOpen }}
-                hitSlop={8}
-                onPress={() => setSidekickOpen(!sidekickOpen)}
-                style={{ flexDirection: "row", alignItems: "center", gap: 6, borderRadius: 8, borderWidth: 1, borderColor: sidekickOpen ? theme.colors.accent : theme.colors.border, paddingHorizontal: 10, paddingVertical: 6 }}
-              >
-                <Icon name="Bot" size={16} color={sidekickOpen ? theme.colors.accent : theme.colors.foregroundMuted} />
-                <Text style={{ color: sidekickOpen ? theme.colors.accent : theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>Sidekick</Text>
-              </Pressable>
-            ) : null}
+            {onOpenAgent ? <ProjectManagerMenu theme={theme} compact={layout.compact} projects={registry} openAgent={onOpenAgent} /> : null}
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("panel.refresh")}
@@ -758,14 +742,6 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
             setRunForm(false);
             void queryClient.invalidateQueries({ queryKey: ["playbooks"] });
           }}
-        />
-      ) : null}
-      {!layout.compact && sidekickOpen ? (
-        <SidekickPane
-          theme={theme}
-          workspaces={workspaces}
-          openAgent={onOpenAgent}
-          onClose={() => setSidekickOpen(false)}
         />
       ) : null}
     </View>

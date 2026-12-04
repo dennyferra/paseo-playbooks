@@ -359,6 +359,25 @@ export const listSidekicksRpc = defineRpc({
   output: z.object({ projects: z.array(SidekickProjectSchema) }),
 });
 
+/** Conversation status for the project manager dropdown. */
+export const listProjectManagersRpc = defineRpc({
+  name: "project-manager.list",
+  input: z.object({}),
+  output: z.object({
+    managers: z.array(z.object({
+      projectId: z.string(),
+      status: z.enum(["waiting", "running", "failed", "attention", "idle"]),
+    })),
+  }),
+});
+
+/** Resolves a registered project and creates or reuses its manager conversation. */
+export const openProjectManagerRpc = defineRpc({
+  name: "project-manager.open",
+  input: z.object({ projectId: z.string() }),
+  output: z.object({ projectId: z.string(), workspaceId: z.string(), agentId: z.string(), created: z.boolean() }),
+});
+
 /** Opens a project's Sidekick: creates its hidden workspace and agent on first use, and returns the agent to chat with. */
 export const openSidekickRpc = defineRpc({
   name: "sidekick.open",

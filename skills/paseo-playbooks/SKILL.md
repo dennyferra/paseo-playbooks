@@ -31,7 +31,7 @@ legacy location: it is still read, as part of the default repository, but move i
 │       ├── role.yaml          # title, readonly, agent
 │       └── instructions.md    # the role's system prompt (required, non-empty)
 ├── sidekick/                  # optional: this project's Sidekick (see "The Sidekick")
-│   ├── sidekick.yaml          # sidekick: { provider, model, mode, thinking, watch }
+│   ├── sidekick.yaml          # project_playbooks_manager: { provider, model, mode, thinking, watch }
 │   └── instructions.md        # repo-specific instructions added to its built-in rules
 └── scripts/
     └── wait-pr-merged.sh      # optional: executables for script steps
@@ -50,18 +50,19 @@ legacy location: it is still read, as part of the default repository, but move i
   and start with a letter.
 - A playbook refers to a role by its directory name. Roles are shared by playbooks.
 
-## The Sidekick
+## Project Playbooks Manager
 
-A project may have one Sidekick: a coordinator agent shown in a column beside the Playbooks screen (one tab
-per project). It watches the project's runs, judges which decisions could be automated, and sends
-subagents to change the playbooks in pull requests that a human merges. Its prompt forbids it to edit files or run commands itself.
-It is defined by the `sidekick/` folder (a folder, so it never takes a playbook id: a playbook named
-`sidekick.yaml` and `sidekick/sidekick.yaml` coexist). Without that folder the project has no Sidekick, and
-its tab offers "Create the Sidekick files".
+Use the Playbooks dropdown to open a project's coordinator. On first use, Paseo creates a foreground
+workspace and starts the manager with the Sidekick coordinator prompt. The manager watches the project's
+runs and asks subagents to propose playbook changes in pull requests.
+
+Use the optional `sidekick/sidekick.yaml` and `sidekick/instructions.md` files to configure the manager
+and append repository instructions. Use `project_playbooks_manager:` in new YAML. Existing `sidekick:`
+blocks work with the same options. Projects without configuration use the built-in defaults.
 
 A Sidekick may also live in `profiles/<id>/sidekick/`. Only active profiles participate; the first
 alphabetically wins, ahead of the top-level folder, with warnings for ignored folders. Use
-`sidekick: { tier: worker, subagents: { tier: worker } }` to resolve targets from the containing
+`project_playbooks_manager: { tier: worker, subagents: { tier: worker } }` to resolve targets from the containing
 repository/profile's `defaults/main.yaml`. Multi-entry tiers cannot have inline agent overrides.
 Profile `agent_rules` apply to the Sidekick and its subagent briefs. The Sidekick skips targets at
 the configured provider usage threshold and, on quota failure, moves through its tier followed by
@@ -73,7 +74,7 @@ not automatically replace those subagents.
 
 ```yaml
 # sidekick/sidekick.yaml (all fields optional)
-sidekick:
+project_playbooks_manager:
   model: claude-opus-5-5        # provider, model, mode, thinking: as an agent block
   watch: [gate.escalated, run.failed, run.manager_lost, step.waiting_manager_stuck, manager.question_pending, run.held, run.released]   # event types or globs, for this project's runs
   subagents: { provider: claude, model: claude-sonnet-5-5, mode: acceptEdits, archive_workspace: true, archive_after: 10m }   # what it creates for jobs (default claude / claude-sonnet-5-5; mode defaults to its own); archive_* : the hidden workspace of a finished subagent is archived after the grace period (default true / 10m)

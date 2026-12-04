@@ -66,7 +66,7 @@ More: [the PR workflow](examples/.paseo/plugins/playbooks/pr.yaml),
 - **Outcome:** a declared result that routes to a permitted step. Loops are bounded.
 - **Gate:** an explicit decision point; a person decides it in the panel or in chat.
 - **Run:** durable state, history, outputs, workspaces and recovery data; a failed step can be restarted without replaying the rest.
-- **Sidekick:** an optional `sidekick/` folder gives a project a long-lived coordinator that watches runs and proposes workflow changes in pull requests.
+- **Project Playbooks Manager** opens a project’s coordinator conversation from the Playbooks screen. It watches runs and proposes workflow changes in pull requests. Configure it with `project_playbooks_manager:` in `sidekick/sidekick.yaml`. Existing `sidekick:` blocks still work.
 
 More (burn rate limiting, warden, usage log, fan-out, isolation, panel languages):
 [what makes it different](docs/details.md#what-makes-it-different).
@@ -112,7 +112,7 @@ validation rules.
 - [Getting started](https://playbooks.paseo.lerenn.dev/getting-started.html)
 - [Format reference](https://playbooks.paseo.lerenn.dev/reference.html#playbook)
 - [How it works](https://playbooks.paseo.lerenn.dev/how-it-works.html)
-- [Sidekick reference](https://playbooks.paseo.lerenn.dev/reference.html#sidekick)
+- [Project Playbooks Manager reference](https://playbooks.paseo.lerenn.dev/reference.html#sidekick)
 - [Detailed notes](docs/details.md): sidekick, known limits, rate limits, profiles, global playbooks, release, permission requests
 - [Design and decisions](docs/adrs/2026-11-02-design.md) (one ADR per significant decision in [docs/adrs](docs/adrs))
 

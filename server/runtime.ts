@@ -50,7 +50,7 @@ import { createWorktree, diskUsedFraction, dirtyPaths, purgeScratch, linkedSubmo
 import { chooseDefinition, definitionMismatch, isAdoptable, readAtRef, resolveForNewRun, shortReason, workspaceWarning } from "./fresh";
 import { runWorktreeTeardown } from "./teardown";
 import { invalidateDisplayCache } from "./display-cache";
-import { gatesOnBehalfSetting, wardenPrSetting, loadPlaybooks, loadPlaybooksForDisplay, loadSidekick, loadSidekickForDisplay, type SidekickConfig, type SidekickProviders } from "./loader";
+import { DEFAULT_SIDEKICK_WATCH, gatesOnBehalfSetting, wardenPrSetting, loadPlaybooks, loadPlaybooksForDisplay, loadSidekick, loadSidekickForDisplay, type SidekickConfig, type SidekickProviders } from "./loader";
 import { findEntry, isGlobalPlaybook } from "../shared/repos";
 
 /** The entry a stored or typed playbook id means: bare ids resolve to the one namespaced entry (and the reverse); ambiguity or absence gives undefined. */
@@ -59,7 +59,7 @@ function lookup(entries: Parameters<typeof findEntry>[0], ref: string) {
   return "entry" in found ? found.entry : undefined;
 }
 import { DEFAULT_SUBAGENT_ARCHIVE_AFTER_MS, subagentWorkspaceRefusal, SubagentArchiveStore } from "./sidekick-archive";
-import { DEFAULT_SIDEKICK_SUBAGENT, SIDEKICK_LABEL, SIDEKICK_PROJECT_LABEL, sidekickGateSweep, sidekickCompactCommand, sidekickCompactedNote, sidekickLimits, sidekickKickoff, SIDEKICK_PASEO_TOOLS, SIDEKICK_PLUGIN_TOOLS, SidekickRegistry, sidekickPrompt, sidekickTitle } from "./sidekick";
+import { DEFAULT_SIDEKICK_SUBAGENT, SIDEKICK_LABEL, SIDEKICK_PROJECT_LABEL, sidekickGateSweep, sidekickCompactCommand, sidekickCompactedNote, sidekickLimits, sidekickKickoff, SIDEKICK_PASEO_TOOLS, SIDEKICK_PLUGIN_TOOLS, SidekickRegistry, sidekickPrompt, SIDEKICK_TITLE } from "./sidekick";
 import { BusError, EventBus, globToRegExp, type BusEvent, type Notifier, type Subscription } from "./bus";
 import { blockedOnGate, MANAGER_WATCH_CHECK_MS, nudgeDue, SCAN_STALE_MS, STUCK_AFTER_NUDGES } from "./manager-watch";
 import type { WardenPrConfig } from "../shared/types";
@@ -7121,13 +7121,41 @@ export class Runtime {
    * for a project share one creation.
    */
   openSidekick(workspaceId: string): Promise<{ projectId: string; workspaceId: string; agentId: string; created: boolean }> {
-    return this.withProject(workspaceId, async (project) => {
-      const pending = this.sidekickOpening.get(project.projectId);
-      if (pending) return pending;
-      const creation = this.serialSidekick(project.projectId, () => this.ensureSidekick(project)).finally(() => this.sidekickOpening.delete(project.projectId));
-      this.sidekickOpening.set(project.projectId, creation);
-      return creation;
-    });
+    return this.withProject(workspaceId, (project) => this.openProjectConversation(project, false));
+  }
+
+  async openProjectManager(projectId: string) {
+    const { projects } = await this.api().projects.list();
+    const project = projects.find((candidate) => candidate.projectId === projectId);
+    if (!project) throw new UserError("project not found");
+    return this.openProjectConversation({
+      projectId,
+      label: project.projectCustomName || project.projectDisplayName,
+      root: project.projectRootPath,
+    }, true);
+  }
+
+  private openProjectConversation(project: { projectId: string; label: string; root: string }, foreground: boolean) {
+    const pending = this.sidekickOpening.get(project.projectId);
+    if (pending) return pending;
+    const creation = this.serialSidekick(project.projectId, () => this.ensureSidekick(project, foreground)).finally(() => this.sidekickOpening.delete(project.projectId));
+    this.sidekickOpening.set(project.projectId, creation);
+    return creation;
+  }
+
+  async projectManagerStatuses() {
+    const registry = await this.sidekickRegistry.all();
+    const statuses = await Promise.all(Object.entries(registry).map(async ([projectId, record]) => {
+      const agent = (await this.api().agents.ref(record.agentId).refresh())?.agent;
+      if (!agent || agent.archivedAt) return null;
+      const status = agent.pendingPermissions?.length || agent.attentionReason === "permission" ? "waiting"
+        : agent.status === "error" ? "failed"
+        : agent.activeTurn || agent.backgroundWork?.count || agent.status === "running" || agent.status === "initializing" ? "running"
+        : agent.requiresAttention ? "attention"
+        : "idle";
+      return { projectId, status } as const;
+    }));
+    return statuses.filter((entry) => entry !== null);
   }
 
   /**
@@ -7230,16 +7258,17 @@ export class Runtime {
     return found.filter((project) => project !== null);
   }
 
-  private async ensureSidekick(project: { projectId: string; label: string; root: string }) {
-    const load = await loadSidekick(project.root, { projectId: project.projectId });
-    if (!load.configured) throw new UserError(`this project has no Sidekick: add a sidekick/ folder to its playbooks folder (see "Create the Sidekick files")`);
-    if (!load.config) throw new UserError(`the Sidekick files have errors:\n${load.errors.join("\n")}`);
+  private async ensureSidekick(project: { projectId: string; label: string; root: string }, foreground = false) {
     const known = await this.sidekickRegistry.read(project.projectId);
     if (known) {
-      const agent = await this.api().agents.ref(known.agentId).refresh().catch(() => null);
+      const agent = await this.api().agents.ref(known.agentId).refresh();
       if (agent && !agent.agent.archivedAt) return { projectId: project.projectId, ...known, created: false };
     }
-    return this.launchSidekick(project, load, known, known?.handoff);
+    const load = await loadSidekick(project.root, { projectId: project.projectId });
+    if (!load.configured && !foreground) throw new UserError("this project has no Sidekick: add a sidekick/ folder to its playbooks folder");
+    if (load.configured && !load.config) throw new UserError(`the Project Playbooks Manager files have errors:\n${load.errors.join("\n")}`);
+    const settings = load.config ? load : { ...load, config: { watch: DEFAULT_SIDEKICK_WATCH } };
+    return this.launchSidekick(project, settings, known, known?.handoff, foreground);
   }
 
   /** Targets (`provider/model`) of the Sidekick's agents found out of tokens, with the time they come back (ms). In memory: a restart forgets them. */
@@ -7297,12 +7326,28 @@ export class Runtime {
     return true;
   }
 
-  /** Creates the Sidekick agent (in its hidden workspace, made if it is gone), saves it, and subscribes it to its events. */
-  private async launchSidekick(project: { projectId: string; label: string; root: string }, load: Awaited<ReturnType<typeof loadSidekick>>, known: { workspaceId: string } | null, handoff: string | undefined) {
+  private async defaultProjectManagerTarget(): Promise<AgentTarget> {
+    const { providers } = await this.api().providers.listAvailable();
+    const available = providers.filter(({ available }) => available);
+    if (available.some(({ provider }) => provider === DEFAULT_PROVIDER)) return {};
+    for (const { provider } of available) {
+      const { models } = await this.api().providers.listModels(provider);
+      const model = models?.find(({ isSelectable }) => isSelectable !== false)?.id;
+      if (model) return { provider, model };
+    }
+    throw new UserError("Project Playbooks Manager needs an available provider and model on this daemon");
+  }
+
+  /** Creates the manager agent, saves it, and subscribes it to project events. */
+  private async launchSidekick(project: { projectId: string; label: string; root: string }, load: Awaited<ReturnType<typeof loadSidekick>>, known: { workspaceId: string } | null, handoff: string | undefined, foreground = false) {
     const settings = load.config!;
     // The tier's first available target (a provider out of tokens, or at its usage threshold, is passed over); without a tier, the one written.
-    const { target, provider, model } = await this.sidekickTarget({ provider: settings.provider, model: settings.model, mode: settings.mode, thinking: settings.thinking }, settings.fallback, settings.providers);
-    if (!model) throw new UserError(`no model for the Sidekick on provider "${provider}"; set sidekick.model in sidekick/sidekick.yaml`);
+    const primary = { provider: settings.provider, model: settings.model, mode: settings.mode, thinking: settings.thinking };
+    const targetDefaults = foreground && !settings.provider && !settings.model && !settings.mode && !settings.thinking && !settings.tier
+      ? await this.defaultProjectManagerTarget()
+      : {};
+    const { target, provider, model } = await this.sidekickTarget({ ...primary, ...targetDefaults }, settings.fallback, settings.providers);
+    if (!model) throw new UserError(`no model for the Sidekick on provider "${provider}"; set project_playbooks_manager.model in sidekick/sidekick.yaml`);
     const config: AgentConfig = { provider: `${provider}/${model}` };
     if (target.mode) config.modeId = target.mode;
     if (target.thinking) config.thinkingOptionId = target.thinking;
@@ -7310,12 +7355,15 @@ export class Runtime {
     if (config.options) {
       config.options.allowedTools.push(...SIDEKICK_PASEO_TOOLS.map((tool) => `mcp__paseo__${tool}`));
     }
-    // Reuse the hidden workspace while it is alive; otherwise make a new one on the project root.
+    // Reuse the workspace while it is alive and has the visibility required by the caller.
     let workspaceId = known?.workspaceId ?? null;
-    if (workspaceId && !(await this.workspaceOf(workspaceId))) workspaceId = null;
+    if (workspaceId) {
+      const workspace = await this.workspaceOf(workspaceId);
+      if (!workspace || (foreground && workspace.background)) workspaceId = null;
+    }
     const workspace = workspaceId
       ? this.api().workspaces.ref(workspaceId)
-      : await this.createWorkspace({ title: sidekickTitle(project.label), source: { kind: "directory", path: project.root }, background: true });
+      : await this.createWorkspace({ title: SIDEKICK_TITLE, source: { kind: "directory", path: project.root, ...(foreground ? { projectId: project.projectId } : {}) }, background: !foreground });
     for (const warning of load.warnings) console.warn(`[playbooks] ${warning}`);
     const subs = settings.subagents;
     const subChain = settings.providers || subs?.fallback ? await this.sidekickCandidates({ provider: subs?.provider ?? DEFAULT_SIDEKICK_SUBAGENT.provider, model: subs?.model ?? (subs?.provider ? undefined : DEFAULT_SIDEKICK_SUBAGENT.model), ...(subs?.mode ? { mode: subs.mode } : {}), ...(subs?.thinking ? { thinking: subs.thinking } : {}) }, subs?.fallback, settings.providers) : null;
@@ -7324,7 +7372,8 @@ export class Runtime {
     const subFallback = subChain && subPick ? subChain.all.slice(subChain.all.indexOf(subPick) + 1).filter((candidate) => candidate.model).map((candidate) => ({ provider: candidate.provider, model: candidate.model!, ...(candidate.target.mode ? { mode: candidate.target.mode } : {}), ...(candidate.target.thinking ? { thinking: candidate.target.thinking } : {}) })) : [];
     const agent = await workspace.agents.create({
       config,
-      title: sidekickTitle(project.label),
+      title: SIDEKICK_TITLE,
+      ...(foreground ? { background: false } : {}),
       labels: { [SIDEKICK_LABEL]: "true", [SIDEKICK_PROJECT_LABEL]: project.projectId },
       prompt: `${sidekickPrompt({ projectId: project.projectId, label: project.label, root: project.root, watch: settings.watch, subagent, ...(subFallback.length > 0 ? { subagentFallback: subFallback } : {}), ...(settings.agentRules?.length ? { agentRules: settings.agentRules } : {}), subagentWorkspace: this.subagentArchiveSetting(settings), ...(settings.runs ? { runs: settings.runs } : {}) }, load.instructions)}\n\n${sidekickKickoff(handoff)}`,
     });
@@ -7546,10 +7595,11 @@ export class Runtime {
       this.forgetSidekick(record.agentId);
       const project = { ...(await this.projectOf(record.workspaceId)), projectId };
       const load = await loadSidekick(project.root, { projectId });
-      if (!load.config) return;
+      if (load.configured && !load.config) return;
+      const settings = load.config ? load : { ...load, config: { watch: DEFAULT_SIDEKICK_WATCH } };
       console.warn(`[playbooks] Sidekick ${record.agentId} of project ${projectId} is replaced by a new agent: ${why}`);
       await this.api().agents.ref(record.agentId).archive();
-      await this.launchSidekick(project, load, current, current.handoff);
+      await this.launchSidekick(project, settings, current, current.handoff, !load.configured);
     });
   }
 
