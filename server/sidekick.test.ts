@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import { Runtime } from "./runtime";
 import { SIDEKICK_LABEL, SIDEKICK_PASEO_TOOLS, SIDEKICK_PLUGIN_TOOLS, sidekickPrompt } from "./sidekick";
 import { createSidekickStarter } from "./starter";
 import { RunStore } from "./store";
+import { sidekickStartTools } from "./tools";
 
 const temps: string[] = [];
 const runtimes: Runtime[] = [];
@@ -286,6 +288,145 @@ async function setup(projects: Record<string, boolean>, options: { debounceMs?: 
 }
 
 describe("a project's Sidekick", () => {
+  async function verifiedLaunchFixture() {
+    const fixture = await setup({ shop: false });
+    const { roots, dir, paseo, runtime, created } = fixture;
+    const root = roots.shop!;
+    const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+    git("init", "-q", "-b", "main");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "old local base", "--allow-empty");
+    const old = git("rev-parse", "HEAD");
+    await write(root, `${PLAYBOOKS}/verified.yaml`, "title: Verified launch\ninputs: { issue: { required: true } }\nsteps:\n  - id: wait\n    gate: { question: Ready? }\n");
+    git("add", ".");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "publish playbook");
+    const sha = git("rev-parse", "HEAD");
+    const remote = path.join(dir, "origin.git");
+    git("clone", "--bare", "-q", root, remote);
+    git("remote", "add", "origin", remote);
+    git("reset", "--hard", old);
+    const manager = await runtime.openProjectManager("shop");
+    const terminal = { cleanup: 0, calls: 0, mismatch: false, failManager: false, hold: Promise.resolve() };
+    const ref = paseo.workspaces.ref;
+    const create = paseo.workspaces.create;
+    let target: ReturnType<typeof ref> | undefined;
+    const targetId = "verified-workspace";
+    const checkout = path.join(dir, "run-checkout");
+    paseo.workspaces.ref = (id) => id === targetId && target ? target : ref(id);
+    paseo.workspaces.create = async (options) => {
+      if (options.source.kind !== "worktree") return create(options);
+      created.workspaces.push(options);
+      git("worktree", "add", "-qb", options.source.branchName, checkout, options.source.refName);
+      const base = ref("ws-shop");
+      target = {
+        ...base,
+        id: targetId,
+        refresh: async () => ({ ...await base.refresh(), id: targetId, projectId: "shop", projectRootPath: root, workspaceDirectory: checkout, projectDisplayName: "SHOP", metadata: options.metadata, workspaceKind: "worktree" }),
+        agents: {
+          create: async (config) => {
+            const agent = await base.agents.create(config);
+            if (terminal.failManager) throw new Error("manager response lost after creation");
+            return agent;
+          },
+        },
+      };
+      Object.assign(target, {
+        terminals: {
+          create: async ({ args }: { args: string[] }) => {
+            terminal.calls++;
+            await terminal.hold;
+            const marker = args.at(-1)!;
+            const verified = git("rev-parse", options.source.branchName) === args.at(-2);
+            return {
+              capture: async () => ({ lines: [verified && !terminal.mismatch ? marker : `${marker}-mismatch`] }),
+              kill: async () => { terminal.cleanup++; },
+            };
+          },
+        },
+      });
+      return target;
+    };
+    Object.assign(paseo.workspaces, {
+      list: async () => ({ entries: (await Promise.all([ref(manager.workspaceId).refresh(), target?.refresh()])).filter(Boolean), pageInfo: { nextCursor: null } }),
+    });
+    const call = (request_id?: string, service = runtime) => sidekickStartTools(service).find(({ name }) => name === "start_playbook")!.execute({ playbook: "verified", inputs: { issue: "T-1" }, autoStart: true, request_id }, {
+      agent: { id: manager.agentId, workspaceId: manager.workspaceId, cwd: root },
+    } as never);
+    return { ...fixture, call, terminal, sha, git, targetId };
+  }
+
+  it("starts from the fetched origin commit and creates only one workspace and manager during a cold launch", async () => {
+    const { call, created, terminal, store, sha, sent, git } = await verifiedLaunchFixture();
+    let release!: () => void;
+    terminal.hold = new Promise((resolve) => { release = resolve; });
+    const pending = call("launch-1");
+    try {
+      await vi.waitFor(() => expect(terminal.calls).toBe(1));
+      expect(created.workspaces).toHaveLength(2); // The existing PPM conversation and the run.
+      expect(created.agents).toHaveLength(1);
+      expect(created.workspaces[1]).toMatchObject({ source: { refName: sha } });
+      expect(git("rev-parse", "HEAD")).not.toBe(sha);
+      await expect(call()).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace", reused: true } });
+    } finally {
+      release();
+    }
+    const result = await pending;
+    expect(result).toMatchObject({ structuredContent: { workspaceId: "verified-workspace", managerAgentId: "agent-2", reused: false } });
+    expect(store.list()).toMatchObject([{ workspaceId: "verified-workspace", managerAgentId: "agent-2" }]);
+    expect(terminal.cleanup).toBe(1);
+    expect(sent.filter(({ agentId, text }) => agentId === "agent-2" && text.includes("verified origin checkout"))).toHaveLength(1);
+    await expect(call("launch-1")).resolves.toMatchObject({ structuredContent: { managerAgentId: "agent-2", reused: true } });
+    expect(created.agents).toHaveLength(2);
+  });
+
+  it("retains and retries the same workspace after a readiness failure, then takes the warm path", async () => {
+    const { call, created, terminal, store } = await verifiedLaunchFixture();
+    terminal.mismatch = true;
+    await expect(call()).resolves.toMatchObject({ isError: true, text: expect.stringMatching(/kept workspace verified-workspace.*differs from the verified origin commit/) });
+    expect(created.workspaces).toHaveLength(2);
+    expect(created.agents).toHaveLength(1);
+    expect(store.list()).toHaveLength(0);
+    terminal.mismatch = false;
+    await expect(call()).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace", managerAgentId: "agent-2" } });
+    expect(created.workspaces).toHaveLength(2);
+    expect(created.agents).toHaveLength(2);
+    expect(terminal.cleanup).toBe(2);
+  });
+
+  it("does not start a manager or worktree when the origin ref cannot be verified", async () => {
+    const { call, created, git } = await verifiedLaunchFixture();
+    git("remote", "set-url", "origin", "/nonexistent-playbooks-test-origin");
+    await expect(call()).resolves.toMatchObject({ isError: true, text: expect.stringMatching(/could not verify origin\/main/) });
+    expect(created.workspaces).toHaveLength(1);
+    expect(created.agents).toHaveLength(1);
+  });
+
+  it("keeps the original workspace across reload and refuses a second manager after an uncertain creation", async () => {
+    const { call, created, terminal, store, paseo } = await verifiedLaunchFixture();
+    terminal.failManager = true;
+    await expect(call()).resolves.toMatchObject({ isError: true, text: expect.stringMatching(/kept workspace verified-workspace.*manager response lost/) });
+    await expect(call()).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace", reused: true } });
+    const reloaded = new Runtime(store);
+    runtimes.push(reloaded);
+    await reloaded.attach(paseo as never);
+    await expect(call(undefined, reloaded)).resolves.toMatchObject({ isError: true, text: expect.stringMatching(/already reserved workspace verified-workspace/) });
+    expect(created.workspaces).toHaveLength(2);
+    expect(created.agents).toHaveLength(2);
+    expect(terminal.calls).toBe(1);
+  });
+
+  it("keeps a failed kickoff queued on the saved run and wakes only its original manager", async () => {
+    const { call, created, store, failSend, runtime, sent } = await verifiedLaunchFixture();
+    failSend.on = true;
+    await expect(call()).resolves.toMatchObject({ structuredContent: { managerAgentId: "agent-2", reused: false } });
+    const [run] = store.list();
+    expect(run?.managerRecoveryPrompt).toContain("verified origin checkout");
+    failSend.on = false;
+    await runtime.deliver(run!.id);
+    expect(store.get(run!.id)?.managerRecoveryPrompt).toBeNull();
+    expect(sent.filter(({ agentId }) => agentId === "agent-2")).toHaveLength(1);
+    expect(created.agents).toHaveLength(2);
+  });
+
   it("is created in a hidden background workspace on the project root, with no code tools, subscribed to its project's events", async () => {
     const { runtime, created, roots } = await setup({ shop: true });
     const opened = await runtime.openSidekick("ws-shop");

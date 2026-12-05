@@ -454,15 +454,14 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
     defineAgentTool({
       name: "list_playbooks",
       description:
-        'List the playbooks of this workspace and explain how a Playbook Manager runs them. Compact by default (id, valid, title, errors, input names, step ids); pass playbookId, or view "full", for inputs, steps, roles and wiring in detail.',
+        'List playbooks for this workspace, or from the verified origin default branch for a Project Playbooks Manager. Compact by default; pass playbookId or view "full" for inputs, steps, roles and wiring.',
       input: z.object({
         view: PlaybookViewSchema,
         playbookId: z.string().optional().describe("Only this playbook"),
       }),
       execute: ({ view, playbookId }, { agent }) =>
         guard(async () => {
-          const projectId = await runtime.projectIdOf(agent.workspaceId);
-          const loaded = await loadPlaybooks(agent.cwd, projectId ? { projectId } : {});
+          const loaded = await runtime.listPlaybooksForAgent(agent);
           const playbooks = describeEntries(loaded.entries, playbookId ? "full" : view, playbookId);
           return ok(`${MANAGER_PROTOCOL}\n\nPlaybooks:\n${JSON.stringify(playbooks, null, 2)}`, { playbooks });
         }),
@@ -485,7 +484,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
         workspaceId: z
           .string()
           .optional()
-          .describe("A workspace of this project (list_workspaces) instead of yours: the run starts in it for an isolated playbook (unless newWorkspace: true), otherwise the NEW workspace is branched off it. Optional: a Sidekick may omit it (the new workspace branches off the project's root; an isolated run in an existing workspace needs it)"),
+          .describe("An existing workspace of this project to use as an explicit base (or to host an isolated run). A Project Playbooks Manager should omit this for a normal launch: the plugin verifies the project's origin default branch and creates one run workspace."),
         workspaceName: z
           .string()
           .max(200)
