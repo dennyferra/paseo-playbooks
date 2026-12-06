@@ -423,11 +423,12 @@ describe("a project's Sidekick", () => {
     expect(store.get(launch.runId)).toMatchObject({ workspaceId: "verified-workspace", managerAgentId: "agent-2" });
   });
 
-  it("replays the exact workspace create request after the response is lost and the plugin reloads", async () => {
-    const { call, created, terminal, store, paseo } = await verifiedLaunchFixture();
+  it("replays the exact workspace create request after a lost response and reload while origin is offline", async () => {
+    const { call, created, terminal, store, paseo, git } = await verifiedLaunchFixture();
     terminal.loseWorkspaceResponse = terminal.hideWorkspace = true;
     await expect(call("lost")).resolves.toMatchObject({ isError: true, text: expect.stringContaining("workspace creation response lost") });
     expect(created.workspaces[1]?.idempotencyKey).toMatch(/^playbooks:workspace:run_/);
+    git("remote", "set-url", "origin", "/nonexistent-playbooks-test-origin");
     const reloaded = new Runtime(store);
     runtimes.push(reloaded);
     await reloaded.attach(paseo as never);

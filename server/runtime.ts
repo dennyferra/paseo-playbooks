@@ -281,6 +281,17 @@ export interface DuplicateStart {
   message: string;
 }
 
+type VerifiedLaunch = { sha: string; ref: string; autoStart: boolean; requestFingerprint?: string | undefined };
+type LaunchIntent = {
+  runId: string;
+  branch: string;
+  verified: VerifiedLaunch;
+  request: Parameters<PaseoApi["workspaces"]["create"]>[0];
+  playbook: Playbook;
+  priority?: number;
+  quotaExempt?: boolean;
+};
+
 interface Reservation {
   runId: string;
   projectId: string | null;
@@ -7187,12 +7198,53 @@ export class Runtime {
     return loadPlaybooks(agent.cwd, workspace ? { projectId: workspace.projectId } : {});
   }
 
+  private get launchIntentsDir(): string {
+    return path.join(path.dirname(this.worktreesDir), "launch-intents");
+  }
+
+  private async readLaunchIntent(file: string): Promise<LaunchIntent | null> {
+    const saved = await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (saved === null) return null;
+    try {
+      return JSON.parse(saved) as LaunchIntent;
+    } catch {
+      throw new UserError(`Could not read the saved launch intent ${path.basename(file)}. Inspect the daemon's workspace creation receipt before retrying.`);
+    }
+  }
+
+  private async clearLaunchIntent(fingerprint: string, runId: string): Promise<void> {
+    const file = path.join(this.launchIntentsDir, `${fingerprint}.json`);
+    if ((await this.readLaunchIntent(file))?.runId === runId) await rm(file, { force: true });
+  }
+
   /** A project manager can start from the verified default branch without a base workspace. */
   private async startFromVerifiedProject(projectId: string, root: string, input: { playbook: string; inputs: Record<string, VarValue>; workspaceName?: string | undefined; autoStart?: boolean | undefined; priority?: number | undefined; quotaExempt?: boolean | undefined; allowDuplicate?: boolean | undefined; reuseDuplicate?: boolean | undefined }) {
-    const { ref, sha, entries } = await this.verifiedProjectPlaybooks(projectId, root);
-    const entry = lookup(entries, input.playbook);
-    if (!entry?.playbook) throw new UserError(entry ? `playbook "${entry.id}" is invalid on ${ref}:\n${entry.errors.join("\n")}` : `no playbook "${input.playbook}" on ${ref}`);
-    const playbook = entry.playbook;
+    const requestFingerprint = input.allowDuplicate ? undefined : createHash("sha256").update(this.inFlightKey(projectId, input.playbook, input.inputs)).digest("hex");
+    let previous: LaunchIntent | null = null;
+    if (requestFingerprint) {
+      // The playbook or its input defaults may have changed since we submitted the original request.
+      const files = await readdir(this.launchIntentsDir).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return [];
+      });
+      for (const name of files.filter((file) => /^[a-f0-9]{64}\.json$/.test(file))) {
+        const saved = await this.readLaunchIntent(path.join(this.launchIntentsDir, name));
+        if (saved?.verified.requestFingerprint !== requestFingerprint) continue;
+        if (!this.store.get(saved.runId)) {
+          previous = saved;
+          break;
+        }
+        await this.clearLaunchIntent(name.slice(0, -5), saved.runId);
+      }
+    }
+    const source = previous ? previous.verified : await this.verifiedProjectPlaybooks(projectId, root);
+    const { ref, sha } = source;
+    const entry = "entries" in source ? lookup(source.entries, input.playbook) : undefined;
+    const playbook = previous?.playbook ?? entry?.playbook;
+    if (!playbook) throw new UserError(entry ? `playbook "${entry.id}" is invalid on ${ref}:\n${entry.errors.join("\n")}` : `no playbook "${input.playbook}" on ${ref}`);
     if (playbook.singleton) {
       const run = await this.startPipeline(root, projectId, playbook);
       return { status: "started" as const, workspaceId: run.workspaceId, managerAgentId: run.managerAgentId, runId: run.id };
@@ -7236,7 +7288,7 @@ export class Runtime {
     }
     this.checkConcurrency(playbook, projectId);
     return this.trackNewStart(projectId, playbook.id, resolved.inputs, (runId) =>
-      this.startInNewWorkspace(projectId, root, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, { sha, ref, autoStart: input.autoStart !== false, deduplicate: !input.allowDuplicate }),
+      this.startInNewWorkspace(projectId, root, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, { sha, ref, autoStart: input.autoStart !== false, requestFingerprint }),
     );
   }
 
@@ -8035,7 +8087,7 @@ export class Runtime {
           throw new UserError(`recovery retained manager ${managerId} in workspace ${workspaceId}; inspect it and run ${runId} before retrying: ${errorText(error)}`);
         }
         if (typeof readinessSha === "string") {
-          await rm(path.join(path.dirname(this.worktreesDir), "launch-intents", `${fingerprint}.json`), { force: true });
+          await this.clearLaunchIntent(fingerprint, runId);
           await this.deliver(runId);
         } else await this.handOff(managerId, runId, true, false);
         return { runId, workspaceId, managerAgentId: managerId, status: this.store.get(runId)!.status, reused: false };
@@ -8087,6 +8139,7 @@ export class Runtime {
         hold: !launch.autoStart,
         verifiedLaunchId: runId,
       });
+      await this.clearLaunchIntent(fingerprint, runId);
       if (run.managerRecoveryPrompt) await this.deliver(runId);
       return { status: "started" as const, workspaceId, managerAgentId, runId };
     } catch (error) {
@@ -8099,7 +8152,7 @@ export class Runtime {
     }
   }
 
-  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string, verified?: { sha: string; ref: string; autoStart: boolean; deduplicate: boolean }) {
+  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string, verified?: VerifiedLaunch) {
     let runId = child?.runId ?? preassignedRunId ?? `run_${shortId()}`;
     let branch = worktreeBranch(playbook.id, runId.replace(/^run_/, ""));
     const base = verified?.sha ?? (await currentRef(workspaceDir)) ?? undefined;
@@ -8112,30 +8165,22 @@ export class Runtime {
       ...(verified ? { metadata: { ...metadata, "playbooks.launch": { runId, sha: verified.sha, ref: verified.ref, autoStart: verified.autoStart, ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt } : {}), fingerprint } } } : workspaceMetadata(playbook)),
       source: { kind: "worktree", cwd: workspaceDir, action: "branch-off", branchName: branch, ...(base ? { refName: base } : {}) },
     };
-    let intentPath: string | undefined;
-    if (verified?.deduplicate) {
-      // The daemon de-duplicates creates only when both the key and request match. Keep the
-      // request across a lost response and plugin reload, including when origin advanced.
-      const intents = path.join(path.dirname(this.worktreesDir), "launch-intents");
-      intentPath = path.join(intents, `${fingerprint}.json`);
-      const saved = await readFile(intentPath, "utf8").catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-        return null;
-      });
-      if (saved !== null) {
-        const previous = JSON.parse(saved) as { runId: string; branch: string; verified: NonNullable<typeof verified>; request: typeof request; playbook: Playbook; priority?: number; quotaExempt?: boolean };
+    if (verified?.requestFingerprint) {
+      // Paseo de-duplicates creates only when both the key and request match.
+      const intentPath = path.join(this.launchIntentsDir, `${fingerprint}.json`);
+      const previous = await this.readLaunchIntent(intentPath);
+      if (previous) {
         ({ runId, branch, verified, request, playbook, priority, quotaExempt } = previous);
         const inFlight = this.startsInFlight.get(key);
         if (inFlight) inFlight.runId = runId;
       } else {
-        await mkdir(intents, { recursive: true });
+        await mkdir(this.launchIntentsDir, { recursive: true });
         const temp = `${intentPath}.tmp`;
         await writeFile(temp, JSON.stringify({ runId, branch, verified, request, playbook, priority, quotaExempt }), { mode: 0o600 });
         await rename(temp, intentPath);
       }
     }
     const created = await this.createWorkspace(request);
-    if (intentPath) await rm(intentPath, { force: true });
     const reservation: Reservation = { runId, projectId, branch, playbook, inputs, created: true, ...(child ? { parent: child.parent } : {}), ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt: true } : {}), ...(verified ? { verifiedLaunch: { ...verified, phase: "preflight" } } : {}) };
     this.addReservation(created.id, reservation);
     if (verified) return this.finishVerifiedLaunch(created.id, reservation);
