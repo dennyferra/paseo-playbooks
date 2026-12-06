@@ -7209,7 +7209,17 @@ export class Runtime {
     });
     if (saved === null) return null;
     try {
-      return JSON.parse(saved) as LaunchIntent;
+      const intent = JSON.parse(saved) as LaunchIntent;
+      if (!intent || !/^run_[a-f0-9]{6}$/.test(intent.runId) || typeof intent.branch !== "string" ||
+        typeof intent.playbook?.id !== "string" || !/^[a-f0-9]{40,64}$/.test(intent.verified?.sha) ||
+        typeof intent.verified.ref !== "string" || typeof intent.verified.autoStart !== "boolean" ||
+        !intent.verified.requestFingerprint || !/^[a-f0-9]{64}$/.test(intent.verified.requestFingerprint) ||
+        intent.request?.idempotencyKey !== `playbooks:workspace:${intent.runId}` ||
+        intent.request.source?.kind !== "worktree" || intent.request.source.branchName !== intent.branch ||
+        intent.request.source.refName !== intent.verified.sha) {
+        throw new Error("invalid saved launch");
+      }
+      return intent;
     } catch {
       throw new UserError(`Could not read the saved launch intent ${path.basename(file)}. Inspect the daemon's workspace creation receipt before retrying.`);
     }
@@ -7217,7 +7227,12 @@ export class Runtime {
 
   private async clearLaunchIntent(fingerprint: string, runId: string): Promise<void> {
     const file = path.join(this.launchIntentsDir, `${fingerprint}.json`);
-    if ((await this.readLaunchIntent(file))?.runId === runId) await rm(file, { force: true });
+    const saved = await this.readLaunchIntent(file);
+    if (saved?.runId !== runId) return;
+    if (saved.verified.requestFingerprint) {
+      await rm(path.join(this.launchIntentsDir, `request-${saved.verified.requestFingerprint}`), { force: true });
+    }
+    await rm(file, { force: true });
   }
 
   /** A project manager can start from the verified default branch without a base workspace. */
@@ -7226,18 +7241,17 @@ export class Runtime {
     let previous: LaunchIntent | null = null;
     if (requestFingerprint) {
       // The playbook or its input defaults may have changed since we submitted the original request.
-      const files = await readdir(this.launchIntentsDir).catch((error: NodeJS.ErrnoException) => {
+      const key = await readFile(path.join(this.launchIntentsDir, `request-${requestFingerprint}`), "utf8").catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
-        return [];
+        return null;
       });
-      for (const name of files.filter((file) => /^[a-f0-9]{64}\.json$/.test(file))) {
-        const saved = await this.readLaunchIntent(path.join(this.launchIntentsDir, name));
-        if (saved?.verified.requestFingerprint !== requestFingerprint) continue;
-        if (!this.store.get(saved.runId)) {
-          previous = saved;
-          break;
+      if (key !== null) {
+        if (!/^[a-f0-9]{64}$/.test(key)) throw new UserError("The saved launch request index is invalid; inspect the original daemon creation receipt before retrying.");
+        const saved = await this.readLaunchIntent(path.join(this.launchIntentsDir, `${key}.json`));
+        if (saved?.verified.requestFingerprint === requestFingerprint) {
+          if (this.store.get(saved.runId)) await this.clearLaunchIntent(key, saved.runId);
+          else previous = saved;
         }
-        await this.clearLaunchIntent(name.slice(0, -5), saved.runId);
       }
     }
     const source = previous ? previous.verified : await this.verifiedProjectPlaybooks(projectId, root);
@@ -8178,6 +8192,12 @@ export class Runtime {
         const temp = `${intentPath}.tmp`;
         await writeFile(temp, JSON.stringify({ runId, branch, verified, request, playbook, priority, quotaExempt }), { mode: 0o600 });
         await rename(temp, intentPath);
+      }
+      if (verified.requestFingerprint) {
+        const index = path.join(this.launchIntentsDir, `request-${verified.requestFingerprint}`);
+        const temp = `${index}.tmp`;
+        await writeFile(temp, fingerprint, { mode: 0o600 });
+        await rename(temp, index);
       }
     }
     const created = await this.createWorkspace(request);

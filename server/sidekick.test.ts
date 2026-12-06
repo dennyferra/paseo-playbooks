@@ -428,6 +428,7 @@ describe("a project's Sidekick", () => {
     terminal.loseWorkspaceResponse = terminal.hideWorkspace = true;
     await expect(call("lost")).resolves.toMatchObject({ isError: true, text: expect.stringContaining("workspace creation response lost") });
     expect(created.workspaces[1]?.idempotencyKey).toMatch(/^playbooks:workspace:run_/);
+    await write(path.dirname(store.dir), `launch-intents/${"0".repeat(64)}.json`, "{");
     git("remote", "set-url", "origin", "/nonexistent-playbooks-test-origin");
     const reloaded = new Runtime(store);
     runtimes.push(reloaded);
