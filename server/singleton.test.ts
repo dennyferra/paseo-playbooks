@@ -1,7 +1,8 @@
 import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPlaybooks } from "./loader";
 import { Runtime } from "./runtime";
 import { EVENT_AREAS, RunStore } from "./store";
@@ -23,11 +24,16 @@ function fakePaseo(dir: string, pipelineDir = dir) {
   const archivedWorkspaces: string[] = [];
   const sent: Array<{ agentId: string; text: string }> = [];
   const created: Array<{ title: string; source: unknown }> = [];
+  const listedAgents: Array<{ agent: { workspaceId: string; id?: string; status?: string; labels?: Record<string, string> } }> = [];
   const archived: string[] = [];
+  const unavailable = new Set<string>();
   let agents = 0;
   const ref = (agentId: string) => ({
     refresh: async () => ({ agent: { id: agentId, status: "idle", provider: "claude", model: null, archivedAt: null, pendingPermissions: [] } }),
-    send: async (text: string) => void sent.push({ agentId, text }),
+    send: async (text: string) => {
+      if (unavailable.has(agentId)) throw new Error("provider startup failed");
+      sent.push({ agentId, text });
+    },
     reload: async () => undefined,
     archive: async () => void archived.push(agentId),
   });
@@ -37,16 +43,24 @@ function fakePaseo(dir: string, pipelineDir = dir) {
   };
   const workspace = (id: string) => ({ id, projectId: "p", workspaceDirectory: id.startsWith("wt") ? pipelineDir : dir });
   const paseo = {
-    agents: { ref },
+    agents: { ref, list: async () => ({ entries: listedAgents, pageInfo: { nextCursor: null } }) },
     workspaces: {
-      ref: (id: string) => ({ refresh: async () => workspace(id), agents: { create: createAgent }, archive: async () => void archivedWorkspaces.push(id) }),
+      ref: (id: string) => ({
+        refresh: async () => ({ ...workspace(id), workspaceKind: "worktree" }),
+        agents: { create: async (options?: { labels?: Record<string, string> }) => {
+          const agent = await createAgent();
+          if (options?.labels?.["playbooks/launch-recovery"]) listedAgents.push({ agent: { workspaceId: id, id: agent.id, status: "idle", labels: options.labels } });
+          return agent;
+        } },
+        archive: async () => void archivedWorkspaces.push(id),
+      }),
       create: async (input: { title: string; source: unknown }) => {
         created.push(input);
         return { id: `wt${created.length}`, agents: { create: createAgent } };
       },
     },
   };
-  return { paseo, sent, created, archived, archivedWorkspaces };
+  return { paseo, sent, created, archived, archivedWorkspaces, listedAgents, unavailable };
 }
 
 const APPLY = `
@@ -237,6 +251,82 @@ steps:
     needs: [apply]
     gate: { question: Next? }
 `;
+
+describe("standalone launch recovery", () => {
+  const runId = "run_c82566";
+  const input = { runId, workspaceId: "wt1", playbook: "recover", inputs: { pr_url: "1" } };
+  function initializeBranch(dir: string) {
+    execFileSync("git", ["init", "-q", "-b", "playbooks/recover-c82566"], { cwd: dir });
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base", "--allow-empty"], { cwd: dir });
+  }
+  async function recoveryFixture() {
+    const body = "title: Recover\ninputs:\n  pr_url: { type: string, required: true }\nsteps:\n  - id: review\n    gate: { question: Ready? }\n";
+    return setup({ "recover.yaml": body });
+  }
+
+  it("adopts the original branch after reload and persists exactly one manager", async () => {
+    const { dir, runtime, store, sent, created, listedAgents } = await recoveryFixture();
+    await expect(runtime.recoverLaunch("ws1", input)).rejects.toThrow(/must be on branch/);
+    initializeBranch(dir);
+
+    listedAgents.push({ agent: { workspaceId: "wt1" } });
+    await expect(runtime.recoverLaunch("ws1", input)).rejects.toThrow(/agent already exists/);
+    listedAgents.pop();
+
+    const pending = runtime.recoverLaunch("ws1", input);
+    await expect(runtime.recoverLaunch("ws1", input)).rejects.toThrow(/already in progress/);
+    await expect(runtime.startFromPanel({ workspaceId: "wt1", playbook: input.playbook, inputs: input.inputs, force: true, sameWorkspace: true })).rejects.toThrow(/recovery is in progress|already has an active run/);
+    await expect(pending).resolves.toMatchObject({ runId, workspaceId: "wt1", managerAgentId: "mgr1", reused: false });
+    await expect(runtime.recoverLaunch("ws1", input)).resolves.toMatchObject({ runId, managerAgentId: "mgr1", reused: true });
+    expect(store.get(runId)).toMatchObject({ id: runId, workspaceId: "wt1", managerAgentId: "mgr1", inputs: input.inputs });
+    const reloaded = new RunStore(path.join(dir, "runs"));
+    await reloaded.init();
+    expect(reloaded.get(runId)).toMatchObject({ managerAgentId: "mgr1", workspaceCreated: false });
+    expect(created).toHaveLength(0);
+    expect(sent.filter(({ agentId }) => agentId === "mgr1")).toHaveLength(1);
+  });
+
+  it("reuses the idle recovery manager after an injected write failure", async () => {
+    const { dir, runtime, store, paseo, listedAgents, archived, archivedWorkspaces } = await recoveryFixture();
+    initializeBranch(dir);
+    vi.spyOn(store, "create").mockRejectedValueOnce(new Error("storage unavailable"));
+    await expect(runtime.recoverLaunch("ws1", input)).rejects.toThrow(/retained manager mgr1.*storage unavailable/);
+    expect(store.get(runId)).toBeUndefined();
+    const reloaded = new Runtime(store, { autoStartAgents: false });
+    runtimes.push(reloaded);
+    await reloaded.attach(paseo as never);
+    await expect(reloaded.recoverLaunch("ws1", { ...input, inputs: { pr_url: "2" } })).rejects.toThrow(/cannot be reused/);
+    await expect(reloaded.recoverLaunch("ws1", input)).resolves.toMatchObject({ managerAgentId: "mgr1", reused: false });
+    expect(listedAgents.map(({ agent }) => agent.id)).toEqual(["mgr1"]);
+    expect(archived).toHaveLength(0);
+    expect(archivedWorkspaces).toHaveLength(0);
+  });
+
+  it("refuses recovery when the same playbook and inputs are active in another workspace", async () => {
+    const { dir, runtime, store, sent, created } = await recoveryFixture();
+    initializeBranch(dir);
+    const other = await runtime.startPlaybook({ id: "another-manager", workspaceId: "ws1", cwd: dir }, input.playbook, input.inputs);
+    await expect(runtime.recoverLaunch("ws1", input)).rejects.toThrow(/already active with the same inputs/);
+    expect(store.get(runId)).toBeUndefined();
+    expect(store.get(other.id)).toMatchObject({ managerAgentId: "another-manager" });
+    expect(sent).toHaveLength(0);
+    expect(created).toHaveLength(0);
+  });
+
+  it("retains the worktree and saved manager if provider startup fails after creation", async () => {
+    const { dir, runtime, archived, archivedWorkspaces, unavailable } = await recoveryFixture();
+    initializeBranch(dir);
+    unavailable.add("mgr1");
+    await expect(runtime.recoverLaunch("ws1", input)).rejects.toThrow(/provider startup failed/);
+    const reloaded = new RunStore(path.join(dir, "runs"));
+    await reloaded.init();
+    expect(reloaded.get(runId)).toMatchObject({ status: "canceled", workspaceId: "wt1", managerAgentId: "mgr1" });
+    await expect(runtime.recoverLaunch("ws1", input)).resolves.toMatchObject({ status: "canceled", managerAgentId: "mgr1", reused: true });
+    expect(archived).toHaveLength(0);
+    expect(archivedWorkspaces).toHaveLength(0);
+    expect(execFileSync("git", ["branch", "--show-current"], { cwd: dir, encoding: "utf8" }).trim()).toBe("playbooks/recover-c82566");
+  });
+});
 
 describe("singleton pipelines: a hand-off gives the task away", () => {
   it("have no outputs, refuse `on`, `outputs`, `wait` and reading its outputs, each with the new model", async () => {

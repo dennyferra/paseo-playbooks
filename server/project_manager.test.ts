@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import { Runtime } from "./runtime";
 import { PROJECT_PLAYBOOKS_MANAGER_LABEL, PROJECT_PLAYBOOKS_MANAGER_PASEO_TOOLS, PROJECT_PLAYBOOKS_MANAGER_PLUGIN_TOOLS, projectManagerPrompt } from "./project_manager";
 import { createProjectPlaybooksManagerStarter } from "./starter";
 import { RunStore } from "./store";
+import { runTools, projectManagerStartTools } from "./tools";
 
 const temps: string[] = [];
 const runtimes: Runtime[] = [];
@@ -153,7 +155,7 @@ agent_rules: ["Keep changes focused."]
 describe("the ProjectPlaybooksManager prompt", () => {
   it("is scoped to the project, lists what it watches and ends with the repository's instructions", () => {
     const text = projectManagerPrompt({ projectId: "p1", label: "Shop", root: "/work/shop", watch: ["gate.escalated"] }, "Never merge on Friday.");
-    expect(text).toContain('ProjectPlaybooksManager of the project "Shop" (/work/shop)');
+    expect(text).toContain('Project Playbooks Manager of the project "Shop" (/work/shop)');
     expect(text).toContain("You coordinate playbook runs from your own workspace at the project root.");
     expect(text).toContain("Keep your own workspace for the manager conversation.");
     expect(text).toContain("gate.escalated");
@@ -203,7 +205,7 @@ describe("the ProjectPlaybooksManager prompt", () => {
 
   it("starts with the marker the chat recognises it by and does not ask the agent to rename itself", () => {
     const text = projectManagerPrompt({ projectId: "p1", label: "Shop", root: "/work/shop", watch: [] }, null);
-    expect(text.startsWith("You are the Playbooks ProjectPlaybooksManager")).toBe(true);
+    expect(text.startsWith("You are the Project Playbooks Manager")).toBe(true);
     expect(text).not.toContain("Name this conversation");
   });
 });
@@ -256,7 +258,7 @@ function fakePaseo(roots: Record<string, string>) {
   const paseo = {
     projects: { list: async () => ({ projects: Object.entries(roots).map(([projectId, projectRootPath]) => ({ projectId, projectRootPath, projectDisplayName: projectId.toUpperCase() })) }) },
     providers: { listUsage: async () => usageData, listAvailable: async () => ({ providers: [{ provider: "codex", available: true }] }), listModels: async () => ({ models: [{ id: "test-model" }] }) },
-    agents: { ref, list: async () => ({ entries: Object.keys(labels).map((id) => ({ agent: { id, labels: labels[id], archivedAt: archivedAt[id], createdAt: `2026-01-01T00:00:${String(id.replace(/\D/g, "") || 0).padStart(2, "0")}Z` } })) }) },
+    agents: { ref, list: async () => ({ pageInfo: { nextCursor: null }, entries: Object.keys(labels).map((id) => ({ agent: { id, labels: labels[id], archivedAt: archivedAt[id], createdAt: `2026-01-01T00:00:${String(id.replace(/\D/g, "") || 0).padStart(2, "0")}Z` } })) }) },
     workspaces: {
       ref: (id: string) => workspace(id),
       create: async (options: Record<string, any>) => {
@@ -286,6 +288,181 @@ async function setup(projects: Record<string, boolean>, options: { debounceMs?: 
 }
 
 describe("a project's ProjectPlaybooksManager", () => {
+  async function verifiedLaunchFixture() {
+    const fixture = await setup({ shop: false });
+    const { roots, dir, paseo, runtime, created } = fixture;
+    const root = roots.shop!;
+    const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+    git("init", "-q", "-b", "main");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "old local base", "--allow-empty");
+    const old = git("rev-parse", "HEAD");
+    await write(root, `${PLAYBOOKS}/verified.yaml`, "title: Verified launch\ninputs: { issue: { required: true } }\nsteps:\n  - id: wait\n    gate: { question: Ready? }\n");
+    git("add", ".");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "publish playbook");
+    const sha = git("rev-parse", "HEAD");
+    const remote = path.join(dir, "origin.git");
+    git("clone", "--bare", "-q", root, remote);
+    git("remote", "add", "origin", remote);
+    git("reset", "--hard", old);
+    const manager = await runtime.openProjectManager("shop");
+    const terminal = { cleanup: 0, calls: 0, mismatch: false, failManager: false, failProvision: false, hold: Promise.resolve() };
+    const ref = paseo.workspaces.ref;
+    const create = paseo.workspaces.create;
+    let target: ReturnType<typeof ref> | undefined;
+    const targetId = "verified-workspace";
+    const checkout = path.join(dir, "run-checkout");
+    paseo.workspaces.ref = (id) => id === targetId && target ? target : ref(id);
+    paseo.workspaces.create = async (options) => {
+      if (options.source.kind !== "worktree") return create(options);
+      created.workspaces.push(options);
+      git("worktree", "add", "-qb", options.source.branchName, checkout, options.source.refName);
+      const base = ref("ws-shop");
+      target = {
+        ...base,
+        id: targetId,
+        refresh: async () => ({ ...await base.refresh(), id: targetId, projectId: "shop", projectRootPath: root, workspaceDirectory: checkout, projectDisplayName: "SHOP", metadata: options.metadata, workspaceKind: "worktree" }),
+        agents: {
+          create: async (config) => {
+            const agent = await base.agents.create(config);
+            if (terminal.failManager) throw new Error("manager response lost after creation");
+            return agent;
+          },
+        },
+      };
+      Object.assign(target, {
+        terminals: {
+          create: async ({ args }: { args: string[] }) => {
+            terminal.calls++;
+            await terminal.hold;
+            if (terminal.failProvision) throw new Error("sandbox provisioning timed out");
+            const marker = args.at(-1)!;
+            const lines = execFileSync("sh", args, { cwd: checkout, input: "\n", encoding: "utf8" }).split("\n");
+            return {
+              capture: async () => ({ lines: terminal.mismatch ? [`${marker}-mismatch`] : lines }),
+              kill: async () => { terminal.cleanup++; },
+            };
+          },
+        },
+      });
+      return target;
+    };
+    Object.assign(paseo.workspaces, {
+      list: async () => ({ entries: (await Promise.all([ref(manager.workspaceId).refresh(), target?.refresh()])).filter(Boolean), pageInfo: { nextCursor: null } }),
+    });
+    const call = (request_id?: string, service = runtime) => projectManagerStartTools(service).find(({ name }) => name === "start_playbook")!.execute({ playbook: "verified", inputs: { issue: "T-1" }, autoStart: true, request_id }, {
+      agent: { id: manager.agentId, workspaceId: manager.workspaceId, cwd: root },
+    } as never);
+    const recover = (service: Runtime, runId: string) => runTools(service).find(({ name }) => name === "recover_launch")!.execute({
+      runId, workspaceId: targetId, playbook: "verified", inputs: { issue: "T-1" },
+    }, { agent: { id: manager.agentId, workspaceId: manager.workspaceId, cwd: root } } as never);
+    return { ...fixture, call, recover, terminal, sha, git, targetId };
+  }
+
+  it("starts from the fetched origin commit and creates only one workspace and manager during a cold launch", async () => {
+    const { call, created, terminal, store, sha, sent, git } = await verifiedLaunchFixture();
+    let release!: () => void;
+    terminal.hold = new Promise((resolve) => { release = resolve; });
+    const pending = call("launch-1");
+    try {
+      await vi.waitFor(() => expect(terminal.calls).toBe(1));
+      expect(created.workspaces).toHaveLength(2); // The existing PPM conversation and the run.
+      expect(created.agents).toHaveLength(1);
+      expect(created.workspaces[1]).toMatchObject({ background: false, source: { refName: sha } });
+      expect(git("rev-parse", "HEAD")).not.toBe(sha);
+      await expect(call()).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace", reused: true } });
+    } finally {
+      release();
+    }
+    const result = await pending;
+    expect(result).toMatchObject({ structuredContent: { workspaceId: "verified-workspace", managerAgentId: "agent-2", reused: false } });
+    expect(store.list()).toMatchObject([{ workspaceId: "verified-workspace", managerAgentId: "agent-2" }]);
+    expect(terminal.cleanup).toBe(1);
+    expect(sent.filter(({ agentId, text }) => agentId === "agent-2" && text.includes("verified origin checkout"))).toHaveLength(1);
+    await expect(call("launch-1")).resolves.toMatchObject({ structuredContent: { managerAgentId: "agent-2", reused: true } });
+    expect(created.agents).toHaveLength(2);
+  });
+
+  it("retains and retries the same workspace after a readiness failure, then takes the warm path", async () => {
+    const { call, created, terminal, store } = await verifiedLaunchFixture();
+    terminal.mismatch = true;
+    await expect(call()).resolves.toMatchObject({ isError: true, text: expect.stringMatching(/kept workspace verified-workspace.*differs from the verified origin commit/) });
+    expect(created.workspaces).toHaveLength(2);
+    expect(created.agents).toHaveLength(1);
+    expect(store.list()).toHaveLength(0);
+    terminal.mismatch = false;
+    await expect(call()).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace", managerAgentId: "agent-2" } });
+    expect(created.workspaces).toHaveLength(2);
+    expect(created.agents).toHaveLength(2);
+    expect(terminal.cleanup).toBe(2);
+  });
+
+  it("recovers the exact retained workspace after a cold timeout and plugin reload", async () => {
+    const { call, recover, created, terminal, store, paseo } = await verifiedLaunchFixture();
+    terminal.failProvision = true;
+    await expect(call("cold-launch")).resolves.toMatchObject({ isError: true, text: expect.stringContaining("sandbox provisioning timed out") });
+    expect(created.workspaces).toHaveLength(2);
+    expect(created.agents).toHaveLength(1);
+    const launch = (created.workspaces[1]!.metadata as Record<string, { runId: string }>)["playbooks.launch"]!;
+    const reloaded = new Runtime(store);
+    runtimes.push(reloaded);
+    await reloaded.attach(paseo as never);
+    await expect(call("cold-launch", reloaded)).resolves.toMatchObject({ isError: true, text: expect.stringContaining(launch.runId) });
+    await expect(recover(reloaded, launch.runId)).resolves.toMatchObject({ isError: true, text: expect.stringContaining("sandbox provisioning timed out") });
+    expect(created.agents).toHaveLength(1);
+    terminal.failProvision = false;
+    await expect(recover(reloaded, launch.runId)).resolves.toMatchObject({ structuredContent: { runId: launch.runId, workspaceId: "verified-workspace", managerAgentId: "agent-2", reused: false } });
+    await expect(recover(reloaded, launch.runId)).resolves.toMatchObject({ structuredContent: { runId: launch.runId, managerAgentId: "agent-2", reused: true } });
+    expect(created.workspaces).toHaveLength(2);
+    expect(created.agents).toHaveLength(2);
+    expect(store.get(launch.runId)).toMatchObject({ workspaceId: "verified-workspace", managerAgentId: "agent-2" });
+  });
+
+  it("does not start a manager or worktree when the origin ref cannot be verified", async () => {
+    const { call, created, git } = await verifiedLaunchFixture();
+    git("remote", "set-url", "origin", "/nonexistent-playbooks-test-origin");
+    await expect(call()).resolves.toMatchObject({ isError: true, text: expect.stringMatching(/could not verify origin\/main/) });
+    expect(created.workspaces).toHaveLength(1);
+    expect(created.agents).toHaveLength(1);
+  });
+
+  it("keeps the original workspace across reload and refuses a second manager after an uncertain creation", async () => {
+    const { call, recover, created, terminal, store, paseo, targetId } = await verifiedLaunchFixture();
+    terminal.failManager = true;
+    await expect(call()).resolves.toMatchObject({ isError: true, text: expect.stringMatching(/kept workspace verified-workspace.*manager response lost/) });
+    await expect(call()).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace", reused: true } });
+    const reloaded = new Runtime(store);
+    runtimes.push(reloaded);
+    await reloaded.attach(paseo as never);
+    await expect(call(undefined, reloaded)).resolves.toMatchObject({ isError: true, text: expect.stringMatching(/already reserved workspace verified-workspace/) });
+    expect(created.workspaces).toHaveLength(2);
+    expect(created.agents).toHaveLength(2);
+    expect(terminal.calls).toBe(1);
+    const launch = (created.workspaces[1]!.metadata as Record<string, { runId: string }>)["playbooks.launch"]!;
+    const list = paseo.agents.list;
+    paseo.agents.list = async () => {
+      const result = await list();
+      return { ...result, entries: result.entries.map((entry) => entry.agent.id === "agent-2"
+        ? { agent: { ...entry.agent, workspaceId: targetId, status: "idle" } }
+        : entry) };
+    };
+    await expect(recover(reloaded, launch.runId)).resolves.toMatchObject({ structuredContent: { runId: launch.runId, workspaceId: targetId, managerAgentId: "agent-2" } });
+    expect(created.agents).toHaveLength(2);
+    expect(created.workspaces).toHaveLength(2);
+  });
+
+  it("keeps a failed kickoff queued on the saved run and wakes only its original manager", async () => {
+    const { call, created, store, failSend, runtime, sent } = await verifiedLaunchFixture();
+    failSend.on = true;
+    await expect(call()).resolves.toMatchObject({ structuredContent: { managerAgentId: "agent-2", reused: false } });
+    const [run] = store.list();
+    expect(run?.managerRecoveryPrompt).toContain("verified origin checkout");
+    failSend.on = false;
+    await runtime.deliver(run!.id);
+    expect(store.get(run!.id)?.managerRecoveryPrompt).toBeNull();
+    expect(sent.filter(({ agentId }) => agentId === "agent-2")).toHaveLength(1);
+    expect(created.agents).toHaveLength(2);
+  });
+
   it("is created in a hidden background workspace on the project root, with no code tools, subscribed to its project's events", async () => {
     const { runtime, created, roots } = await setup({ shop: true });
     const opened = await runtime.openProjectPlaybooksManager("ws-shop");
@@ -297,7 +474,7 @@ describe("a project's ProjectPlaybooksManager", () => {
     expect(options.title).toBe("Project Playbooks Manager");
     expect(options.config.options).not.toHaveProperty("disallowedTools");
     expect(options.config.options.allowedTools).toEqual(expect.arrayContaining(["mcp__paseo__create_agent", "mcp__paseo__list_gates"]));
-    expect(options.prompt).toContain('ProjectPlaybooksManager of the project "SHOP"');
+    expect(options.prompt).toContain('Project Playbooks Manager of the project "SHOP"');
     expect(options.prompt).toContain("Rules of shop.");
     const [subscription] = await runtime.bus.list("agent-1");
     expect(subscription).toMatchObject({ types: DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH, filter: { projectId: "shop" } });
@@ -313,7 +490,7 @@ describe("a project's ProjectPlaybooksManager", () => {
     expect(created.agents).toHaveLength(1);
     expect(created.agents[0]!.options.background).toBe(false);
     expect(created.agents[0]!.options.config.provider).toBe("codex/test-model");
-    expect(created.agents[0]!.options.prompt).toContain('You are the Playbooks ProjectPlaybooksManager of the project "SHOP"');
+    expect(created.agents[0]!.options.prompt).toContain('You are the Playbooks Project Playbooks Manager of the project "SHOP"');
     expect(await runtime.openProjectManager("shop")).toMatchObject({ agentId: "agent-1", created: false });
     state["agent-1"] = { status: "running", used: 0 };
     expect(await runtime.projectManagerStatuses()).toEqual([{ projectId: "shop", status: "running" }]);
