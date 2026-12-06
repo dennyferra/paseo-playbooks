@@ -37,13 +37,13 @@ import {
   admissionStatusRpc,
   nudgeStepRpc,
   addFanoutItemRpc,
-  createSidekickFilesRpc,
-  listSidekicksRpc,
+  createProjectPlaybooksManagerFilesRpc,
+  listProjectPlaybooksManagersRpc,
   listProjectManagersRpc,
   openProjectManagerRpc,
-  openSidekickRpc,
-  restartSidekickRpc,
-  saveSidekickAttachmentRpc,
+  openProjectPlaybooksManagerRpc,
+  restartProjectPlaybooksManagerRpc,
+  saveProjectPlaybooksManagerAttachmentRpc,
   readRichImageRpc,
   restartRunRpc,
   setRunPriorityRpc,
@@ -63,11 +63,11 @@ import { invalidateDisplayCache } from "./server/display-cache";
 import { GATE_LABEL, Runtime, STEP_LABEL, UserError } from "./server/runtime";
 import { saveAttachment } from "./server/attachments";
 import { readRichImage, richImageRoots } from "./server/rich-image";
-import { SIDEKICK_LABEL } from "./server/sidekick";
-import { createSidekickStarter, createStarter } from "./server/starter";
+import { PROJECT_PLAYBOOKS_MANAGER_LABEL } from "./server/project_manager";
+import { createProjectPlaybooksManagerStarter, createStarter } from "./server/starter";
 import { migrateDataDir } from "./server/data-dir";
 import { defaultRunsDir, RunStore } from "./server/store";
-import { deferGateTool, returnGateTool, gateTool, getSidekickTool, managerTools, resumeGateTool, runTools, sidekickStartTools, sidekickTool, stepTools, validateTool } from "./server/tools";
+import { deferGateTool, returnGateTool, gateTool, getProjectPlaybooksManagerTool, managerTools, resumeGateTool, runTools, projectManagerStartTools, projectManagerTool, stepTools, validateTool } from "./server/tools";
 
 let safetyNet = false;
 /** One bad call (a refused result, a failed timer) must not take every run's tools down: log it and keep serving. */
@@ -117,7 +117,7 @@ export default function contribute(server: PluginServerContext) {
   // Tools: report_step_result and read-only validate_playbooks for step agents; manager tools for agents whose workspace has
   // playbooks (or that already manage a run); validate_playbooks, list_runs, cancel_run, start_after_task and
   // restart_run and recover_manager for every other agent, so a human can stop, wrap up or restart a run from any chat.
-  const tools = { manager: managerTools(runtime), common: [getSidekickTool(), validateTool(runtime), ...runTools(runtime), resumeGateTool(runtime), deferGateTool(runtime), returnGateTool(runtime)], step: (managerless: boolean) => stepTools(runtime, managerless), sidekick: sidekickTool(runtime), sidekickStart: sidekickStartTools(runtime), gate: gateTool(runtime) };
+  const tools = { manager: managerTools(runtime), common: [getProjectPlaybooksManagerTool(), validateTool(runtime), ...runTools(runtime), resumeGateTool(runtime), deferGateTool(runtime), returnGateTool(runtime)], step: (managerless: boolean) => stepTools(runtime, managerless), projectManager: projectManagerTool(runtime), projectManagerStart: projectManagerStartTools(runtime), gate: gateTool(runtime) };
   server.before("agent.session_open", async ({ request }, context) => {
     if (request.purpose === "history") return;
     // Only the store is needed here. Do not wait for reconcile: its own sends (resume a step, wake a
@@ -128,8 +128,8 @@ export default function contribute(server: PluginServerContext) {
     // A run with no manager (manager.mode: none) also gives its step agents answer_gate, to put a human gate's question in their conversation.
     if (request.labels[STEP_LABEL]) return { ...request, tools: [...request.tools, ...tools.step(runtime.isManagerlessRun(request.labels["playbooks/run"]))] };
     if (request.labels[GATE_LABEL]) return { ...request, tools: [...request.tools, tools.gate] };
-    // The Sidekick sits on its project's root, which has playbooks: it gets the common tools and list_playbooks / start_playbook, never the rest of a manager's.
-    if (request.labels[SIDEKICK_LABEL]) return { ...request, tools: [...request.tools, ...tools.common, ...tools.sidekickStart, tools.sidekick] };
+    // The ProjectPlaybooksManager sits on its project's root, which has playbooks: it gets the common tools and list_playbooks / start_playbook, never the rest of a manager's.
+    if (request.labels[PROJECT_PLAYBOOKS_MANAGER_LABEL]) return { ...request, tools: [...request.tools, ...tools.common, ...tools.projectManagerStart, tools.projectManager] };
     const manages = runtime.runsOfManager(request.agentId).length > 0 || request.labels["playbooks/manager"] === "true";
     const extra = manages || runtime.hasReservation(request.workspaceId) || (await hasPlaybooks(request.cwd)) ? tools.manager : [];
     return { ...request, tools: [...request.tools, ...tools.common, ...extra] };
@@ -297,12 +297,12 @@ export default function contribute(server: PluginServerContext) {
   });
   handle(listProjectManagersRpc, async () => ({ managers: await runtime.projectManagerStatuses() }));
   handle(openProjectManagerRpc, ({ projectId }) => runtime.openProjectManager(projectId));
-  handle(listSidekicksRpc, async ({ workspaces }) => ({ projects: await runtime.sidekickProjects(workspaces) }));
-  handle(openSidekickRpc, ({ workspaceId }) => runtime.openSidekick(workspaceId));
-  handle(restartSidekickRpc, ({ workspaceId }) => runtime.restartSidekick(workspaceId));
-  handle(saveSidekickAttachmentRpc, async (input) => ({ path: await saveAttachment(input) }));
+  handle(listProjectPlaybooksManagersRpc, async ({ workspaces }) => ({ projects: await runtime.projectManagerProjects(workspaces) }));
+  handle(openProjectPlaybooksManagerRpc, ({ workspaceId }) => runtime.openProjectPlaybooksManager(workspaceId));
+  handle(restartProjectPlaybooksManagerRpc, ({ workspaceId }) => runtime.restartProjectPlaybooksManager(workspaceId));
+  handle(saveProjectPlaybooksManagerAttachmentRpc, async (input) => ({ path: await saveAttachment(input) }));
   handle(readRichImageRpc, async ({ path: file }) => readRichImage({ path: file }, richImageRoots(await runtime.workspaceDirectories(), homedir())));
-  handle(createSidekickFilesRpc, async ({ workspaceId }) => ({ files: await createSidekickStarter(await runtime.projectRootOf(workspaceId)) }));
+  handle(createProjectPlaybooksManagerFilesRpc, async ({ workspaceId }) => ({ files: await createProjectPlaybooksManagerStarter(await runtime.projectRootOf(workspaceId)) }));
   handle(pauseRunRpc, async ({ runId }) => ({ pausedAt: (await runtime.pauseRun(runId)).pausedAt }));
   handle(overrideQuotaRpc, async ({ provider, minutes }) => runtime.overrideQuota(provider, minutes));
   handle(resumeRunRpc, async ({ runId }) => ({ pausedAt: (await runtime.resumeRun(runId)).pausedAt }));

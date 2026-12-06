@@ -8,7 +8,7 @@ import type { OverviewStore } from "./overview-store";
 import { semanticColor, type SemanticTone } from "./semantic-colors";
 import type { Theme } from "./theme";
 import type { BadgeTone } from "../shared/workspace-badges";
-import { SIDEKICK_LABEL } from "../shared/project-manager";
+import { PROJECT_PLAYBOOKS_MANAGER_LABEL } from "../shared/project_manager";
 
 /** The Playbooks icon (the sidebar item's and the panel's). */
 const ICON = "Workflow";
@@ -123,7 +123,7 @@ function ProjectManagerBadgeItem(props: PluginWorkspaceRowBadgeItemProps & { sto
   const { t } = useTranslation(messages);
   const managers = useAgents({
     hosts: [props.host.id],
-    where: (agent) => agent.workspaceId === props.workspaceId && Boolean(agent.labels[SIDEKICK_LABEL]),
+    where: (agent) => agent.workspaceId === props.workspaceId && Boolean(agent.labels[PROJECT_PLAYBOOKS_MANAGER_LABEL]),
   });
   const visible = managers.length > 0;
   const hostItem = useHostItemBefore(props.workspaceId);
