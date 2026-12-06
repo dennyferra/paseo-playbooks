@@ -454,15 +454,14 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
     defineAgentTool({
       name: "list_playbooks",
       description:
-        'List the playbooks of this workspace and explain how a Playbook Manager runs them. Compact by default (id, valid, title, errors, input names, step ids); pass playbookId, or view "full", for inputs, steps, roles and wiring in detail.',
+        'List playbooks for this workspace, or from the verified origin default branch for a Project Playbooks Manager. Compact by default; pass playbookId or view "full" for inputs, steps, roles and wiring.',
       input: z.object({
         view: PlaybookViewSchema,
         playbookId: z.string().optional().describe("Only this playbook"),
       }),
       execute: ({ view, playbookId }, { agent }) =>
         guard(async () => {
-          const projectId = await runtime.projectIdOf(agent.workspaceId);
-          const loaded = await loadPlaybooks(agent.cwd, projectId ? { projectId } : {});
+          const loaded = await runtime.listPlaybooksForAgent(agent);
           const playbooks = describeEntries(loaded.entries, playbookId ? "full" : view, playbookId);
           return ok(`${MANAGER_PROTOCOL}\n\nPlaybooks:\n${JSON.stringify(playbooks, null, 2)}`, { playbooks });
         }),
@@ -470,7 +469,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
     defineAgentTool({
       name: "start_playbook",
       description:
-        "Create a run of a playbook with its own Playbook Manager: you do not manage it, you follow it through your event subscription and list_runs. Where it starts depends on the playbook. A playbook with `isolation: { mode: worktree }` starts IN YOUR WORKSPACE (or in workspaceId) in the run's private worktree, so several runs share the workspace and show in its Playbook panel; pass newWorkspace: true to force a new workspace instead. Any other playbook ALWAYS starts in a NEW workspace (a new branch off the current one, or off workspaceId's), never joining yours or an existing one; newWorkspace: false is refused for it. A Sidekick (no workspace of its own) always gets a new workspace, unless it passes workspaceId of an existing workspace for an isolated playbook. Returns the run id and the workspace. IDEMPOTENT: starting a playbook with the same inputs as a run that is still active (or still being created) in the project does NOT create a second run: the existing run is returned with reused: true (override: allow_duplicate: true; ended runs are never reused). Creating a workspace can take a minute or more (cold pod, setup script), longer than your tool timeout: if this call times out or fails with a timeout, the run is probably created anyway. Call list_runs (look for the playbook and inputs) BEFORE retrying; retrying the same call is safe (it returns the existing run), and passing a request_id of your choice makes the retry return the very same outcome. The only other exception: a Playbook Manager the plugin created for a run, which creates that run in its own reserved workspace by calling this with no workspace arguments.",
+        "Create a run of a playbook with its own Playbook Manager: you do not manage it, you follow it through your event subscription and list_runs. Where it starts depends on the playbook. A playbook with `isolation: { mode: worktree }` starts IN YOUR WORKSPACE (or in workspaceId) in the run's private worktree, so several runs share the workspace and show in its Playbook panel; pass newWorkspace: true to force a new workspace instead. Any other playbook ALWAYS starts in a NEW workspace (a new branch off the current one, or off workspaceId's), never joining yours or an existing one; newWorkspace: false is refused for it. A Project Playbooks Manager doing a normal launch omits workspaceId and newWorkspace. The plugin resolves the verified origin default branch and provisions the single run workspace. Creating a separate base workspace is unnecessary. Supply workspaceId only when intentionally using a specific existing checkout. Returns the run id and the workspace. IDEMPOTENT: starting a playbook with the same inputs as a run that is still active (or still being created) in the project does NOT create a second run: the existing run is returned with reused: true (override: allow_duplicate: true; ended runs are never reused). Creating a workspace can take a minute or more (cold pod, setup script), longer than your tool timeout: if this call times out or fails with a timeout, the run is probably created anyway. Call list_runs (look for the playbook and inputs) BEFORE retrying; retrying the same call is safe (it returns the existing run), and passing a request_id of your choice makes the retry return the very same outcome. The only other exception: a Playbook Manager the plugin created for a run, which creates that run in its own reserved workspace by calling this with no workspace arguments.",
       input: z.object({
         playbook: z.string().describe("Playbook id (its file name without .yaml)"),
         inputs: z.record(z.string(), VarValueSchema).default({}).describe("Playbook inputs by name"),
@@ -485,7 +484,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
         workspaceId: z
           .string()
           .optional()
-          .describe("A workspace of this project (list_workspaces) instead of yours: the run starts in it for an isolated playbook (unless newWorkspace: true), otherwise the NEW workspace is branched off it. Optional: a Sidekick may omit it (the new workspace branches off the project's root; an isolated run in an existing workspace needs it)"),
+          .describe("An existing workspace of this project to use as an explicit base (or to host an isolated run). A Project Playbooks Manager should omit this for a normal launch: the plugin verifies the project's origin default branch and creates one run workspace."),
         workspaceName: z
           .string()
           .max(200)
@@ -584,7 +583,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
               return ok(text, { ...started, reused: false });
             };
             if (!requestId) return launch();
-            const fingerprint = canonicalJson({ playbook, inputs, workspaceId: workspaceId ?? null, newWorkspace: requested ?? null, workspaceName: workspaceName ?? null, name: name ?? null });
+            const fingerprint = canonicalJson({ playbook, inputs, workspaceId: workspaceId ?? null, newWorkspace: requested ?? null, workspaceName: workspaceName ?? null, name: name ?? null, autoStart, priority, quotaExempt, forJob, replaces, replaceReason });
             const once = await runtime.startOnce(agent.id, requestId, fingerprint, launch);
             if (!once.reused) return once.result;
             const data = (once.result.structuredContent ?? {}) as Record<string, unknown>;
@@ -856,6 +855,15 @@ export function getSidekickTool(): AgentToolDefinition {
 /** Tools for every agent except step agents: find runs, cancel, archive and restart them, e.g. when the human asks in any chat. */
 export function runTools(runtime: Runtime): AgentToolDefinition[] {
   return [
+    defineAgentTool({
+      name: "recover_launch",
+      description: "Resume a failed standalone playbook launch on its original new worktree. Use only at the human's request after confirming the original launch stopped and the sandbox is ready. Supply the original run id, workspace, playbook and exact inputs. A verified project launch rechecks the original commit and request metadata before starting its manager. For older launches, verify the original inputs and playbook definition after a plugin reload. Requires an empty workspace or the single idle manager already assigned to this launch. If a matching run record already exists, returns its state.",
+      input: z.object({ runId: IdArg, workspaceId: z.string().min(1), playbook: z.string().min(1), inputs: z.record(z.string(), VarValueSchema) }),
+      execute: (input, { agent }) => guard(async () => {
+        const result = await runtime.recoverLaunch(agent.workspaceId, input);
+        return ok(JSON.stringify(result), result);
+      }),
+    }),
     defineAgentTool({
       name: "recover_manager",
       description: "Replace an idle quota-stuck manager of an active run without restarting any steps or changing gates, reports, outputs, jobs, pinned definition or scripts. Requires expectedManagerId (CAS) and a confirmed quota exit in the manager timeline. Uses the run's configured manager tier then providers.fallback, skipping exhausted/usage-blocked targets; model may select only an available configured target. Refuses paused runs and pending agent questions/permissions. Repeating the same completed recovery is idempotent. The old manager is never archived (its children must survive). Returns the exact model and thinking selected, or blocked when no fallback is available.",
