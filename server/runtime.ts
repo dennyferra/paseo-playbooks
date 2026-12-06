@@ -79,7 +79,7 @@ import { StaleSessions } from "./stale-sessions";
 import { fetchAllWorkspaces, WorkspaceLookup } from "./workspace-lookup";
 import type { RunStore } from "./store";
 import { holdsBlock, planAdmissions, slotHolders } from "../shared/slots";
-import { DEFAULT_MANAGER_RECOVERY, DEFAULT_RATE_LIMITS, readManagerRecoveryConfig, readQuotaLimitsLayer, resolveQuotaLimits, type ManagerRecoveryConfig, type QuotaLimitsLayer, type RateLimitsConfig } from "./config";
+import { DEFAULT_MANAGER_RECOVERY, DEFAULT_RATE_LIMITS, readManagerRecoveryConfig, readQuotaLimitsLayer, readRememberedInputs, rememberInput, resolveQuotaLimits, type ManagerRecoveryConfig, type QuotaLimitsLayer, type RateLimitsConfig } from "./config";
 import { buildQuotaLimitation } from "./quota-limitation";
 import type { QuotaBurnRate, QuotaLimitation } from "../shared/quota-limitation";
 import { LimitSwitches, withSwitches, type LimitSwitchKind } from "./limit-switches";
@@ -2008,6 +2008,8 @@ export class Runtime {
       this.creatingWorktrees.delete(runId);
     }
     if (reservation) this.dropReservation(workspace.id, reservation);
+    // The last value of every `remember: true` input, for the Start form's next picker. A failure here never fails the run.
+    await this.rememberUsedInputs(run).catch((error: unknown) => console.error("[playbooks] remembering inputs failed:", errorText(error)));
     if (worktree?.workspaceSnapshot === null) return run;
     if (run.definition?.warning) {
       await this.store.mutate(run.id, (current) => engine.noteEvent(current, "definition_fallback", null, current.definition?.warning ?? "", nowIso()));
@@ -2015,6 +2017,18 @@ export class Runtime {
     }
     await this.admitQueued(run.id);
     return this.store.get(run.id)!;
+  }
+
+  /** Records the last value of every `remember: true` input of the run's playbook (the Start form shows it next time). */
+  private async rememberUsedInputs(run: Run): Promise<void> {
+    if (!run.projectId) return;
+    const remembered = await readRememberedInputs(run.projectId);
+    for (const [name, def] of Object.entries(run.playbook.inputs)) {
+      if (!def.remember) continue;
+      const value = run.inputs[name];
+      if (typeof value !== "string" || value === "" || remembered[run.playbook.id]?.[name] === value) continue;
+      await rememberInput(run.projectId, run.playbook.id, name, value);
+    }
   }
 
   // ---------------------------------------------------------------- isolated runs (isolation: worktree)

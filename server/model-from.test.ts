@@ -123,4 +123,13 @@ describe("role.model_from", () => {
     const { entry } = await load(playbook({ inputDef: "seat: { type: number }" }));
     expect(entry.errors).toContainEqual(expect.stringMatching(/role\.model_from "seat" must be a string or enum input/));
   });
+  it("loads `remember` on a string or enum input", async () => {
+    const { entry } = await load(playbook({ inputDef: `seat: { type: enum, values: [claude/claude-haiku-5-5, codex/gpt-5.5], remember: true }` }));
+    expect(entry.errors).toEqual([]);
+    expect(entry.playbook!.inputs.seat).toMatchObject({ type: "enum", remember: true });
+  });
+  it("refuses `remember` on a non-string input", async () => {
+    const { entry } = await load(playbook({ inputDef: "seat: { type: number, remember: true }" }));
+    expect(entry.errors).toContainEqual(expect.stringMatching(/`remember` only applies to string and enum inputs/));
+  });
 });

@@ -94,6 +94,36 @@ export async function setProjectProfile(projectId: string, profile: string, acti
   invalidateDisplayCache(); // the playbook list and the ProjectPlaybooksManager depend on the profile setting
   return next;
 }
+/**
+ * The last value used for each `remember: true` input:
+ * `remembered.projects.<project>.<playbook>.<input>` of the user config.
+ */
+export async function readRememberedInputs(projectId: string, file: string = userConfigFile()): Promise<Record<string, Record<string, string>>> {
+  const projects = asRecord(asRecord((await readConfig(file)).remembered).projects);
+  const result: Record<string, Record<string, string>> = {};
+  for (const [playbook, saved] of Object.entries(asRecord(projects[projectId]))) {
+    const values: Record<string, string> = {};
+    for (const [input, value] of Object.entries(asRecord(saved))) if (typeof value === "string" && value !== "") values[input] = value;
+    if (Object.keys(values).length > 0) result[playbook] = values;
+  }
+  return result;
+}
+/** Records the last value used for a `remember: true` input. An empty value changes nothing. */
+export async function rememberInput(projectId: string, playbookId: string, input: string, value: string, file: string = userConfigFile()): Promise<void> {
+  if (value === "") return;
+  const config = { ...(await readConfig(file)) };
+  const remembered = asRecord(config.remembered);
+  const projects = asRecord(remembered.projects);
+  const project = asRecord(projects[projectId]);
+  const playbook = asRecord(project[playbookId]);
+  if (playbook[input] === value) return;
+  config.remembered = { ...remembered, projects: { ...projects, [projectId]: { ...project, [playbookId]: { ...playbook, [input]: value } } } };
+  await mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  await writeFile(tmp, stringifyYaml(config), "utf8");
+  await rename(tmp, file);
+  configCache.delete(file);
+}
 
 /** `event_core` of the user config (ADR 2026-11-12-event-core): the event log and its parity check. */
 export interface EventCoreConfig {

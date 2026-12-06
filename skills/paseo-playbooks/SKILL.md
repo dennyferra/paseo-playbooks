@@ -1072,6 +1072,8 @@ after:
 
 Types: `string`, `number`, `boolean`, `enum` (with `values: [...]`), `list` (a JSON array of strings, numbers,
 booleans or flat objects; see "List values" for fan-out); each may have `required`, `default`, `description`.
+A string or enum input may also have `remember: true`: the Start form shows the last value used for it (per
+project and playbook) instead of the default.
 
 Two namespaces: in a step's `inputs:` map, sources are `{{ playbook.inputs.x }}` and
 `{{ steps.<id>.outputs.y }}`; in a `prompt`, you only read the step's own inputs as

@@ -21,7 +21,7 @@ function initialValues(playbook: Playbook): Record<string, string | boolean> {
   return Object.fromEntries(
     Object.entries(playbook.inputs).map(([name, def]) => [
       name,
-      def.type === "boolean" ? def.default === true : def.default !== undefined ? String(def.default) : def.type === "enum" ? def.values?.[0] ?? "" : "",
+      def.type === "boolean" ? def.default === true : (def.remembered ?? (def.default !== undefined ? String(def.default) : def.type === "enum" ? def.values?.[0] ?? "" : "")),
     ]),
   );
 }

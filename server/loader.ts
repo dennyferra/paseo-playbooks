@@ -56,6 +56,8 @@ const RawVarDefSchema = z.object({
     required: z.boolean().optional(),
     default: VarValueSchema.optional(),
     description: z.string().optional(),
+    /** A string or enum input: the Start form shows the last value used. */
+    remember: z.boolean().optional(),
   });
 
 const RawOutputSchema = RawVarDefSchema.extend({ value: z.string().optional() });
@@ -1128,12 +1130,14 @@ function toVarDef(raw: z.infer<typeof RawVarDefSchema> | null): VarDef {
   if (raw?.required !== undefined) def.required = raw.required;
   if (raw?.default !== undefined) def.default = raw.default;
   if (raw?.description) def.description = raw.description;
+  if (raw?.remember !== undefined) def.remember = raw.remember;
   return def;
 }
 
 function checkVarDef(where: string, def: VarDef, errors: string[]): void {
   if (def.type === "enum" && (def.values ?? []).length === 0) errors.push(`${where}: enum needs \`values\``);
   if (def.type !== "enum" && def.values) errors.push(`${where}: \`values\` only applies to enum`);
+  if (def.remember && def.type !== "string" && def.type !== "enum") errors.push(`${where}: \`remember\` only applies to string and enum inputs`);
 }
 
 // ------------------------------------------------------------------ roles and defaults

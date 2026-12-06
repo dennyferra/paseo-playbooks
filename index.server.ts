@@ -57,7 +57,7 @@ import {
 } from "./shared/contracts";
 import { summarizeRun } from "./shared/types";
 import { leanRun, stepDetail } from "./shared/lean";
-import { readEventCoreConfig, setProjectProfile } from "./server/config";
+import { readEventCoreConfig, readRememberedInputs, setProjectProfile } from "./server/config";
 import { hasPlaybooks, loadPlaybooksForDisplay, projectProfilesForDisplay } from "./server/loader";
 import { invalidateDisplayCache } from "./server/display-cache";
 import { GATE_LABEL, Runtime, STEP_LABEL, UserError } from "./server/runtime";
@@ -183,9 +183,23 @@ export default function contribute(server: PluginServerContext) {
     const workspace = workspaceId ? await runtime.peekWorkspace(workspaceId) : project ? await runtime.projectCheckout(project) : null;
     if (!workspace) throw new UserError(workspaceId ? "workspace not found" : "project not found");
     const loaded = await loadPlaybooksForDisplay(workspace.workspaceDirectory ?? workspace.projectRootPath, { projectId: workspace.projectId });
+    // The Start form shows the last value used for a `remember: true` input (an enum value must still be offered).
+    const remembered = workspace.projectId ? await readRememberedInputs(workspace.projectId) : {};
+    const entries = loaded.entries.map((entry) => {
+      const saved = entry.playbook ? remembered[entry.playbook.id] : undefined;
+      if (!entry.playbook || !saved) return entry;
+      const inputs = Object.fromEntries(
+        Object.entries(entry.playbook.inputs).map(([name, def]) => {
+          const value = saved[name];
+          const usable = value !== undefined && (def.type !== "enum" || (def.values ?? []).includes(value));
+          return [name, def.remember && usable ? { ...def, remembered: value } : def];
+        }),
+      );
+      return { ...entry, playbook: { ...entry.playbook, inputs } };
+    });
     // The profiles on offer come from the project's main checkout, the same for every workspace of the project.
     const offered = await projectProfilesForDisplay(workspace.projectRootPath, workspace.projectId);
-    return { ...loaded, projectId: workspace.projectId, profiles: offered.profiles, diagnostics: [...offered.diagnostics, ...loaded.diagnostics.filter((note) => !offered.diagnostics.includes(note))] };
+    return { ...loaded, entries, projectId: workspace.projectId, profiles: offered.profiles, diagnostics: [...offered.diagnostics, ...loaded.diagnostics.filter((note) => !offered.diagnostics.includes(note))] };
   });
   handle(setProfileRpc, async ({ projectId, profile, active }) => ({ active: await setProjectProfile(projectId, profile, active) }));
   handle(listProjectProfilesRpc, async ({ workspaces }) => {

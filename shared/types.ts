@@ -19,6 +19,10 @@ export const VarDefSchema = z.object({
   required: z.boolean().optional(),
   default: VarValueSchema.optional(),
   description: z.string().optional(),
+  /** An input: remember the last value used and show it as the Start form's initial value (string and enum inputs). */
+  remember: z.boolean().optional(),
+  /** Filled by the server in the playbook list (never written in YAML): the remembered value of a `remember` input. */
+  remembered: z.string().optional(),
 });
 export type VarDef = z.infer<typeof VarDefSchema>;
 
