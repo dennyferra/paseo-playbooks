@@ -7955,13 +7955,30 @@ export class Runtime {
       if (reservations.some((entry) => entry !== reserved) || (reserved && (!reserved.created || reserved.parent || reserved.playbook.id !== input.playbook))) {
         throw new UserError("the workspace has an incompatible launch reservation");
       }
-      const playbook = reserved?.playbook ?? lookup((await loadPlaybooks(workspace.workspaceDirectory, { projectId: workspace.projectId })).entries, input.playbook)?.playbook;
+      const savedLaunch = workspace.metadata?.["playbooks.launch"];
+      const verified = savedLaunch && typeof savedLaunch === "object" && !Array.isArray(savedLaunch) ? savedLaunch : null;
+      const readinessSha = reserved?.verifiedLaunch?.sha ?? verified?.sha;
+      if (readinessSha !== undefined && (typeof readinessSha !== "string" || !/^[a-f0-9]{40,64}$/.test(readinessSha))) {
+        throw new UserError("the reserved checkout commit is invalid");
+      }
+      let playbook = reserved?.playbook;
+      if (!playbook) {
+        const options = { projectId: workspace.projectId };
+        if (readinessSha && !isGlobalPlaybook(input.playbook)) {
+          const source = await readAtRef(workspace.workspaceDirectory, readinessSha, options);
+          if ("error" in source) throw new UserError(source.error);
+          playbook = lookup(source.loaded.entries, input.playbook)?.playbook ?? undefined;
+        } else {
+          playbook = lookup((await loadPlaybooks(workspace.workspaceDirectory, options)).entries, input.playbook)?.playbook ?? undefined;
+        }
+      }
       if (!playbook || playbook.id !== input.playbook || playbook.singleton || playbook.managerMode === "none") throw new UserError("recovery requires the exact id of a valid playbook with a manager and its own workspace");
       const resolved = engine.resolveRunInputs(playbook, input.inputs);
       if (!resolved.ok) throw new UserError(resolved.errors.join("; "));
       if (reserved && canonicalJson(resolved.inputs) !== canonicalJson(reserved.inputs)) throw new UserError("inputs do not match the original launch");
       const key = this.inFlightKey(workspace.projectId, playbook.id, resolved.inputs);
       const fingerprint = createHash("sha256").update(key).digest("hex");
+      if (verified && (verified.runId !== runId || verified.fingerprint !== fingerprint)) throw new UserError("the workspace launch metadata does not match the requested run and inputs");
       if (this.store.list().some((run) => run.workspaceId === workspaceId || run.id === runId)) throw new UserError("a run already exists for this workspace or run id");
       if (this.startsInFlight.has(key) || [...this.startsInFlight.values()].some((start) => start.runId === runId)) throw new UserError("a matching launch is still in progress");
       if ([...this.reservations.values()].some((entries) => entries.some((entry) =>
@@ -7973,6 +7990,7 @@ export class Runtime {
       const entry = { runId };
       this.startsInFlight.set(key, entry);
       try {
+        if (typeof readinessSha === "string") await this.awaitVerifiedWorkspace(workspaceId, readinessSha);
         let cursor: string | undefined;
         let retainedManagerId: string | undefined;
         do {
@@ -7994,14 +8012,22 @@ export class Runtime {
           cursor = listed.pageInfo.nextCursor ?? undefined;
         } while (cursor);
         if (this.store.list().some((run) => run.workspaceId === workspaceId || run.id === runId)) throw new UserError("a run appeared during recovery");
-        if (!reserved) this.addReservation(workspaceId, { runId, projectId: workspace.projectId, branch, playbook, inputs: resolved.inputs, created: true });
+        this.checkConcurrency(playbook, workspace.projectId);
+        if (!reserved) this.addReservation(workspaceId, {
+          runId, projectId: workspace.projectId, branch, playbook, inputs: resolved.inputs, created: true,
+          ...(typeof verified?.priority === "number" ? { priority: verified.priority } : {}),
+          ...(verified?.quotaExempt === true ? { quotaExempt: true } : {}),
+        });
         const managerId = retainedManagerId ?? (await this.createReplacementManager(workspaceId, playbook, { runId, fingerprint })).id;
         try {
-          await this.startPlaybook({ id: managerId, workspaceId, cwd: workspace.workspaceDirectory }, playbook.id, resolved.inputs, { playbook, recoveredLaunchId: runId });
+          await this.startPlaybook({ id: managerId, workspaceId, cwd: workspace.workspaceDirectory }, playbook.id, resolved.inputs, typeof readinessSha === "string"
+            ? { playbook, verifiedLaunchId: runId, hold: (reserved?.verifiedLaunch?.autoStart ?? verified?.autoStart) === false }
+            : { playbook, recoveredLaunchId: runId });
         } catch (error) {
           throw new UserError(`recovery retained manager ${managerId} in workspace ${workspaceId}; inspect it and run ${runId} before retrying: ${errorText(error)}`);
         }
-        await this.handOff(managerId, runId, true, false);
+        if (typeof readinessSha === "string") await this.deliver(runId);
+        else await this.handOff(managerId, runId, true, false);
         return { runId, workspaceId, managerAgentId: managerId, status: this.store.get(runId)!.status, reused: false };
       } finally {
         if (this.startsInFlight.get(key) === entry) this.startsInFlight.delete(key);
@@ -8071,8 +8097,8 @@ export class Runtime {
     const { metadata } = workspaceMetadata(playbook);
     const created = await this.createWorkspace({
       title: workspaceTitle(playbook.title, inputs, workspaceName, playbook.workspace.title),
-      ...(child?.background ? { background: true } : {}),
-      ...(verified ? { metadata: { ...metadata, "playbooks.launch": { runId, fingerprint: createHash("sha256").update(this.inFlightKey(projectId, playbook.id, inputs)).digest("hex") } } } : workspaceMetadata(playbook)),
+      ...(verified ? { background: false } : child?.background ? { background: true } : {}),
+      ...(verified ? { metadata: { ...metadata, "playbooks.launch": { runId, ...verified, ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt } : {}), fingerprint: createHash("sha256").update(this.inFlightKey(projectId, playbook.id, inputs)).digest("hex") } } } : workspaceMetadata(playbook)),
       source: { kind: "worktree", cwd: workspaceDir, action: "branch-off", branchName: branch, ...(base ? { refName: base } : {}) },
     });
     const reservation: Reservation = { runId, projectId, branch, playbook, inputs, created: true, ...(child ? { parent: child.parent } : {}), ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt: true } : {}), ...(verified ? { verifiedLaunch: { ...verified, phase: "preflight" } } : {}) };

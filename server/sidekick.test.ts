@@ -9,7 +9,7 @@ import { Runtime } from "./runtime";
 import { SIDEKICK_LABEL, SIDEKICK_PASEO_TOOLS, SIDEKICK_PLUGIN_TOOLS, sidekickPrompt } from "./sidekick";
 import { createSidekickStarter } from "./starter";
 import { RunStore } from "./store";
-import { sidekickStartTools } from "./tools";
+import { runTools, sidekickStartTools } from "./tools";
 
 const temps: string[] = [];
 const runtimes: Runtime[] = [];
@@ -258,7 +258,7 @@ function fakePaseo(roots: Record<string, string>) {
   const paseo = {
     projects: { list: async () => ({ projects: Object.entries(roots).map(([projectId, projectRootPath]) => ({ projectId, projectRootPath, projectDisplayName: projectId.toUpperCase() })) }) },
     providers: { listUsage: async () => usageData, listAvailable: async () => ({ providers: [{ provider: "codex", available: true }] }), listModels: async () => ({ models: [{ id: "test-model" }] }) },
-    agents: { ref, list: async () => ({ entries: Object.keys(labels).map((id) => ({ agent: { id, labels: labels[id], archivedAt: archivedAt[id], createdAt: `2026-01-01T00:00:${String(id.replace(/\D/g, "") || 0).padStart(2, "0")}Z` } })) }) },
+    agents: { ref, list: async () => ({ pageInfo: { nextCursor: null }, entries: Object.keys(labels).map((id) => ({ agent: { id, labels: labels[id], archivedAt: archivedAt[id], createdAt: `2026-01-01T00:00:${String(id.replace(/\D/g, "") || 0).padStart(2, "0")}Z` } })) }) },
     workspaces: {
       ref: (id: string) => workspace(id),
       create: async (options: Record<string, any>) => {
@@ -305,7 +305,7 @@ describe("a project's Sidekick", () => {
     git("remote", "add", "origin", remote);
     git("reset", "--hard", old);
     const manager = await runtime.openProjectManager("shop");
-    const terminal = { cleanup: 0, calls: 0, mismatch: false, failManager: false, hold: Promise.resolve() };
+    const terminal = { cleanup: 0, calls: 0, mismatch: false, failManager: false, failProvision: false, hold: Promise.resolve() };
     const ref = paseo.workspaces.ref;
     const create = paseo.workspaces.create;
     let target: ReturnType<typeof ref> | undefined;
@@ -334,10 +334,11 @@ describe("a project's Sidekick", () => {
           create: async ({ args }: { args: string[] }) => {
             terminal.calls++;
             await terminal.hold;
+            if (terminal.failProvision) throw new Error("sandbox provisioning timed out");
             const marker = args.at(-1)!;
-            const verified = git("rev-parse", options.source.branchName) === args.at(-2);
+            const lines = execFileSync("sh", args, { cwd: checkout, input: "\n", encoding: "utf8" }).split("\n");
             return {
-              capture: async () => ({ lines: [verified && !terminal.mismatch ? marker : `${marker}-mismatch`] }),
+              capture: async () => ({ lines: terminal.mismatch ? [`${marker}-mismatch`] : lines }),
               kill: async () => { terminal.cleanup++; },
             };
           },
@@ -351,7 +352,10 @@ describe("a project's Sidekick", () => {
     const call = (request_id?: string, service = runtime) => sidekickStartTools(service).find(({ name }) => name === "start_playbook")!.execute({ playbook: "verified", inputs: { issue: "T-1" }, autoStart: true, request_id }, {
       agent: { id: manager.agentId, workspaceId: manager.workspaceId, cwd: root },
     } as never);
-    return { ...fixture, call, terminal, sha, git, targetId };
+    const recover = (service: Runtime, runId: string) => runTools(service).find(({ name }) => name === "recover_launch")!.execute({
+      runId, workspaceId: targetId, playbook: "verified", inputs: { issue: "T-1" },
+    }, { agent: { id: manager.agentId, workspaceId: manager.workspaceId, cwd: root } } as never);
+    return { ...fixture, call, recover, terminal, sha, git, targetId };
   }
 
   it("starts from the fetched origin commit and creates only one workspace and manager during a cold launch", async () => {
@@ -363,7 +367,7 @@ describe("a project's Sidekick", () => {
       await vi.waitFor(() => expect(terminal.calls).toBe(1));
       expect(created.workspaces).toHaveLength(2); // The existing PPM conversation and the run.
       expect(created.agents).toHaveLength(1);
-      expect(created.workspaces[1]).toMatchObject({ source: { refName: sha } });
+      expect(created.workspaces[1]).toMatchObject({ background: false, source: { refName: sha } });
       expect(git("rev-parse", "HEAD")).not.toBe(sha);
       await expect(call()).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace", reused: true } });
     } finally {
@@ -392,6 +396,27 @@ describe("a project's Sidekick", () => {
     expect(terminal.cleanup).toBe(2);
   });
 
+  it("recovers the exact retained workspace after a cold timeout and plugin reload", async () => {
+    const { call, recover, created, terminal, store, paseo } = await verifiedLaunchFixture();
+    terminal.failProvision = true;
+    await expect(call("cold-launch")).resolves.toMatchObject({ isError: true, text: expect.stringContaining("sandbox provisioning timed out") });
+    expect(created.workspaces).toHaveLength(2);
+    expect(created.agents).toHaveLength(1);
+    const launch = (created.workspaces[1]!.metadata as Record<string, { runId: string }>)["playbooks.launch"]!;
+    const reloaded = new Runtime(store);
+    runtimes.push(reloaded);
+    await reloaded.attach(paseo as never);
+    await expect(call("cold-launch", reloaded)).resolves.toMatchObject({ isError: true, text: expect.stringContaining(launch.runId) });
+    await expect(recover(reloaded, launch.runId)).resolves.toMatchObject({ isError: true, text: expect.stringContaining("sandbox provisioning timed out") });
+    expect(created.agents).toHaveLength(1);
+    terminal.failProvision = false;
+    await expect(recover(reloaded, launch.runId)).resolves.toMatchObject({ structuredContent: { runId: launch.runId, workspaceId: "verified-workspace", managerAgentId: "agent-2", reused: false } });
+    await expect(recover(reloaded, launch.runId)).resolves.toMatchObject({ structuredContent: { runId: launch.runId, managerAgentId: "agent-2", reused: true } });
+    expect(created.workspaces).toHaveLength(2);
+    expect(created.agents).toHaveLength(2);
+    expect(store.get(launch.runId)).toMatchObject({ workspaceId: "verified-workspace", managerAgentId: "agent-2" });
+  });
+
   it("does not start a manager or worktree when the origin ref cannot be verified", async () => {
     const { call, created, git } = await verifiedLaunchFixture();
     git("remote", "set-url", "origin", "/nonexistent-playbooks-test-origin");
@@ -401,7 +426,7 @@ describe("a project's Sidekick", () => {
   });
 
   it("keeps the original workspace across reload and refuses a second manager after an uncertain creation", async () => {
-    const { call, created, terminal, store, paseo } = await verifiedLaunchFixture();
+    const { call, recover, created, terminal, store, paseo, targetId } = await verifiedLaunchFixture();
     terminal.failManager = true;
     await expect(call()).resolves.toMatchObject({ isError: true, text: expect.stringMatching(/kept workspace verified-workspace.*manager response lost/) });
     await expect(call()).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace", reused: true } });
@@ -412,6 +437,17 @@ describe("a project's Sidekick", () => {
     expect(created.workspaces).toHaveLength(2);
     expect(created.agents).toHaveLength(2);
     expect(terminal.calls).toBe(1);
+    const launch = (created.workspaces[1]!.metadata as Record<string, { runId: string }>)["playbooks.launch"]!;
+    const list = paseo.agents.list;
+    paseo.agents.list = async () => {
+      const result = await list();
+      return { ...result, entries: result.entries.map((entry) => entry.agent.id === "agent-2"
+        ? { agent: { ...entry.agent, workspaceId: targetId, status: "idle" } }
+        : entry) };
+    };
+    await expect(recover(reloaded, launch.runId)).resolves.toMatchObject({ structuredContent: { runId: launch.runId, workspaceId: targetId, managerAgentId: "agent-2" } });
+    expect(created.agents).toHaveLength(2);
+    expect(created.workspaces).toHaveLength(2);
   });
 
   it("keeps a failed kickoff queued on the saved run and wakes only its original manager", async () => {
