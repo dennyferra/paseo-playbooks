@@ -4960,8 +4960,15 @@ export class Runtime {
   private async startStepNow(managerId: string, run: Run, step: Step, brief: string, model?: ModelChoice, fallback?: PaceFallback): Promise<{ agentId: string; attempt: number; target: string; skipped?: string[] }> {
     const stepId = step.id;
     const role = run.playbook.roles[step.role!]!;
-    // The manager's model, else the one restart_run left for this step, else the role's chain.
-    const chosen = model ?? run.steps[stepId]!.nextModel ?? undefined;
+    // The manager's model, else the one restart_run left for this step, else the one a step input
+    // selects (`role.model_from`), else the role's chain.
+    const selected = step.modelFrom !== undefined ? engine.stepInputs(run, step)[step.modelFrom]?.value : undefined;
+    let fromInput: ModelChoice | undefined;
+    if (selected !== undefined && selected !== null && String(selected).trim() !== "") {
+      if (typeof selected !== "string") throw new UserError(`step "${stepId}": model_from input "${step.modelFrom}" is not a string; a provider/model is expected`);
+      fromInput = { target: selected.trim() };
+    }
+    const chosen = model ?? run.steps[stepId]!.nextModel ?? fromInput;
     const skips: string[] = [];
     const tools = isManagerless(run) ? MANAGERLESS_STEP_TOOL_NAMES : STEP_TOOL_NAMES;
     const config = fallback
@@ -5050,7 +5057,7 @@ export class Runtime {
   async checkModel(choice: ModelChoice): Promise<ModelChoice> {
     const [provider, model] = splitTarget(choice.target.trim());
     if (!provider || !model) throw new UserError(`model "${choice.target}": expected provider/model, such as claude/claude-opus-5-5 (see list_providers and list_models)`);
-    let listed: Array<{ id: string; aliases?: string[]; thinkingOptions?: Array<{ id: string }> }> = [];
+    let listed: Array<{ id: string; modelId?: string; aliases?: string[]; thinkingOptions?: Array<{ id: string }> }> = [];
     let problem: string | null = null;
     try {
       const result = (await this.api().providers.listModels(provider as never)) as { models?: typeof listed; error?: string | null };
@@ -5060,7 +5067,7 @@ export class Runtime {
       problem = errorText(error);
     }
     if (listed.length === 0) throw new UserError(`model "${choice.target}": provider "${provider}" lists no models${problem ? ` (${problem})` : ""}; see list_providers`);
-    const found = listed.find((entry) => entry.id === model || entry.aliases?.includes(model));
+    const found = listed.find((entry) => entry.id === model || entry.modelId === model || entry.id === `${provider}/${model}` || entry.aliases?.includes(model));
     if (!found) throw new UserError(`model "${choice.target}": "${provider}" has no model "${model}". It has: ${listed.map((entry) => entry.id).join(", ")}`);
     if (choice.thinking && found.thinkingOptions && !found.thinkingOptions.some((option) => option.id === choice.thinking)) {
       throw new UserError(`thinking "${choice.thinking}": ${provider}/${found.id} offers ${found.thinkingOptions.map((option) => option.id).join(", ")}`);

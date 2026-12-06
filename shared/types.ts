@@ -426,6 +426,8 @@ export const StepSchema = z.object({
   autoComplete: z.array(z.string()).optional(),
   /** Resolved agent settings (step > role > playbook > defaults). Provider/model may stay unset. */
   agent: AgentSettingsSchema,
+  /** Agent steps: a step input holding a `provider/model` to run the attempt on (empty or unset = the resolved agent's chain). */
+  modelFrom: z.string().optional(),
   on: z.record(z.string(), TransitionSchema),
   /** Gate steps: the choices offered, in order (empty = the default Approve / Reject). */
   choices: z.array(GateChoiceSchema).default([]),

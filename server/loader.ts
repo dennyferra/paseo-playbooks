@@ -175,6 +175,8 @@ const RawRoleStepSchema = z
     /** Archive the step's agents once it completes or its flow ends, and each attempt's once the next starts. Default true. */
     archive_agents: z.boolean().optional(),
     agent: RawAgentSchema.optional(),
+    /** Agent steps: a step input holding a `provider/model` to run the attempt on (empty = the resolved agent). */
+    model_from: z.string().min(1).optional(),
     pacing: RawPacingSchema.optional(),
     /** How the step's reported outcome is applied. */
     completion: z
@@ -2594,6 +2596,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (roleStep) {
       step.role = roleStep.name;
       if (roleStep.pacing) step.paceOnHold = roleStep.pacing.on_hold;
+      if (roleStep.model_from) step.modelFrom = roleStep.model_from;
     }
     if (autoOutcomes) step.autoComplete = [...new Set(autoOutcomes)];
     if (gateStep) step.gate = gateStep.question;
@@ -2684,6 +2687,11 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
       if (sub) wireBlock(step, raw, sub, steps, ancestors, inputs, err, after);
       else if (target) wireBlock(step, raw, target, steps, ancestors, inputs, err, after);
       else wireStep(step, raw, steps, ancestors, inputs, err, new Set(), undefined, after);
+      if (step.modelFrom !== undefined) {
+        const wired = step.inputs[step.modelFrom];
+        if (!wired) err(`step "${step.id}": role.model_from "${step.modelFrom}": declare it under the step's \`inputs\``);
+        else if (wired.type !== undefined && wired.type !== "string" && wired.type !== "enum") err(`step "${step.id}": role.model_from "${step.modelFrom}" must be a string or enum input (a provider/model), not ${wired.type}`);
+      }
       if (step.fanout) checkFanoutRefs(step, err);
     }
   }
