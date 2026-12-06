@@ -91,7 +91,7 @@ export async function setProjectProfile(projectId: string, profile: string, acti
   await writeFile(tmp, stringifyYaml(config), "utf8");
   await rename(tmp, file);
   configCache.delete(file);
-  invalidateDisplayCache(); // the playbook list and the Sidekick depend on the profile setting
+  invalidateDisplayCache(); // the playbook list and the ProjectPlaybooksManager depend on the profile setting
   return next;
 }
 

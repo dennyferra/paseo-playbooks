@@ -50,7 +50,7 @@ import { createWorktree, diskUsedFraction, dirtyPaths, purgeScratch, linkedSubmo
 import { chooseDefinition, definitionMismatch, isAdoptable, readAtRef, resolveForNewRun, shortReason, workspaceWarning } from "./fresh";
 import { runWorktreeTeardown } from "./teardown";
 import { invalidateDisplayCache } from "./display-cache";
-import { DEFAULT_SIDEKICK_WATCH, gatesOnBehalfSetting, wardenPrSetting, loadPlaybooks, loadPlaybooksForDisplay, loadSidekick, loadSidekickForDisplay, type SidekickConfig, type SidekickProviders } from "./loader";
+import { DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH, gatesOnBehalfSetting, wardenPrSetting, loadPlaybooks, loadPlaybooksForDisplay, loadProjectPlaybooksManager, loadProjectPlaybooksManagerForDisplay, type ProjectPlaybooksManagerConfig, type ProjectPlaybooksManagerProviders } from "./loader";
 import { findEntry, isGlobalPlaybook } from "../shared/repos";
 
 /** The entry a stored or typed playbook id means: bare ids resolve to the one namespaced entry (and the reverse); ambiguity or absence gives undefined. */
@@ -58,8 +58,8 @@ function lookup(entries: Parameters<typeof findEntry>[0], ref: string) {
   const found = findEntry(entries, ref);
   return "entry" in found ? found.entry : undefined;
 }
-import { DEFAULT_SUBAGENT_ARCHIVE_AFTER_MS, subagentWorkspaceRefusal, SubagentArchiveStore } from "./sidekick-archive";
-import { DEFAULT_SIDEKICK_SUBAGENT, SIDEKICK_LABEL, SIDEKICK_PROJECT_LABEL, sidekickGateSweep, sidekickCompactCommand, sidekickCompactedNote, sidekickLimits, sidekickKickoff, SIDEKICK_PASEO_TOOLS, SIDEKICK_PLUGIN_TOOLS, SidekickRegistry, sidekickPrompt, SIDEKICK_TITLE } from "./sidekick";
+import { DEFAULT_SUBAGENT_ARCHIVE_AFTER_MS, subagentWorkspaceRefusal, SubagentArchiveStore } from "./project_manager-archive";
+import { DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT, PROJECT_PLAYBOOKS_MANAGER_LABEL, PROJECT_PLAYBOOKS_MANAGER_PROJECT_LABEL, projectManagerGateSweep, projectManagerCompactCommand, projectManagerCompactedNote, projectManagerLimits, projectManagerKickoff, PROJECT_PLAYBOOKS_MANAGER_PASEO_TOOLS, PROJECT_PLAYBOOKS_MANAGER_PLUGIN_TOOLS, ProjectPlaybooksManagerRegistry, projectManagerPrompt, PROJECT_PLAYBOOKS_MANAGER_TITLE } from "./project_manager";
 import { BusError, EventBus, globToRegExp, type BusEvent, type Notifier, type Subscription } from "./bus";
 import { blockedOnGate, MANAGER_WATCH_CHECK_MS, nudgeDue, SCAN_STALE_MS, STUCK_AFTER_NUDGES } from "./manager-watch";
 import type { WardenPrConfig } from "../shared/types";
@@ -188,7 +188,7 @@ function inheritTarget(base: AgentTarget, provider: string, model: string): Agen
   return { provider, model, ...(same && base.mode ? { mode: base.mode } : {}), ...(same && base.thinking ? { thinking: base.thinking } : {}) };
 }
 
-/** Provider, model and mode of `sidekick.subagents`: the archive options are not agent settings. */
+/** Provider, model and mode of `project_manager.subagents`: the archive options are not agent settings. */
 function pickAgentSettings(subagents: { provider?: string; model?: string; mode?: string; thinking?: string } | undefined) {
   return { ...(subagents?.provider ? { provider: subagents.provider } : {}), ...(subagents?.model ? { model: subagents.model } : {}), ...(subagents?.mode ? { mode: subagents.mode } : {}), ...(subagents?.thinking ? { thinking: subagents.thinking } : {}) };
 }
@@ -579,22 +579,22 @@ export class Runtime {
 
   private readonly usageLedger: UsageLedger;
   private readonly usageLog: UsageLogWriter;
-  private readonly sidekickRegistry: SidekickRegistry;
-  /** Sidekick agents that asked for a compaction (`sidekick_handoff` with `restart`) once their turn ends; those being compacted now (a `/compact` is running); finish notices held for a busy Sidekick. */
-  private readonly sidekickCompactNext = new Set<string>();
-  private readonly sidekickCompacting = new Set<string>();
-  /** The context size a Sidekick was left at by its last compaction when that was still above the threshold: it is not compacted again until it grows well past that. */
-  private readonly sidekickCompactedAt = new Map<string, number>();
-  /** Per project: the chain of Sidekick creations, restarts and replacements, so two of them never overlap (at most one live Sidekick per project). */
-  private readonly sidekickChains = new Map<string, Promise<unknown>>();
-  /** Gates (runId:gateId) already put to each Sidekick by an end-of-turn sweep, so a gate left for the human is not repeated every turn. */
-  private readonly sidekickSwept = new Map<string, Set<string>>();
-  private readonly sidekickHeld = new Map<string, string[]>();
-  /** The subagents behind the finish notices held for each Sidekick: their workspace archive starts once the notice is delivered. */
-  private readonly sidekickHeldAgents = new Map<string, string[]>();
+  private readonly projectManagerRegistry: ProjectPlaybooksManagerRegistry;
+  /** ProjectPlaybooksManager agents that asked for a compaction (`save_decision_ledger` with `restart`) once their turn ends; those being compacted now (a `/compact` is running); finish notices held for a busy ProjectPlaybooksManager. */
+  private readonly projectManagerCompactNext = new Set<string>();
+  private readonly projectManagerCompacting = new Set<string>();
+  /** The context size a ProjectPlaybooksManager was left at by its last compaction when that was still above the threshold: it is not compacted again until it grows well past that. */
+  private readonly projectManagerCompactedAt = new Map<string, number>();
+  /** Per project: the chain of ProjectPlaybooksManager creations, restarts and replacements, so two of them never overlap (at most one live ProjectPlaybooksManager per project). */
+  private readonly projectManagerChains = new Map<string, Promise<unknown>>();
+  /** Gates (runId:gateId) already put to each ProjectPlaybooksManager by an end-of-turn sweep, so a gate left for the human is not repeated every turn. */
+  private readonly projectManagerSwept = new Map<string, Set<string>>();
+  private readonly projectManagerHeld = new Map<string, string[]>();
+  /** The subagents behind the finish notices held for each ProjectPlaybooksManager: their workspace archive starts once the notice is delivered. */
+  private readonly projectManagerHeldAgents = new Map<string, string[]>();
   private readonly subagentArchives: SubagentArchiveStore;
   private readonly subagentArchiveTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly sidekickOpening = new Map<string, Promise<{ projectId: string; workspaceId: string; agentId: string; created: boolean }>>();
+  private readonly projectManagerOpening = new Map<string, Promise<{ projectId: string; workspaceId: string; agentId: string; created: boolean }>>();
 
   /** The event bus (bus.ts) and its first producer, the runs (oversight-events.ts). */
   readonly bus: EventBus;
@@ -604,7 +604,7 @@ export class Runtime {
 
   constructor(
     private readonly store: RunStore,
-    private readonly options: { dataDir?: string; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a Sidekick subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number } = {},
+    private readonly options: { dataDir?: string; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number } = {},
   ) {
     const dir = options.dataDir ?? path.dirname(store.dir);
     this.worktreesDir = path.join(dir, "worktrees");
@@ -613,8 +613,8 @@ export class Runtime {
     this.usageLedger = new UsageLedger(path.join(dir, "agent-usage.json"));
     this.usageLog = new UsageLogWriter(path.join(dir, USAGE_DIR));
     void this.usageLog.logSize();
-    this.sidekickRegistry = new SidekickRegistry(path.join(dir, "sidekick.json"));
-    this.subagentArchives = new SubagentArchiveStore(path.join(dir, "sidekick-archive.json"));
+    this.projectManagerRegistry = new ProjectPlaybooksManagerRegistry(path.join(dir, "project_manager.json"));
+    this.subagentArchives = new SubagentArchiveStore(path.join(dir, "project_manager-archive.json"));
     this.bus = new EventBus({ events: path.join(dir, "events.json"), subscriptions: path.join(dir, "subscriptions.json"), pending: path.join(dir, "pending-events.json") }, options.debounceMs === undefined ? {} : { debounceMs: options.debounceMs });
     registerOversightTypes(this.bus);
     for (const def of JOB_TYPES) this.bus.register(def);
@@ -718,8 +718,8 @@ export class Runtime {
         .catch((error) => console.error("[playbooks] reconcile failed:", error))
         .then(() => this.reloadStaleSessions())
         .catch((error) => console.error("[playbooks] stale session reload failed:", errorText(error)))
-        .then(() => this.reconcileSidekicks())
-        .catch((error) => console.error("[playbooks] Sidekick duplicate check failed:", errorText(error)))
+        .then(() => this.reconcileProjectPlaybooksManagers())
+        .catch((error) => console.error("[playbooks] ProjectPlaybooksManager duplicate check failed:", errorText(error)))
         .then(() => this.rearmSubagentArchives())
         .catch((error) => console.error("[playbooks] could not re-arm the pending subagent workspace archives:", errorText(error)));
     }
@@ -1305,7 +1305,7 @@ export class Runtime {
         console.error(`[playbooks] warden pass on ${listed.id} failed:`, errorText(error));
       }
     }
-    for (const [projectId, items] of notices) await this.wardenTellSidekick(projectId, wardenSummary(items)).catch((error: unknown) => console.error("[playbooks] warden summary failed:", errorText(error)));
+    for (const [projectId, items] of notices) await this.wardenTellProjectPlaybooksManager(projectId, wardenSummary(items)).catch((error: unknown) => console.error("[playbooks] warden summary failed:", errorText(error)));
   }
 
   private wardenPrAt = 0;
@@ -1313,15 +1313,15 @@ export class Runtime {
   private wardenPrStore: WardenPrStore | null = null;
 
   /**
-   * The warden's PR checks (ADR 2026-11-20-warden-pr-checks): per project that has a Sidekick, whose `defaults/main.yaml` sets
+   * The warden's PR checks (ADR 2026-11-20-warden-pr-checks): per project that has a ProjectPlaybooksManager, whose `defaults/main.yaml` sets
    * `warden.enabled` and a `warden.pr_checks` check, every `interval` one read of the open PRs (`gh`) and the configured checks.
    * Nothing is read, run or written for a project without that configuration. Findings are kept per project (a file, so a
-   * restart does not repeat them), deduplicated like the run findings, and sent to the Sidekick in one message; it only proposes.
+   * restart does not repeat them), deduplicated like the run findings, and sent to the ProjectPlaybooksManager in one message; it only proposes.
    */
   private async wardenPrPass(now: number): Promise<void> {
     if (now - this.wardenPrAt < WARDEN_CHECK_MS) return;
     this.wardenPrAt = now;
-    const registry = await this.sidekickRegistry.all();
+    const registry = await this.projectManagerRegistry.all();
     const store = (this.wardenPrStore ??= new WardenPrStore(path.join(this.options.dataDir ?? path.dirname(this.store.dir), "warden-prs.json")));
     for (const [projectId, record] of Object.entries(registry)) {
       try {
@@ -1340,7 +1340,7 @@ export class Runtime {
         for (const [key, finding] of Object.entries(existing)) if (failedRepos.some((repo) => finding.subject?.startsWith(`${repo}#`))) next[key] = finding;
         // The state is written before the message: a failed send never repeats a report.
         await store.write(projectId, next);
-        if (report.length > 0) await this.wardenTellSidekick(projectId, wardenPrSummary(report.map((entry) => entry.finding)));
+        if (report.length > 0) await this.wardenTellProjectPlaybooksManager(projectId, wardenPrSummary(report.map((entry) => entry.finding)));
       } catch (error) {
         console.error(`[playbooks] warden PR pass on project ${projectId} failed:`, errorText(error));
       }
@@ -1420,14 +1420,14 @@ export class Runtime {
     return managerUnblock(run, targets, blocks, Date.now());
   }
 
-  /** One summary to the project's Sidekick, when there is one: sent now when it is idle, else held until its turn ends. */
-  private async wardenTellSidekick(projectId: string, text: string): Promise<void> {
-    const record = await this.sidekickRegistry.read(projectId);
+  /** One summary to the project's ProjectPlaybooksManager, when there is one: sent now when it is idle, else held until its turn ends. */
+  private async wardenTellProjectPlaybooksManager(projectId: string, text: string): Promise<void> {
+    const record = await this.projectManagerRegistry.read(projectId);
     if (!record) return;
-    const sidekick = await this.api().agents.ref(record.agentId).refresh().catch(() => null);
-    if (!sidekick || sidekick.agent.archivedAt) return;
-    if (sidekick.agent.status === "idle" && !this.busyManagers.has(record.agentId)) await this.api().agents.ref(record.agentId).send(text);
-    else this.sidekickHeld.set(record.agentId, [...(this.sidekickHeld.get(record.agentId) ?? []), text]);
+    const project_manager = await this.api().agents.ref(record.agentId).refresh().catch(() => null);
+    if (!project_manager || project_manager.agent.archivedAt) return;
+    if (project_manager.agent.status === "idle" && !this.busyManagers.has(record.agentId)) await this.api().agents.ref(record.agentId).send(text);
+    else this.projectManagerHeld.set(record.agentId, [...(this.projectManagerHeld.get(record.agentId) ?? []), text]);
   }
 
   /**
@@ -2087,7 +2087,7 @@ export class Runtime {
             if (keep.violation) engine.noteEvent(run, "isolation_violation", null, keep.violation, nowIso());
           });
           if (keep.violation && isManagerless(candidate)) {
-            // Nobody to tell (manager.mode: none): the ended run is marked failed, so the panel and the Sidekick's run.failed event show it.
+            // Nobody to tell (manager.mode: none): the ended run is marked failed, so the panel and the ProjectPlaybooksManager's run.failed event show it.
             await this.store.mutate(candidate.id, (run) => engine.failCompletedRun(run, `Isolation violated: the original workspace checkout changed (${keep.violation}) although the run works in its worktree; the worktree ${wt.path} is kept`, nowIso()));
             continue;
           }
@@ -5231,7 +5231,7 @@ export class Runtime {
    * `workspace.archive_with_run`: archives the run's workspace (and so every agent in it) when
    * (a) no other run that is not archived uses it, (b) no agent in it runs or waits on a permission,
    * (c) the run has ended (archiving already requires it), (d) it still exists, and (e) every visible
-   * agent in it carries a plugin label (a manager, step, gate or sidekick agent of a run), so a
+   * agent in it carries a plugin label (a manager, step, gate or project_manager agent of a run), so a
    * human's own agent is never archived. The run's worktree is a separate directory with its own
    * cleanup (cleanupEndedWorktrees): archiving the workspace touches neither it nor its state.
    */
@@ -6585,7 +6585,7 @@ export class Runtime {
     // First, while the agent is idle: what follows may send it a new turn.
     await this.sessions.reloadIfStale(this.api(), agentId, { known: this.isRunAgent(agentId) });
     await this.recordUsage(agentId);
-    if (await this.onSidekickTurnEnded(agentId, parentAgentId, outcome).catch((error) => (console.error("[playbooks] Sidekick turn handling failed:", errorText(error)), false))) return;
+    if (await this.onProjectPlaybooksManagerTurnEnded(agentId, parentAgentId, outcome).catch((error) => (console.error("[playbooks] ProjectPlaybooksManager turn handling failed:", errorText(error)), false))) return;
     const decider = this.deciderOf(agentId);
     if (decider) return this.onDeciderTurnEnded(decider.run.id, decider.gate.id, agentId, outcome);
     const step = this.stepRunOf(agentId);
@@ -6638,7 +6638,7 @@ export class Runtime {
       const decider = this.deciderOf(agentId);
       const found = run ? engine.findAttemptByAgent(run, agentId) : null;
       const stepRole = found ? run!.playbook.steps.find((step) => step.id === found.stepId)?.role ?? null : null;
-      const kind = decider ? "decider" : found ? "step" : run?.managerAgentId === agentId ? "manager" : agent.labels?.[SIDEKICK_LABEL] !== undefined ? "sidekick" : "other";
+      const kind = decider ? "decider" : found ? "step" : run?.managerAgentId === agentId ? "manager" : agent.labels?.[PROJECT_PLAYBOOKS_MANAGER_LABEL] !== undefined ? "project_manager" : "other";
       const delta = await this.usageLedger.record(
         agentId,
         { title: agent.title ?? "", kind, role: decider ? decider.gate.decider.role ?? null : stepRole, model: [agent.provider, agent.model].filter(Boolean).join("/") || null, runId: run?.id ?? null },
@@ -7015,24 +7015,24 @@ export class Runtime {
   }
 
   /**
-   * start_playbook called with `workspaceId`, or by a Sidekick: the run starts in that existing workspace (a new Playbook
-   * Manager there) or, with `newWorkspace`, in a new workspace branched off it. The caller is not the manager. A Sidekick
+   * start_playbook called with `workspaceId`, or by a ProjectPlaybooksManager: the run starts in that existing workspace (a new Playbook
+   * Manager there) or, with `newWorkspace`, in a new workspace branched off it. The caller is not the manager. A ProjectPlaybooksManager
    * must name a workspace of its own project, and never its own hidden one.
    */
-  async isSidekick(agentId: string): Promise<boolean> {
-    return (await this.sidekickRegistry.findByAgent(agentId)) !== null;
+  async isProjectPlaybooksManager(agentId: string): Promise<boolean> {
+    return (await this.projectManagerRegistry.findByAgent(agentId)) !== null;
   }
 
   async startPlaybookInWorkspace(caller: { id: string; workspaceId: string | null }, input: { playbook: string; inputs: Record<string, VarValue>; workspaceId: string | undefined; newWorkspace: boolean; autoStart?: boolean; workspaceName?: string | undefined; priority?: number | undefined; quotaExempt?: boolean | undefined; allowDuplicate?: boolean | undefined; reuseDuplicate?: boolean | undefined }) {
-    const isSidekick = await this.isSidekick(caller.id);
+    const isProjectPlaybooksManager = await this.isProjectPlaybooksManager(caller.id);
     if (input.workspaceName && !input.newWorkspace) throw new UserError("workspaceName names the new workspace: pass it with newWorkspace");
-    // Without workspaceId a Sidekick branches the new workspace off its own (hidden) one, which is the project's root checkout.
-    const baseId = input.workspaceId ?? (isSidekick && input.newWorkspace ? caller.workspaceId : !isSidekick ? caller.workspaceId : null);
+    // Without workspaceId a ProjectPlaybooksManager branches the new workspace off its own (hidden) one, which is the project's root checkout.
+    const baseId = input.workspaceId ?? (isProjectPlaybooksManager && input.newWorkspace ? caller.workspaceId : !isProjectPlaybooksManager ? caller.workspaceId : null);
     if (!baseId) throw new UserError("workspaceId is missing: name a workspace of this project (list_workspaces) to branch the new workspace off");
-    if (!input.newWorkspace && isSidekick && (!input.workspaceId || input.workspaceId === caller.workspaceId)) throw new UserError("a Sidekick never runs in its own hidden workspace: pass workspaceId of an existing workspace, or start the run in a new one");
+    if (!input.newWorkspace && isProjectPlaybooksManager && (!input.workspaceId || input.workspaceId === caller.workspaceId)) throw new UserError("a ProjectPlaybooksManager never runs in its own hidden workspace: pass workspaceId of an existing workspace, or start the run in a new one");
     if (!input.newWorkspace && !(await this.isIsolatedPlaybook(baseId, input.playbook))) throw new UserError(`"${input.playbook}" has no \`isolation: { mode: worktree }\`: it starts in a new workspace, never in an existing one`);
     const workspace = await this.lookupWorkspace(baseId);
-    if (!workspace) throw new UserError(isSidekick && !input.workspaceId ? "the Sidekick's own workspace is gone, so there is no project root to branch the new workspace off: pass workspaceId (list_workspaces)" : `workspace "${baseId}" not found (list_workspaces lists them)`);
+    if (!workspace) throw new UserError(isProjectPlaybooksManager && !input.workspaceId ? "the ProjectPlaybooksManager's own workspace is gone, so there is no project root to branch the new workspace off: pass workspaceId (list_workspaces)" : `workspace "${baseId}" not found (list_workspaces lists them)`);
     // Fail closed: when the caller's project cannot be determined, nothing says the workspace is the caller's own.
     if (!caller.workspaceId) throw new UserError("cannot check that workspace against the caller's project: the caller has no workspace");
     const callerProject = (await this.lookupWorkspace(caller.workspaceId))?.projectId;
@@ -7120,12 +7120,12 @@ export class Runtime {
 
 
   /**
-   * The Sidekick of a project: one coordinator agent in a hidden background workspace whose directory is the
-   * project root, defined by the project's `sidekick/` files. Created on first use and again if it was
+   * The ProjectPlaybooksManager of a project: one coordinator agent in a hidden background workspace whose directory is the
+   * project root, defined by the project's `project_manager/` files. Created on first use and again if it was
    * archived; the plugin subscribes it to the events it watches, for this project's runs. Concurrent calls
    * for a project share one creation.
    */
-  openSidekick(workspaceId: string): Promise<{ projectId: string; workspaceId: string; agentId: string; created: boolean }> {
+  openProjectPlaybooksManager(workspaceId: string): Promise<{ projectId: string; workspaceId: string; agentId: string; created: boolean }> {
     return this.withProject(workspaceId, (project) => this.openProjectConversation(project, false));
   }
 
@@ -7141,15 +7141,15 @@ export class Runtime {
   }
 
   private openProjectConversation(project: { projectId: string; label: string; root: string }, foreground: boolean) {
-    const pending = this.sidekickOpening.get(project.projectId);
+    const pending = this.projectManagerOpening.get(project.projectId);
     if (pending) return pending;
-    const creation = this.serialSidekick(project.projectId, () => this.ensureSidekick(project, foreground)).finally(() => this.sidekickOpening.delete(project.projectId));
-    this.sidekickOpening.set(project.projectId, creation);
+    const creation = this.serialProjectPlaybooksManager(project.projectId, () => this.ensureProjectPlaybooksManager(project, foreground)).finally(() => this.projectManagerOpening.delete(project.projectId));
+    this.projectManagerOpening.set(project.projectId, creation);
     return creation;
   }
 
   async projectManagerStatuses() {
-    const registry = await this.sidekickRegistry.all();
+    const registry = await this.projectManagerRegistry.all();
     const statuses = await Promise.all(Object.entries(registry).map(async ([projectId, record]) => {
       const agent = (await this.api().agents.ref(record.agentId).refresh())?.agent;
       if (!agent || agent.archivedAt) return null;
@@ -7164,44 +7164,44 @@ export class Runtime {
   }
 
   /**
-   * The human's "restart session": replaces the project's Sidekick by a new agent that starts from the
+   * The human's "restart session": replaces the project's ProjectPlaybooksManager by a new agent that starts from the
    * last hand-off it saved (none: a blank start). The old agent is archived, even mid-turn. Shares the
    * opening lock, so it never races an open.
    */
-  restartSidekick(workspaceId: string): Promise<{ projectId: string; workspaceId: string; agentId: string; created: boolean }> {
+  restartProjectPlaybooksManager(workspaceId: string): Promise<{ projectId: string; workspaceId: string; agentId: string; created: boolean }> {
     return this.withProject(workspaceId, async (project) => {
-      const restart = this.serialSidekick(project.projectId, async () => {
-        const known = await this.sidekickRegistry.read(project.projectId);
-        if (!known) return this.ensureSidekick(project);
-        const load = await loadSidekick(project.root, { projectId: project.projectId });
-        if (!load.configured) throw new UserError(`this project has no Sidekick: add a sidekick/ folder to its playbooks folder (see "Create the Sidekick files")`);
-        if (!load.config) throw new UserError(`the Sidekick files have errors:\n${load.errors.join("\n")}`);
-        this.forgetSidekick(known.agentId);
+      const restart = this.serialProjectPlaybooksManager(project.projectId, async () => {
+        const known = await this.projectManagerRegistry.read(project.projectId);
+        if (!known) return this.ensureProjectPlaybooksManager(project);
+        const load = await loadProjectPlaybooksManager(project.root, { projectId: project.projectId });
+        if (!load.configured) throw new UserError(`this project has no ProjectPlaybooksManager: add a project_manager/ folder to its playbooks folder (see "Create the ProjectPlaybooksManager files")`);
+        if (!load.config) throw new UserError(`the ProjectPlaybooksManager files have errors:\n${load.errors.join("\n")}`);
+        this.forgetProjectPlaybooksManager(known.agentId);
         await this.api().agents.ref(known.agentId).archive().catch(() => undefined);
-        return this.launchSidekick(project, load, known, known.handoff);
-      }).finally(() => this.sidekickOpening.delete(project.projectId));
-      this.sidekickOpening.set(project.projectId, restart);
+        return this.launchProjectPlaybooksManager(project, load, known, known.handoff);
+      }).finally(() => this.projectManagerOpening.delete(project.projectId));
+      this.projectManagerOpening.set(project.projectId, restart);
       return restart;
     });
   }
 
-  /** Runs a Sidekick creation, restart or replacement after the ones before it for the same project. */
-  private serialSidekick<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
-    const next = (this.sidekickChains.get(projectId) ?? Promise.resolve()).catch(() => undefined).then(fn);
+  /** Runs a ProjectPlaybooksManager creation, restart or replacement after the ones before it for the same project. */
+  private serialProjectPlaybooksManager<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
+    const next = (this.projectManagerChains.get(projectId) ?? Promise.resolve()).catch(() => undefined).then(fn);
     const tail = next.catch(() => undefined);
-    this.sidekickChains.set(projectId, tail);
-    void tail.then(() => this.sidekickChains.get(projectId) === tail && this.sidekickChains.delete(projectId));
+    this.projectManagerChains.set(projectId, tail);
+    void tail.then(() => this.projectManagerChains.get(projectId) === tail && this.projectManagerChains.delete(projectId));
     return next;
   }
 
-  /** What the plugin remembers about a Sidekick agent in memory, dropped when the agent is replaced. */
-  private forgetSidekick(agentId: string): void {
-    this.sidekickCompactNext.delete(agentId);
-    this.sidekickCompacting.delete(agentId);
-    this.sidekickCompactedAt.delete(agentId);
-    this.sidekickSwept.delete(agentId);
-    this.sidekickHeld.delete(agentId);
-    this.sidekickHeldAgents.delete(agentId);
+  /** What the plugin remembers about a ProjectPlaybooksManager agent in memory, dropped when the agent is replaced. */
+  private forgetProjectPlaybooksManager(agentId: string): void {
+    this.projectManagerCompactNext.delete(agentId);
+    this.projectManagerCompacting.delete(agentId);
+    this.projectManagerCompactedAt.delete(agentId);
+    this.projectManagerSwept.delete(agentId);
+    this.projectManagerHeld.delete(agentId);
+    this.projectManagerHeldAgents.delete(agentId);
   }
 
   /** The workspace's project: id, label and root directory. */
@@ -7235,9 +7235,9 @@ export class Runtime {
     return (await this.projectOf(workspaceId)).root;
   }
 
-  /** For each project (given by one of its workspaces): its Sidekick config, agent and active runs. */
-  async sidekickProjects(workspaces: Array<{ projectId: string; workspaceId: string }>) {
-    const registry = await this.sidekickRegistry.all();
+  /** For each project (given by one of its workspaces): its ProjectPlaybooksManager config, agent and active runs. */
+  async projectManagerProjects(workspaces: Array<{ projectId: string; workspaceId: string }>) {
+    const registry = await this.projectManagerRegistry.all();
     // Independent per project (a workspace lookup, a read of its files, an agent refresh): all at once, in the input's order.
     const open = this.store.list().filter((run) => !run.archivedAt);
     const found = await Promise.all(
@@ -7245,7 +7245,7 @@ export class Runtime {
         const project = await this.projectOf(workspaceId).catch(() => null);
         if (!project) return null;
         const record = registry[projectId];
-        const [load, agent] = await Promise.all([loadSidekickForDisplay(project.root, { projectId }), record ? this.api().agents.ref(record.agentId).refresh().catch(() => null) : null]);
+        const [load, agent] = await Promise.all([loadProjectPlaybooksManagerForDisplay(project.root, { projectId }), record ? this.api().agents.ref(record.agentId).refresh().catch(() => null) : null]);
         const mine = open.filter((run) => run.projectId === projectId);
         return {
           projectId,
@@ -7255,7 +7255,7 @@ export class Runtime {
           errors: load.errors,
           agentId: agent && !agent.agent.archivedAt ? record!.agentId : null,
           activeRuns: mine.filter((run) => !isTerminal(run.status)).length,
-          compacting: Boolean(agent && !agent.agent.archivedAt && this.sidekickCompacting.has(record!.agentId)),
+          compacting: Boolean(agent && !agent.agent.archivedAt && this.projectManagerCompacting.has(record!.agentId)),
           needYou: mine.reduce((count, run) => count + run.gates.filter(needsReview).length, 0),
         };
       }),
@@ -7263,27 +7263,27 @@ export class Runtime {
     return found.filter((project) => project !== null);
   }
 
-  private async ensureSidekick(project: { projectId: string; label: string; root: string }, foreground = false) {
-    const known = await this.sidekickRegistry.read(project.projectId);
+  private async ensureProjectPlaybooksManager(project: { projectId: string; label: string; root: string }, foreground = false) {
+    const known = await this.projectManagerRegistry.read(project.projectId);
     if (known) {
       const agent = await this.api().agents.ref(known.agentId).refresh();
       if (agent && !agent.agent.archivedAt) return { projectId: project.projectId, ...known, created: false };
     }
-    const load = await loadSidekick(project.root, { projectId: project.projectId });
-    if (!load.configured && !foreground) throw new UserError("this project has no Sidekick: add a sidekick/ folder to its playbooks folder");
+    const load = await loadProjectPlaybooksManager(project.root, { projectId: project.projectId });
+    if (!load.configured && !foreground) throw new UserError("this project has no ProjectPlaybooksManager: add a project_manager/ folder to its playbooks folder");
     if (load.configured && !load.config) throw new UserError(`the Project Playbooks Manager files have errors:\n${load.errors.join("\n")}`);
-    const settings = load.config ? load : { ...load, config: { watch: DEFAULT_SIDEKICK_WATCH } };
-    return this.launchSidekick(project, settings, known, known?.handoff, foreground);
+    const settings = load.config ? load : { ...load, config: { watch: DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH } };
+    return this.launchProjectPlaybooksManager(project, settings, known, known?.handoff, foreground);
   }
 
-  /** Targets (`provider/model`) of the Sidekick's agents found out of tokens, with the time they come back (ms). In memory: a restart forgets them. */
-  private readonly sidekickExhausted = new Map<string, number>();
+  /** Targets (`provider/model`) of the ProjectPlaybooksManager's agents found out of tokens, with the time they come back (ms). In memory: a restart forgets them. */
+  private readonly projectManagerExhausted = new Map<string, number>();
 
   /**
-   * The chain of a Sidekick agent (or its subagents): the written target, the rest of its tier, then `providers.fallback`.
+   * The chain of a ProjectPlaybooksManager agent (or its subagents): the written target, the rest of its tier, then `providers.fallback`.
    * `available` are the ones not marked out of tokens and not at their provider's usage threshold; same rules as a role's chain.
    */
-  private async sidekickCandidates(primary: AgentTarget, fallback: AgentTarget[] | undefined, providers: SidekickProviders | undefined) {
+  private async projectManagerCandidates(primary: AgentTarget, fallback: AgentTarget[] | undefined, providers: ProjectPlaybooksManagerProviders | undefined) {
     const own = [primary, ...(fallback ?? [])].map((target) => {
       const provider = target.provider ?? DEFAULT_PROVIDER;
       return { target, provider, model: target.model ?? (provider === DEFAULT_PROVIDER ? DEFAULT_MODEL : undefined) };
@@ -7298,22 +7298,22 @@ export class Runtime {
     const all = [...own, ...extra];
     const blocks = providers ? await this.usageBlocks({ usageCheck: providers.usageCheck, usageThreshold: providers.usageThreshold }, all) : new Map<string, UsageBlock>();
     const now = Date.now();
-    const available = all.filter((candidate) => candidate.model && !((this.sidekickExhausted.get(`${candidate.provider}/${candidate.model}`) ?? 0) > now) && !blocks.has(`${candidate.provider}/${candidate.model}`));
+    const available = all.filter((candidate) => candidate.model && !((this.projectManagerExhausted.get(`${candidate.provider}/${candidate.model}`) ?? 0) > now) && !blocks.has(`${candidate.provider}/${candidate.model}`));
     return { all, available };
   }
 
   /** The first available target of a chain; the primary when every one is out (it is tried anyway, as a step's is). */
-  private async sidekickTarget(primary: AgentTarget, fallback: AgentTarget[] | undefined, providers: SidekickProviders | undefined) {
-    const { all, available } = await this.sidekickCandidates(primary, fallback, providers);
+  private async projectManagerTarget(primary: AgentTarget, fallback: AgentTarget[] | undefined, providers: ProjectPlaybooksManagerProviders | undefined) {
+    const { all, available } = await this.projectManagerCandidates(primary, fallback, providers);
     return available[0] ?? all[0]!;
   }
 
   /**
-   * A Sidekick's turn ended on its provider's out-of-tokens notice: that target is marked out for `providers.exhausted_for`,
+   * A ProjectPlaybooksManager's turn ended on its provider's out-of-tokens notice: that target is marked out for `providers.exhausted_for`,
    * and when another target of its chain is available the agent is replaced by a new one on it (same hand-off, as after a
    * failed compaction). True for a recognized quota ending, including when no target remains (it stays visible without a retry).
    */
-  private async failOverSidekick(own: { projectId: string; record: { workspaceId: string; agentId: string; handoff?: string | undefined } }, config: SidekickConfig | null, outcome: string): Promise<boolean> {
+  private async failOverProjectPlaybooksManager(own: { projectId: string; record: { workspaceId: string; agentId: string; handoff?: string | undefined } }, config: ProjectPlaybooksManagerConfig | null, outcome: string): Promise<boolean> {
     if (!config || (outcome !== "failed" && outcome !== "completed")) return false;
     const chain = (config.fallback?.length ?? 0) > 0 || (config.providers?.fallback.length ?? 0) > 0;
     if (!chain) return false;
@@ -7323,10 +7323,10 @@ export class Runtime {
     const reason = outcome === "failed" ? failureText(page.entries as never) : lastAssistantText(page.entries as never);
     if (!(outcome === "failed" ? isQuotaError(reason) : isQuotaMessage(reason))) return false;
     const current = agent.model ? `${agent.provider}/${agent.model}` : agent.provider;
-    this.sidekickExhausted.set(current, Date.now() + (config.providers?.exhaustedForMs ?? DEFAULT_EXHAUSTED_FOR_MS));
-    const { available } = await this.sidekickCandidates({ provider: config.provider, model: config.model, mode: config.mode, thinking: config.thinking }, config.fallback, config.providers);
+    this.projectManagerExhausted.set(current, Date.now() + (config.providers?.exhaustedForMs ?? DEFAULT_EXHAUSTED_FOR_MS));
+    const { available } = await this.projectManagerCandidates({ provider: config.provider, model: config.model, mode: config.mode, thinking: config.thinking }, config.fallback, config.providers);
     if (available.length === 0) return true; // Recognized quota ending: leave it visible, including when compaction failed.
-    await this.replaceSidekick(own.projectId, own.record, `${current} is out of tokens; moving to ${available[0]!.provider}/${available[0]!.model}`);
+    await this.replaceProjectPlaybooksManager(own.projectId, own.record, `${current} is out of tokens; moving to ${available[0]!.provider}/${available[0]!.model}`);
     await this.bus.flush();
     return true;
   }
@@ -7344,21 +7344,21 @@ export class Runtime {
   }
 
   /** Creates the manager agent, saves it, and subscribes it to project events. */
-  private async launchSidekick(project: { projectId: string; label: string; root: string }, load: Awaited<ReturnType<typeof loadSidekick>>, known: { workspaceId: string } | null, handoff: string | undefined, foreground = false) {
+  private async launchProjectPlaybooksManager(project: { projectId: string; label: string; root: string }, load: Awaited<ReturnType<typeof loadProjectPlaybooksManager>>, known: { workspaceId: string } | null, handoff: string | undefined, foreground = false) {
     const settings = load.config!;
     // The tier's first available target (a provider out of tokens, or at its usage threshold, is passed over); without a tier, the one written.
     const primary = { provider: settings.provider, model: settings.model, mode: settings.mode, thinking: settings.thinking };
     const targetDefaults = foreground && !settings.provider && !settings.model && !settings.mode && !settings.thinking && !settings.tier
       ? await this.defaultProjectManagerTarget()
       : {};
-    const { target, provider, model } = await this.sidekickTarget({ ...primary, ...targetDefaults }, settings.fallback, settings.providers);
-    if (!model) throw new UserError(`no model for the Sidekick on provider "${provider}"; set project_playbooks_manager.model in sidekick/sidekick.yaml`);
+    const { target, provider, model } = await this.projectManagerTarget({ ...primary, ...targetDefaults }, settings.fallback, settings.providers);
+    if (!model) throw new UserError(`no model for the ProjectPlaybooksManager on provider "${provider}"; set project_playbooks_manager.model in project_manager/project_manager.yaml`);
     const config: AgentConfig = { provider: `${provider}/${model}` };
     if (target.mode) config.modeId = target.mode;
     if (target.thinking) config.thinkingOptionId = target.thinking;
-    preapprove(config, provider, SIDEKICK_PLUGIN_TOOLS);
+    preapprove(config, provider, PROJECT_PLAYBOOKS_MANAGER_PLUGIN_TOOLS);
     if (config.options) {
-      config.options.allowedTools.push(...SIDEKICK_PASEO_TOOLS.map((tool) => `mcp__paseo__${tool}`));
+      config.options.allowedTools.push(...PROJECT_PLAYBOOKS_MANAGER_PASEO_TOOLS.map((tool) => `mcp__paseo__${tool}`));
     }
     // Reuse the workspace while it is alive and has the visibility required by the caller.
     let workspaceId = known?.workspaceId ?? null;
@@ -7368,83 +7368,83 @@ export class Runtime {
     }
     const workspace = workspaceId
       ? this.api().workspaces.ref(workspaceId)
-      : await this.createWorkspace({ title: SIDEKICK_TITLE, source: { kind: "directory", path: project.root, ...(foreground ? { projectId: project.projectId } : {}) }, background: !foreground });
+      : await this.createWorkspace({ title: PROJECT_PLAYBOOKS_MANAGER_TITLE, source: { kind: "directory", path: project.root, ...(foreground ? { projectId: project.projectId } : {}) }, background: !foreground });
     for (const warning of load.warnings) console.warn(`[playbooks] ${warning}`);
     const subs = settings.subagents;
-    const subChain = settings.providers || subs?.fallback ? await this.sidekickCandidates({ provider: subs?.provider ?? DEFAULT_SIDEKICK_SUBAGENT.provider, model: subs?.model ?? (subs?.provider ? undefined : DEFAULT_SIDEKICK_SUBAGENT.model), ...(subs?.mode ? { mode: subs.mode } : {}), ...(subs?.thinking ? { thinking: subs.thinking } : {}) }, subs?.fallback, settings.providers) : null;
+    const subChain = settings.providers || subs?.fallback ? await this.projectManagerCandidates({ provider: subs?.provider ?? DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT.provider, model: subs?.model ?? (subs?.provider ? undefined : DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT.model), ...(subs?.mode ? { mode: subs.mode } : {}), ...(subs?.thinking ? { thinking: subs.thinking } : {}) }, subs?.fallback, settings.providers) : null;
     const subPick = subChain?.available[0] ?? subChain?.all[0] ?? null;
-    const subagent = { ...DEFAULT_SIDEKICK_SUBAGENT, ...(!subPick && settings.mode ? { mode: settings.mode } : {}), ...pickAgentSettings(subPick && subPick.model ? { provider: subPick.provider, model: subPick.model, ...(subPick.target.mode ? { mode: subPick.target.mode } : {}), ...(subPick.target.thinking ? { thinking: subPick.target.thinking } : {}) } : subs) };
+    const subagent = { ...DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT, ...(!subPick && settings.mode ? { mode: settings.mode } : {}), ...pickAgentSettings(subPick && subPick.model ? { provider: subPick.provider, model: subPick.model, ...(subPick.target.mode ? { mode: subPick.target.mode } : {}), ...(subPick.target.thinking ? { thinking: subPick.target.thinking } : {}) } : subs) };
     const subFallback = subChain && subPick ? subChain.all.slice(subChain.all.indexOf(subPick) + 1).filter((candidate) => candidate.model).map((candidate) => ({ provider: candidate.provider, model: candidate.model!, ...(candidate.target.mode ? { mode: candidate.target.mode } : {}), ...(candidate.target.thinking ? { thinking: candidate.target.thinking } : {}) })) : [];
     const agent = await workspace.agents.create({
       config,
-      title: SIDEKICK_TITLE,
+      title: PROJECT_PLAYBOOKS_MANAGER_TITLE,
       ...(foreground ? { background: false } : {}),
-      labels: { [SIDEKICK_LABEL]: "true", [SIDEKICK_PROJECT_LABEL]: project.projectId },
-      prompt: `${sidekickPrompt({ projectId: project.projectId, label: project.label, root: project.root, watch: settings.watch, subagent, ...(subFallback.length > 0 ? { subagentFallback: subFallback } : {}), ...(settings.agentRules?.length ? { agentRules: settings.agentRules } : {}), subagentWorkspace: this.subagentArchiveSetting(settings), ...(settings.runs ? { runs: settings.runs } : {}) }, load.instructions)}\n\n${sidekickKickoff(handoff)}`,
+      labels: { [PROJECT_PLAYBOOKS_MANAGER_LABEL]: "true", [PROJECT_PLAYBOOKS_MANAGER_PROJECT_LABEL]: project.projectId },
+      prompt: `${projectManagerPrompt({ projectId: project.projectId, label: project.label, root: project.root, watch: settings.watch, subagent, ...(subFallback.length > 0 ? { subagentFallback: subFallback } : {}), ...(settings.agentRules?.length ? { agentRules: settings.agentRules } : {}), subagentWorkspace: this.subagentArchiveSetting(settings), ...(settings.runs ? { runs: settings.runs } : {}) }, load.instructions)}\n\n${projectManagerKickoff(handoff)}`,
     });
     const record = { workspaceId: workspaceId ?? workspace.id, agentId: agent.id, ...(handoff ? { handoff } : {}) };
-    await this.sidekickRegistry.write(project.projectId, record);
+    await this.projectManagerRegistry.write(project.projectId, record);
     await this.subscribeEvents(agent.id, settings.watch, { projectId: project.projectId }, "idle").catch((error) =>
-      console.error("[playbooks] could not subscribe the Sidekick:", errorText(error)),
+      console.error("[playbooks] could not subscribe the ProjectPlaybooksManager:", errorText(error)),
     );
-    // Whatever the path that got here, the new agent is the project's only live Sidekick.
-    await this.archiveOtherSidekicks(project.projectId, agent.id);
+    // Whatever the path that got here, the new agent is the project's only live ProjectPlaybooksManager.
+    await this.archiveOtherProjectPlaybooksManagers(project.projectId, agent.id);
     return { projectId: project.projectId, workspaceId: record.workspaceId, agentId: record.agentId, created: true };
   }
 
-  /** Archives every live Sidekick agent of the project but `keep` (found by labels, not by the registry). Returns the ones archived. */
-  private async archiveOtherSidekicks(projectId: string, keep: string): Promise<string[]> {
+  /** Archives every live ProjectPlaybooksManager agent of the project but `keep` (found by labels, not by the registry). Returns the ones archived. */
+  private async archiveOtherProjectPlaybooksManagers(projectId: string, keep: string): Promise<string[]> {
     const listed = await this.api().agents.list({}).catch(() => null);
     if (!listed) return [];
-    const extra = listed.entries.map(({ agent }) => agent).filter((agent) => agent.labels?.[SIDEKICK_LABEL] !== undefined && agent.labels?.[SIDEKICK_PROJECT_LABEL] === projectId && !agent.archivedAt && agent.id !== keep);
+    const extra = listed.entries.map(({ agent }) => agent).filter((agent) => agent.labels?.[PROJECT_PLAYBOOKS_MANAGER_LABEL] !== undefined && agent.labels?.[PROJECT_PLAYBOOKS_MANAGER_PROJECT_LABEL] === projectId && !agent.archivedAt && agent.id !== keep);
     const archived: string[] = [];
     for (const agent of extra) {
       try {
         await this.api().agents.ref(agent.id).archive();
-        this.forgetSidekick(agent.id);
+        this.forgetProjectPlaybooksManager(agent.id);
         archived.push(agent.id);
-        console.warn(`[playbooks] a second live Sidekick of project ${projectId} (${agent.id}) was archived; the project keeps ${keep}`);
+        console.warn(`[playbooks] a second live ProjectPlaybooksManager of project ${projectId} (${agent.id}) was archived; the project keeps ${keep}`);
       } catch (error) {
-        console.error(`[playbooks] could not archive the duplicate Sidekick ${agent.id}:`, errorText(error));
+        console.error(`[playbooks] could not archive the duplicate ProjectPlaybooksManager ${agent.id}:`, errorText(error));
       }
     }
     return archived;
   }
 
   /**
-   * After a start or a reload: a project with several live Sidekicks (a replacement that was cut short, an old plugin) keeps
+   * After a start or a reload: a project with several live ProjectPlaybooksManagers (a replacement that was cut short, an old plugin) keeps
    * one, the one its record names if it is alive, else the newest, and the others are archived.
    */
-  private async reconcileSidekicks(): Promise<void> {
+  private async reconcileProjectPlaybooksManagers(): Promise<void> {
     const listed = await this.api().agents.list({});
-    const live = listed.entries.map(({ agent }) => agent).filter((agent) => agent.labels?.[SIDEKICK_LABEL] !== undefined && agent.labels?.[SIDEKICK_PROJECT_LABEL] !== undefined && !agent.archivedAt);
+    const live = listed.entries.map(({ agent }) => agent).filter((agent) => agent.labels?.[PROJECT_PLAYBOOKS_MANAGER_LABEL] !== undefined && agent.labels?.[PROJECT_PLAYBOOKS_MANAGER_PROJECT_LABEL] !== undefined && !agent.archivedAt);
     const byProject = new Map<string, typeof live>();
-    for (const agent of live) byProject.set(agent.labels![SIDEKICK_PROJECT_LABEL]!, [...(byProject.get(agent.labels![SIDEKICK_PROJECT_LABEL]!) ?? []), agent]);
+    for (const agent of live) byProject.set(agent.labels![PROJECT_PLAYBOOKS_MANAGER_PROJECT_LABEL]!, [...(byProject.get(agent.labels![PROJECT_PLAYBOOKS_MANAGER_PROJECT_LABEL]!) ?? []), agent]);
     for (const [projectId, agents] of byProject) {
       if (agents.length < 2) continue;
-      await this.serialSidekick(projectId, async () => {
-        const record = await this.sidekickRegistry.read(projectId);
+      await this.serialProjectPlaybooksManager(projectId, async () => {
+        const record = await this.projectManagerRegistry.read(projectId);
         const newest = [...agents].sort((a, b) => String((b as { createdAt?: string }).createdAt ?? "").localeCompare(String((a as { createdAt?: string }).createdAt ?? "")))[0]!;
         const keep = agents.find((agent) => agent.id === record?.agentId) ?? newest;
-        if (record && record.agentId !== keep.id) await this.sidekickRegistry.write(projectId, { ...record, agentId: keep.id });
-        await this.archiveOtherSidekicks(projectId, keep.id);
-      }).catch((error) => console.error(`[playbooks] could not clean up the Sidekicks of project ${projectId}:`, errorText(error)));
+        if (record && record.agentId !== keep.id) await this.projectManagerRegistry.write(projectId, { ...record, agentId: keep.id });
+        await this.archiveOtherProjectPlaybooksManagers(projectId, keep.id);
+      }).catch((error) => console.error(`[playbooks] could not clean up the ProjectPlaybooksManagers of project ${projectId}:`, errorText(error)));
     }
   }
 
   /**
-   * `resume_gate`: an agent that talks to the human (the Sidekick, a coordinator) relays the human's own answer to an open
+   * `resume_gate`: an agent that talks to the human (the ProjectPlaybooksManager, a coordinator) relays the human's own answer to an open
    * gate, a human-decided one included, and the run resumes as after a panel click (same path, decidedVia "panel").
    * Refused for an agent that belongs to a run (its manager, a step or role agent, a gate chat, anything they spawned): a
-   * run never answers its own human gate. A Sidekick is held to its project. `gates: { on_behalf: deny }` turns it off.
+   * run never answers its own human gate. A ProjectPlaybooksManager is held to its project. `gates: { on_behalf: deny }` turns it off.
    */
   async resumeGateOnBehalf(agent: { id: string; title: string | null; parentAgentId: string | null }, input: { runId: string; gateId: string; choice: string; comment: string }): Promise<{ gate: Gate; run: Run }> {
     const run = this.store.get(input.runId);
     if (!run) throw new UserError(`unknown run "${input.runId}"`);
     if (await this.belongsToRun(agent)) throw new UserError("resume_gate is for agents outside the runs: a manager, a step or gate agent (or anything a run started) cannot answer a human gate. Ask the human, who decides in the panel or through the agent they talk to.");
     if ((await gatesOnBehalfSetting(run.workspaceDir)) === "deny") throw new UserError("answering a gate on behalf of the human is turned off here (gates: { on_behalf: deny } in defaults/main.yaml): the human decides in the panel");
-    const sidekick = await this.sidekickRegistry.findByAgent(agent.id);
-    if (sidekick && run.projectId !== sidekick.projectId) throw new UserError(`run "${input.runId}" is not a run of this Sidekick's project`);
+    const project_manager = await this.projectManagerRegistry.findByAgent(agent.id);
+    if (project_manager && run.projectId !== project_manager.projectId) throw new UserError(`run "${input.runId}" is not a run of this ProjectPlaybooksManager's project`);
     const comment = input.comment.trim();
     if (!comment) throw new UserError("comment is empty: it must carry the human's answer, word for word. Ask them with your interactive question tool first.");
     const gate = run.gates.find((candidate) => candidate.id === input.gateId);
@@ -7488,7 +7488,7 @@ export class Runtime {
     return gate;
   }
 
-  /** Brings a deferred gate back to Needs you by hand (the panel, or the Sidekick for the human). Idempotent: false when it was not deferred. */
+  /** Brings a deferred gate back to Needs you by hand (the panel, or the ProjectPlaybooksManager for the human). Idempotent: false when it was not deferred. */
   async returnGate(runId: string, gateId: string, by: string, note: string | null, returnedBy: string, actor?: string): Promise<boolean> {
     if (!this.store.get(runId)) throw new UserError(`unknown run "${runId}"`);
     const done = await this.store.mutate(runId, (current) => engine.returnGate(current, gateId, returnedBy, note ? `${by}: ${note}` : by, nowIso()));
@@ -7511,7 +7511,7 @@ export class Runtime {
 
   /**
    * One pass over the deferred gates, from the event scan: a gate whose reminder date or tracked condition came is returned to
-   * review and announced (gate.returned, which the Sidekick watches by default). Reads persisted run state only, never chat, so
+   * review and announced (gate.returned, which the ProjectPlaybooksManager watches by default). Reads persisted run state only, never chat, so
    * it works across a restart and cannot be fooled by wording. Conditions of "manual" are never checked: they are brought back by hand.
    */
   private async deferralPass(now: number): Promise<void> {
@@ -7547,8 +7547,8 @@ export class Runtime {
     if (!run) throw new UserError(`unknown run "${runId}"`);
     if (await this.belongsToRun(agent)) throw new UserError(`${what} is for agents outside the runs: a run's own manager, step or gate agent cannot set its gates aside. The human does it in the panel, or through the agent they talk to.`);
     if ((await gatesOnBehalfSetting(run.workspaceDir)) === "deny") throw new UserError(`${what} on behalf of the human is turned off here (gates: { on_behalf: deny } in defaults/main.yaml): the human does it in the panel`);
-    const sidekick = await this.sidekickRegistry.findByAgent(agent.id);
-    if (sidekick && run.projectId !== sidekick.projectId) throw new UserError(`run "${runId}" is not a run of this Sidekick's project`);
+    const project_manager = await this.projectManagerRegistry.findByAgent(agent.id);
+    if (project_manager && run.projectId !== project_manager.projectId) throw new UserError(`run "${runId}" is not a run of this ProjectPlaybooksManager's project`);
     return { run, by: `agent ${agent.title?.trim() || agent.id} on behalf of the human` };
   }
 
@@ -7578,118 +7578,118 @@ export class Runtime {
     return false;
   }
 
-  /** `sidekick_handoff`: saves the Sidekick's ledger; with `restart`, its conversation is compacted when its turn ends (the same agent: no new one). */
-  async sidekickHandoff(agentId: string, summary: string, restart: boolean): Promise<string> {
-    const found = await this.sidekickRegistry.findByAgent(agentId);
-    if (!found) throw new UserError("only a Sidekick can hand off");
-    await this.sidekickRegistry.write(found.projectId, { ...found.record, handoff: summary });
+  /** `save_decision_ledger`: saves the ProjectPlaybooksManager's ledger; with `restart`, its conversation is compacted when its turn ends (the same agent: no new one). */
+  async projectManagerHandoff(agentId: string, summary: string, restart: boolean): Promise<string> {
+    const found = await this.projectManagerRegistry.findByAgent(agentId);
+    if (!found) throw new UserError("only a ProjectPlaybooksManager can hand off");
+    await this.projectManagerRegistry.write(found.projectId, { ...found.record, handoff: summary });
     if (!restart) return "Saved. The plugin keeps it through a compaction of your conversation and gives it back to you after.";
-    this.sidekickCompactNext.add(agentId);
+    this.projectManagerCompactNext.add(agentId);
     return "Saved. End your turn now: the plugin compacts your conversation (you stay the same agent) and gives you the ledger back.";
   }
 
   /**
-   * The safety net: replaces a Sidekick by a new agent that starts from its saved hand-off. The old agent is archived
-   * first, and only when that worked is the new one created, all under the project's lock: never two live Sidekicks.
+   * The safety net: replaces a ProjectPlaybooksManager by a new agent that starts from its saved hand-off. The old agent is archived
+   * first, and only when that worked is the new one created, all under the project's lock: never two live ProjectPlaybooksManagers.
    */
-  private replaceSidekick(projectId: string, record: { workspaceId: string; agentId: string; handoff?: string | undefined }, why: string): Promise<unknown> {
-    return this.serialSidekick(projectId, async () => {
-      const current = await this.sidekickRegistry.read(projectId);
+  private replaceProjectPlaybooksManager(projectId: string, record: { workspaceId: string; agentId: string; handoff?: string | undefined }, why: string): Promise<unknown> {
+    return this.serialProjectPlaybooksManager(projectId, async () => {
+      const current = await this.projectManagerRegistry.read(projectId);
       // Already replaced by someone else (a restart, a concurrent trigger): nothing to do.
       if (!current || current.agentId !== record.agentId) return;
-      this.forgetSidekick(record.agentId);
+      this.forgetProjectPlaybooksManager(record.agentId);
       const project = { ...(await this.projectOf(record.workspaceId)), projectId };
-      const load = await loadSidekick(project.root, { projectId });
+      const load = await loadProjectPlaybooksManager(project.root, { projectId });
       if (load.configured && !load.config) return;
-      const settings = load.config ? load : { ...load, config: { watch: DEFAULT_SIDEKICK_WATCH } };
-      console.warn(`[playbooks] Sidekick ${record.agentId} of project ${projectId} is replaced by a new agent: ${why}`);
+      const settings = load.config ? load : { ...load, config: { watch: DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH } };
+      console.warn(`[playbooks] ProjectPlaybooksManager ${record.agentId} of project ${projectId} is replaced by a new agent: ${why}`);
       await this.api().agents.ref(record.agentId).archive();
-      await this.launchSidekick(project, settings, current, current.handoff, !load.configured);
+      await this.launchProjectPlaybooksManager(project, settings, current, current.handoff, !load.configured);
     });
   }
 
   /**
-   * Sends `/compact` to an idle Sidekick (like the managers': a message the provider runs as a command), with its saved
+   * Sends `/compact` to an idle ProjectPlaybooksManager (like the managers': a message the provider runs as a command), with its saved
    * ledger in the instructions. Returns true when the compaction started or the agent was replaced; false when there is
    * nothing to do. When the send fails (no compaction for this provider) the agent is replaced instead, safely.
    */
-  private async compactSidekick(projectId: string, record: { workspaceId: string; agentId: string; handoff?: string | undefined }, used: number): Promise<boolean> {
+  private async compactProjectPlaybooksManager(projectId: string, record: { workspaceId: string; agentId: string; handoff?: string | undefined }, used: number): Promise<boolean> {
     const agentId = record.agentId;
-    this.sidekickCompacting.add(agentId);
+    this.projectManagerCompacting.add(agentId);
     this.busyManagers.add(agentId);
     try {
-      await this.api().agents.ref(agentId).send(sidekickCompactCommand(record.handoff));
-      console.log(`[playbooks] Sidekick ${agentId} of project ${projectId} is compacting its conversation (${used} tokens)`);
+      await this.api().agents.ref(agentId).send(projectManagerCompactCommand(record.handoff));
+      console.log(`[playbooks] ProjectPlaybooksManager ${agentId} of project ${projectId} is compacting its conversation (${used} tokens)`);
       return true;
     } catch (error) {
-      this.sidekickCompacting.delete(agentId);
+      this.projectManagerCompacting.delete(agentId);
       this.busyManagers.delete(agentId);
-      console.error(`[playbooks] could not compact Sidekick ${agentId}:`, errorText(error));
-      await this.replaceSidekick(projectId, record, "compaction is not available");
+      console.error(`[playbooks] could not compact ProjectPlaybooksManager ${agentId}:`, errorText(error));
+      await this.replaceProjectPlaybooksManager(projectId, record, "compaction is not available");
       return true;
     }
   }
 
   /**
-   * A Sidekick's own turn ended, or a subagent of one did. Subagents' finish notices wait until the
-   * Sidekick is idle (so they never cut into a question to the human); a Sidekick past its context
-   * threshold is compacted (the same agent), and replaced only as a safety net (see replaceSidekick).
+   * A ProjectPlaybooksManager's own turn ended, or a subagent of one did. Subagents' finish notices wait until the
+   * ProjectPlaybooksManager is idle (so they never cut into a question to the human); a ProjectPlaybooksManager past its context
+   * threshold is compacted (the same agent), and replaced only as a safety net (see replaceProjectPlaybooksManager).
    */
-  private async onSidekickTurnEnded(agentId: string, parentAgentId: string | null, outcome: string): Promise<boolean> {
+  private async onProjectPlaybooksManagerTurnEnded(agentId: string, parentAgentId: string | null, outcome: string): Promise<boolean> {
     if (parentAgentId) {
-      const parent = await this.sidekickRegistry.findByAgent(parentAgentId);
+      const parent = await this.projectManagerRegistry.findByAgent(parentAgentId);
       if (!parent) return false;
       const notice = `[playbooks] Subagent ${agentId.slice(0, 8)} finished its turn (${outcome}); read its report with get_agent_activity (limit 1).`;
-      const sidekick = await this.api().agents.ref(parentAgentId).refresh().catch(() => null);
-      if (sidekick?.agent.status === "idle") {
+      const project_manager = await this.api().agents.ref(parentAgentId).refresh().catch(() => null);
+      if (project_manager?.agent.status === "idle") {
         await this.api().agents.ref(parentAgentId).send(notice);
         await this.scheduleSubagentArchive(agentId, parent.projectId, parent.record).catch((error) => console.error("[playbooks] could not schedule the subagent workspace archive:", errorText(error)));
       } else {
-        this.sidekickHeld.set(parentAgentId, [...(this.sidekickHeld.get(parentAgentId) ?? []), notice]);
-        this.sidekickHeldAgents.set(parentAgentId, [...(this.sidekickHeldAgents.get(parentAgentId) ?? []), agentId]);
+        this.projectManagerHeld.set(parentAgentId, [...(this.projectManagerHeld.get(parentAgentId) ?? []), notice]);
+        this.projectManagerHeldAgents.set(parentAgentId, [...(this.projectManagerHeldAgents.get(parentAgentId) ?? []), agentId]);
       }
       return true;
     }
-    const own = await this.sidekickRegistry.findByAgent(agentId);
+    const own = await this.projectManagerRegistry.findByAgent(agentId);
     if (!own) return false;
     // Its turn is over: not busy any more (an end-of-turn send below starts a new one), and held event notices can go out.
     this.busyManagers.delete(agentId);
     const project = await this.projectOf(own.record.workspaceId).catch(() => null);
-    const sidekickConfig = project ? (await loadSidekick(project.root, { projectId: own.projectId })).config : null;
-    if (outcome !== "canceled" && (await this.failOverSidekick(own, sidekickConfig, outcome))) return true;
-    const limits = sidekickLimits(sidekickConfig);
+    const projectManagerConfig = project ? (await loadProjectPlaybooksManager(project.root, { projectId: own.projectId })).config : null;
+    if (outcome !== "canceled" && (await this.failOverProjectPlaybooksManager(own, projectManagerConfig, outcome))) return true;
+    const limits = projectManagerLimits(projectManagerConfig);
     // A zero (or missing) reading is the one right after a compaction: not a size.
     const used = (await this.api().agents.ref(agentId).refresh().catch(() => null))?.agent.lastUsage?.contextWindowUsedTokens ?? 0;
     let afterCompaction = false;
-    if (this.sidekickCompacting.delete(agentId)) {
+    if (this.projectManagerCompacting.delete(agentId)) {
       // The turn that just ended is the compaction.
       if (outcome === "failed" || used > limits.hard) {
-        await this.replaceSidekick(own.projectId, own.record, outcome === "failed" ? "its compaction failed" : `its context is still ${used} tokens after the compaction (hard limit ${limits.hard})`);
+        await this.replaceProjectPlaybooksManager(own.projectId, own.record, outcome === "failed" ? "its compaction failed" : `its context is still ${used} tokens after the compaction (hard limit ${limits.hard})`);
         await this.bus.flush();
         return true;
       }
-      if (used > limits.compact) this.sidekickCompactedAt.set(agentId, used);
-      else this.sidekickCompactedAt.delete(agentId);
-      this.sidekickSwept.delete(agentId);
+      if (used > limits.compact) this.projectManagerCompactedAt.set(agentId, used);
+      else this.projectManagerCompactedAt.delete(agentId);
+      this.projectManagerSwept.delete(agentId);
       afterCompaction = outcome === "completed";
-    } else if (outcome === "completed" && (this.sidekickCompactNext.delete(agentId) || used > Math.max(limits.compact, (this.sidekickCompactedAt.get(agentId) ?? 0) * 1.25))) {
+    } else if (outcome === "completed" && (this.projectManagerCompactNext.delete(agentId) || used > Math.max(limits.compact, (this.projectManagerCompactedAt.get(agentId) ?? 0) * 1.25))) {
       // Idle and past the threshold: compact this same agent; held notices wait for the end of the compaction.
-      if (await this.compactSidekick(own.projectId, own.record, used)) return true;
+      if (await this.compactProjectPlaybooksManager(own.projectId, own.record, used)) return true;
     }
-    const parts = this.sidekickHeld.get(agentId) ?? [];
-    const toldAbout = this.sidekickHeldAgents.get(agentId) ?? [];
-    this.sidekickHeld.delete(agentId);
-    this.sidekickHeldAgents.delete(agentId);
-    if (afterCompaction) parts.unshift(sidekickCompactedNote((await this.sidekickRegistry.read(own.projectId))?.handoff));
-    // End-of-turn sweep: open gates waiting for a human that this Sidekick was not yet told about.
-    const swept = this.sidekickSwept.get(agentId) ?? new Set<string>();
-    this.sidekickSwept.set(agentId, swept);
+    const parts = this.projectManagerHeld.get(agentId) ?? [];
+    const toldAbout = this.projectManagerHeldAgents.get(agentId) ?? [];
+    this.projectManagerHeld.delete(agentId);
+    this.projectManagerHeldAgents.delete(agentId);
+    if (afterCompaction) parts.unshift(projectManagerCompactedNote((await this.projectManagerRegistry.read(own.projectId))?.handoff));
+    // End-of-turn sweep: open gates waiting for a human that this ProjectPlaybooksManager was not yet told about.
+    const swept = this.projectManagerSwept.get(agentId) ?? new Set<string>();
+    this.projectManagerSwept.set(agentId, swept);
     const open = this.store.list().filter((run) => run.projectId === own.projectId && !run.archivedAt).flatMap((run) => run.gates.filter(needsReview).map((gate) => ({ runId: run.id, gate })));
     const fresh = open.filter(({ runId, gate }) => !swept.has(`${runId}:${gate.id}`));
     for (const key of [...swept]) if (!open.some(({ runId, gate }) => `${runId}:${gate.id}` === key)) swept.delete(key);
     if (fresh.length > 0) {
       for (const { runId, gate } of fresh) swept.add(`${runId}:${gate.id}`);
-      parts.push(sidekickGateSweep(fresh.map(({ runId, gate }) => ({ runId, gateId: gate.id, stepId: gate.stepId }))));
+      parts.push(projectManagerGateSweep(fresh.map(({ runId, gate }) => ({ runId, gateId: gate.id, stepId: gate.stepId }))));
     }
     if (parts.length > 0) {
       this.busyManagers.add(agentId);
@@ -7704,21 +7704,21 @@ export class Runtime {
     return true;
   }
 
-  // ---------------------------------------------------------------- Sidekick subagent workspaces
+  // ---------------------------------------------------------------- ProjectPlaybooksManager subagent workspaces
 
-  /** `sidekick.subagents.archive_workspace` and `archive_after`, with their defaults (on, 10 minutes). */
+  /** `project_manager.subagents.archive_workspace` and `archive_after`, with their defaults (on, 10 minutes). */
   private subagentArchiveSetting(config: { subagents?: { archiveWorkspace?: boolean; archiveAfterMs?: number } } | null | undefined): { archive: boolean; afterMs: number } {
     return { archive: config?.subagents?.archiveWorkspace ?? true, afterMs: config?.subagents?.archiveAfterMs ?? this.options.subagentArchiveAfterMs ?? DEFAULT_SUBAGENT_ARCHIVE_AFTER_MS };
   }
 
   /**
-   * A Sidekick was told that its subagent finished: its hidden workspace is archived after the grace period, unless
-   * the project's `sidekick.subagents.archive_workspace` is false. The due time is saved, so a restart keeps it, and a
-   * new finish of the same subagent moves it back. Only a subagent of a Sidekick gets here (its parent is the Sidekick).
+   * A ProjectPlaybooksManager was told that its subagent finished: its hidden workspace is archived after the grace period, unless
+   * the project's `project_manager.subagents.archive_workspace` is false. The due time is saved, so a restart keeps it, and a
+   * new finish of the same subagent moves it back. Only a subagent of a ProjectPlaybooksManager gets here (its parent is the ProjectPlaybooksManager).
    */
   private async scheduleSubagentArchive(subagentId: string, projectId: string, record: { workspaceId: string }): Promise<void> {
     const project = await this.projectOf(record.workspaceId).catch(() => null);
-    const setting = this.subagentArchiveSetting(project ? (await loadSidekick(project.root, { projectId })).config : null);
+    const setting = this.subagentArchiveSetting(project ? (await loadProjectPlaybooksManager(project.root, { projectId })).config : null);
     if (!setting.archive) return;
     const subagent = (await this.api().agents.ref(subagentId).refresh().catch(() => null))?.agent;
     if (!subagent?.workspaceId || subagent.archivedAt) return;
@@ -7744,7 +7744,7 @@ export class Runtime {
   }
 
   /**
-   * The grace period of a Sidekick subagent is over: archives the subagent and its workspace when every guard
+   * The grace period of a ProjectPlaybooksManager subagent is over: archives the subagent and its workspace when every guard
    * holds (`subagentWorkspaceRefusal`: a hidden Paseo worktree made for it, never a checkout of the project or a
    * run's workspace; nothing else in it; nothing running; no uncommitted changes; no unpushed commits).
    * Otherwise the workspace is kept and the reason is logged. The entry is gone either way: a new finish of the subagent starts a new grace.
@@ -7755,20 +7755,20 @@ export class Runtime {
     this.subagentArchiveTimers.delete(subagentId);
     const outcome = await this.trySubagentArchive(entry).catch((error: unknown) => ({ archived: false, reason: `could not check: ${errorText(error)}` }));
     await this.subagentArchives.remove(subagentId);
-    if (outcome.archived) console.log(`[playbooks] workspace ${entry.workspaceId} of Sidekick subagent ${subagentId} archived (sidekick.subagents.archive_workspace)`);
-    else console.error(`[playbooks] workspace ${entry.workspaceId} of Sidekick subagent ${subagentId} kept: ${outcome.reason}`);
+    if (outcome.archived) console.log(`[playbooks] workspace ${entry.workspaceId} of ProjectPlaybooksManager subagent ${subagentId} archived (project_manager.subagents.archive_workspace)`);
+    else console.error(`[playbooks] workspace ${entry.workspaceId} of ProjectPlaybooksManager subagent ${subagentId} kept: ${outcome.reason}`);
     return outcome;
   }
 
   private async trySubagentArchive(entry: { agentId: string; workspaceId: string; projectId: string }): Promise<{ archived: boolean; reason: string }> {
     const keep = (reason: string) => ({ archived: false, reason });
-    const sidekick = await this.sidekickRegistry.read(entry.projectId);
-    if (!sidekick) return keep("the project has no Sidekick any more");
-    const project = await this.projectOf(sidekick.workspaceId).catch(() => null);
-    if (!project) return keep("the Sidekick's workspace is gone, so the project root is unknown");
-    if (!this.subagentArchiveSetting((await loadSidekick(project.root, { projectId: entry.projectId })).config).archive) return keep("sidekick.subagents.archive_workspace is off");
+    const project_manager = await this.projectManagerRegistry.read(entry.projectId);
+    if (!project_manager) return keep("the project has no ProjectPlaybooksManager any more");
+    const project = await this.projectOf(project_manager.workspaceId).catch(() => null);
+    if (!project) return keep("the ProjectPlaybooksManager's workspace is gone, so the project root is unknown");
+    if (!this.subagentArchiveSetting((await loadProjectPlaybooksManager(project.root, { projectId: entry.projectId })).config).archive) return keep("project_manager.subagents.archive_workspace is off");
     const subagent = (await this.api().agents.ref(entry.agentId).refresh().catch(() => null))?.agent;
-    if (subagent && (subagent as { parentAgentId?: string | null }).parentAgentId !== sidekick.agentId) return keep("the agent is not a subagent of the project's Sidekick");
+    if (subagent && (subagent as { parentAgentId?: string | null }).parentAgentId !== project_manager.agentId) return keep("the agent is not a subagent of the project's ProjectPlaybooksManager");
     if (subagent && subagent.workspaceId !== entry.workspaceId) return keep("the agent is not in the recorded workspace any more");
     const workspace = await this.workspaceOf(entry.workspaceId);
     if (!workspace) return keep("the workspace no longer exists or is already archived");
@@ -7777,7 +7777,7 @@ export class Runtime {
     const directory = workspace.workspaceDirectory ?? null;
     const refusal = subagentWorkspaceRefusal({
       workspace: { id: workspace.id, kind: workspace.workspaceKind, background: workspace.background ?? null, worktreeSlug: workspace.worktreeSlug ?? null, directory },
-      sidekickWorkspaceId: sidekick.workspaceId,
+      projectManagerWorkspaceId: project_manager.workspaceId,
       projectRoot: project.root,
       runWorkspaceIds: this.store.list().map((run) => run.workspaceId),
       otherAgents,

@@ -2,7 +2,7 @@ import { defineTranslations } from "@getpaseo/plugin/client";
 import { cardsEn, cardsFr, cardsZh } from "./i18n-cards";
 import { detailEn, detailFr, detailZh } from "./i18n-detail";
 import { analyticsEn, analyticsFr, analyticsZh } from "./i18n-analytics";
-import { sidekickEn, sidekickFr, sidekickZh } from "./i18n-sidekick";
+import { projectManagerEn, projectManagerFr, projectManagerZh } from "./i18n-project_manager";
 import { graphEn, graphFr, graphZh } from "./i18n-graph";
 import { burnEn, burnFr, burnZh } from "./i18n-burn";
 import { shellEn, shellFr, shellZh } from "./i18n-shell";
@@ -214,7 +214,7 @@ export const messages = defineTranslations({
       cards: cardsEn,
       detail: detailEn,
       analytics: analyticsEn,
-      sidekick: sidekickEn,
+      project_manager: projectManagerEn,
       shell: shellEn,
       graph: graphEn,
     },
@@ -415,7 +415,7 @@ export const messages = defineTranslations({
       cards: cardsFr,
       detail: detailFr,
       analytics: analyticsFr,
-      sidekick: sidekickFr,
+      project_manager: projectManagerFr,
       shell: shellFr,
       graph: graphFr,
     },
@@ -615,7 +615,7 @@ export const messages = defineTranslations({
       cards: cardsZh,
       detail: detailZh,
       analytics: analyticsZh,
-      sidekick: sidekickZh,
+      project_manager: projectManagerZh,
       shell: shellZh,
       graph: graphZh,
     },
