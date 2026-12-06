@@ -490,7 +490,7 @@ describe("a project's ProjectPlaybooksManager", () => {
     expect(created.agents).toHaveLength(1);
     expect(created.agents[0]!.options.background).toBe(false);
     expect(created.agents[0]!.options.config.provider).toBe("codex/test-model");
-    expect(created.agents[0]!.options.prompt).toContain('You are the Playbooks Project Playbooks Manager of the project "SHOP"');
+    expect(created.agents[0]!.options.prompt).toContain('You are the Project Playbooks Manager of the project "SHOP"');
     expect(await runtime.openProjectManager("shop")).toMatchObject({ agentId: "agent-1", created: false });
     state["agent-1"] = { status: "running", used: 0 };
     expect(await runtime.projectManagerStatuses()).toEqual([{ projectId: "shop", status: "running" }]);

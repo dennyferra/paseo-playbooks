@@ -176,7 +176,7 @@ export function projectManagerGateSweep(gates: Array<{ runId: string; gateId: st
 
 /** The `/compact` command sent to a ProjectPlaybooksManager whose context grew past the threshold: what the summary must keep, with the saved ledger. */
 export function projectManagerCompactCommand(ledger: string | undefined): string {
-  const keep = "Keep the Playbooks ProjectPlaybooksManager's rules, the open questions to the human, the subagents and pull requests in flight, and what to check next.";
+  const keep = "Keep the Project Playbooks Manager's rules, the open questions to the human, the subagents and pull requests in flight, and what to check next.";
   return ledger ? `/compact ${keep} Keep this decision ledger verbatim:\n${ledger}` : `/compact ${keep}`;
 }
 
