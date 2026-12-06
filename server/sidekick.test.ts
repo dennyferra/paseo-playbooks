@@ -288,7 +288,7 @@ async function setup(projects: Record<string, boolean>, options: { debounceMs?: 
 }
 
 describe("a project's Sidekick", () => {
-  async function verifiedLaunchFixture() {
+  async function verifiedLaunchFixture(playbookOptions = "") {
     const fixture = await setup({ shop: false });
     const { roots, dir, paseo, runtime, created } = fixture;
     const root = roots.shop!;
@@ -296,7 +296,7 @@ describe("a project's Sidekick", () => {
     git("init", "-q", "-b", "main");
     git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "old local base", "--allow-empty");
     const old = git("rev-parse", "HEAD");
-    await write(root, `${PLAYBOOKS}/verified.yaml`, "title: Verified launch\ninputs: { issue: { required: true } }\nsteps:\n  - id: wait\n    gate: { question: Ready? }\n");
+    await write(root, `${PLAYBOOKS}/verified.yaml`, playbookOptions + "title: Verified launch\ninputs: { issue: { required: true } }\nsteps:\n  - id: wait\n    gate: { question: Ready? }\n");
     git("add", ".");
     git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "publish playbook");
     const sha = git("rev-parse", "HEAD");
@@ -305,7 +305,7 @@ describe("a project's Sidekick", () => {
     git("remote", "add", "origin", remote);
     git("reset", "--hard", old);
     const manager = await runtime.openProjectManager("shop");
-    const terminal = { cleanup: 0, calls: 0, mismatch: false, failManager: false, failProvision: false, hold: Promise.resolve() };
+    const terminal = { cleanup: 0, calls: 0, mismatch: false, failManager: false, failProvision: false, loseWorkspaceResponse: false, hideWorkspace: false, hold: Promise.resolve() };
     const ref = paseo.workspaces.ref;
     const create = paseo.workspaces.create;
     let target: ReturnType<typeof ref> | undefined;
@@ -314,6 +314,11 @@ describe("a project's Sidekick", () => {
     paseo.workspaces.ref = (id) => id === targetId && target ? target : ref(id);
     paseo.workspaces.create = async (options) => {
       if (options.source.kind !== "worktree") return create(options);
+      if (target && options.idempotencyKey === created.workspaces[1]?.idempotencyKey) {
+        expect(options).toEqual(created.workspaces[1]);
+        terminal.hideWorkspace = false;
+        return target;
+      }
       created.workspaces.push(options);
       git("worktree", "add", "-qb", options.source.branchName, checkout, options.source.refName);
       const base = ref("ws-shop");
@@ -344,10 +349,11 @@ describe("a project's Sidekick", () => {
           },
         },
       });
+      if (terminal.loseWorkspaceResponse) throw new Error("workspace creation response lost");
       return target;
     };
     Object.assign(paseo.workspaces, {
-      list: async () => ({ entries: (await Promise.all([ref(manager.workspaceId).refresh(), target?.refresh()])).filter(Boolean), pageInfo: { nextCursor: null } }),
+      list: async () => ({ entries: (await Promise.all([ref(manager.workspaceId).refresh(), (terminal.hideWorkspace ? undefined : target?.refresh())])).filter(Boolean), pageInfo: { nextCursor: null } }),
     });
     const call = (request_id?: string, service = runtime) => sidekickStartTools(service).find(({ name }) => name === "start_playbook")!.execute({ playbook: "verified", inputs: { issue: "T-1" }, autoStart: true, request_id }, {
       agent: { id: manager.agentId, workspaceId: manager.workspaceId, cwd: root },
@@ -355,7 +361,7 @@ describe("a project's Sidekick", () => {
     const recover = (service: Runtime, runId: string) => runTools(service).find(({ name }) => name === "recover_launch")!.execute({
       runId, workspaceId: targetId, playbook: "verified", inputs: { issue: "T-1" },
     }, { agent: { id: manager.agentId, workspaceId: manager.workspaceId, cwd: root } } as never);
-    return { ...fixture, call, recover, terminal, sha, git, targetId };
+    return { ...fixture, call, recover, terminal, remote, sha, git, targetId };
   }
 
   it("starts from the fetched origin commit and creates only one workspace and manager during a cold launch", async () => {
@@ -417,6 +423,50 @@ describe("a project's Sidekick", () => {
     expect(store.get(launch.runId)).toMatchObject({ workspaceId: "verified-workspace", managerAgentId: "agent-2" });
   });
 
+  it("replays the exact workspace create request after the response is lost and the plugin reloads", async () => {
+    const { call, created, terminal, store, paseo } = await verifiedLaunchFixture();
+    terminal.loseWorkspaceResponse = terminal.hideWorkspace = true;
+    await expect(call("lost")).resolves.toMatchObject({ isError: true, text: expect.stringContaining("workspace creation response lost") });
+    expect(created.workspaces[1]?.idempotencyKey).toMatch(/^playbooks:workspace:run_/);
+    const reloaded = new Runtime(store);
+    runtimes.push(reloaded);
+    await reloaded.attach(paseo as never);
+    await expect(call("lost", reloaded)).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace", managerAgentId: "agent-2" } });
+    expect(created.workspaces).toHaveLength(2);
+    expect(created.agents).toHaveLength(2);
+    expect(store.list()).toHaveLength(1);
+  });
+
+  it("pins a private run worktree even when origin advances during provisioning", async () => {
+    const { call, git, remote, sha, terminal, store } = await verifiedLaunchFixture("isolation: { mode: worktree }\n");
+    let release!: () => void;
+    terminal.hold = new Promise((resolve) => { release = resolve; });
+    const pending = call();
+    try {
+      await vi.waitFor(() => expect(terminal.calls).toBe(1));
+      git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "advance origin", "--allow-empty");
+      git("push", "--quiet", "--force", remote, "main");
+    } finally {
+      release();
+    }
+    await expect(pending).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace" } });
+    expect(store.list()[0]).toMatchObject({ worktree: { baseSha: sha }, definition: { source: "origin", ref: "origin/main", sha } });
+  });
+
+  it("recovers a verified managerless launch after the plugin reloads", async () => {
+    const { call, recover, created, terminal, store, paseo } = await verifiedLaunchFixture("manager: { mode: none }\n");
+    terminal.failProvision = true;
+    await expect(call()).resolves.toMatchObject({ isError: true });
+    const launch = (created.workspaces[1]!.metadata as Record<string, { runId: string }>)["playbooks.launch"]!;
+    const reloaded = new Runtime(store);
+    runtimes.push(reloaded);
+    await reloaded.attach(paseo as never);
+    terminal.failProvision = false;
+    await expect(recover(reloaded, launch.runId)).resolves.toMatchObject({ structuredContent: { managerAgentId: "", runId: launch.runId } });
+    expect(store.get(launch.runId)).toMatchObject({ workspaceId: "verified-workspace", workspaceCreated: false });
+    expect(created.agents).toHaveLength(1);
+  });
+
   it("does not start a manager or worktree when the origin ref cannot be verified", async () => {
     const { call, created, git } = await verifiedLaunchFixture();
     git("remote", "set-url", "origin", "/nonexistent-playbooks-test-origin");
@@ -450,14 +500,14 @@ describe("a project's Sidekick", () => {
     expect(created.workspaces).toHaveLength(2);
   });
 
-  it("keeps a failed kickoff queued on the saved run and wakes only its original manager", async () => {
-    const { call, created, store, failSend, runtime, sent } = await verifiedLaunchFixture();
+  it("retries a saved kickoff on the watchdog even with nudges disabled", async () => {
+    const { call, created, store, failSend, runtime, sent } = await verifiedLaunchFixture("manager: { nudge: { enabled: false } }\n");
     failSend.on = true;
     await expect(call()).resolves.toMatchObject({ structuredContent: { managerAgentId: "agent-2", reused: false } });
     const [run] = store.list();
     expect(run?.managerRecoveryPrompt).toContain("verified origin checkout");
     failSend.on = false;
-    await runtime.deliver(run!.id);
+    await (runtime as never as { watchManagers(now: number, current: () => boolean): Promise<void> }).watchManagers(Date.now(), () => true);
     expect(store.get(run!.id)?.managerRecoveryPrompt).toBeNull();
     expect(sent.filter(({ agentId }) => agentId === "agent-2")).toHaveLength(1);
     expect(created.agents).toHaveLength(2);
