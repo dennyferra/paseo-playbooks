@@ -141,7 +141,7 @@ export function StartForm(props: {
         return;
       }
       if (result.status === "preparing") {
-        toast.show(t("form.preparingSandbox"));
+        toast.show(t("form.waitingForWorkspace"));
         props.onStarted({ workspaceId: result.workspaceId, managerAgentId: "", sameWorkspace: false });
         return;
       }

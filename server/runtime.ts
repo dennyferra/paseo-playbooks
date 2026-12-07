@@ -8326,22 +8326,19 @@ export class Runtime {
       }
     }
     const workspace = this.api().workspaces.ref(created.id);
-    const execution = reportWorkspace && (await workspace.refresh())?.metadata?.["kubernetes-sandbox.execution"];
-    const sandboxed = execution && typeof execution === "object" && !Array.isArray(execution) &&
-      typeof execution.connectionId === "string" && typeof execution.profile === "string";
     const setStartup = async (state: string | null) => {
       await workspace.setMetadata({ "playbooks.manager-startup": state }).catch((error: unknown) =>
         console.warn("[playbooks] could not update manager startup status:", errorText(error)));
     };
-    if (sandboxed) {
+    if (reportWorkspace) {
       await setStartup("preparing");
-      reportWorkspace?.({ status: "preparing", workspaceId: created.id, runId });
+      reportWorkspace({ status: "preparing", workspaceId: created.id, runId });
       try {
         await this.awaitVerifiedWorkspace(created.id);
       } catch (error) {
         await setStartup("preflight-failed");
-        console.warn(`[playbooks] sandbox readiness failed for ${runId} in ${created.id}:`, errorText(error));
-        throw new UserError(`Launch ${runId} kept workspace ${created.id}. Sandbox readiness check failed: ${errorText(error)}`);
+        console.warn(`[playbooks] workspace readiness failed for ${runId} in ${created.id}:`, errorText(error));
+        throw new UserError(`Launch ${runId} kept workspace ${created.id}. Workspace readiness check failed: ${errorText(error)}`);
       }
       await setStartup("starting");
     }
@@ -8357,10 +8354,10 @@ export class Runtime {
         },
         prompt: managerKickoff(playbook, inputs),
       });
-      if (sandboxed) await setStartup(null);
+      if (reportWorkspace) await setStartup(null);
       return { status: "started" as const, workspaceId: created.id, managerAgentId: manager.id, runId };
     } catch (error) {
-      if (sandboxed) await setStartup("manager-failed");
+      if (reportWorkspace) await setStartup("manager-failed");
       if (!durableKickoff) throw error;
       throw new UserError(`Launch ${runId} kept workspace ${created.id}. Manager kickoff could not be confirmed. Inspect that workspace and run before recovering the launch.`);
     }

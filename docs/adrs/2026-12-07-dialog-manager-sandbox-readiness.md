@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by [2026-12-07-dialog-workspace-readiness.md](2026-12-07-dialog-workspace-readiness.md)
 
 ## Context
 

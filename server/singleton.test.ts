@@ -315,7 +315,7 @@ describe("standalone launch recovery", () => {
     return setup({ "recover.yaml": body });
   }
 
-  it.each([true, false])("waits for the sandbox before creating a dialog manager (ready: %s)", async (ready) => {
+  it.each([true, false])("waits for the workspace before creating a dialog manager (ready: %s)", async (ready) => {
     const { runtime, paseo } = await recoveryFixture();
     const launch = { workspaceId: "ws1", playbook: input.playbook, inputs: input.inputs, force: false };
     let release!: () => void;
@@ -329,14 +329,11 @@ describe("standalone launch recovery", () => {
       if (id !== "wt1") return original;
       return {
         ...original,
-        refresh: async () => ({ ...await original.refresh(), metadata: {
-          "kubernetes-sandbox.execution": { connectionId: "standard", profile: "standard" },
-        } }),
         setMetadata,
         terminals: { create: async ({ args }: { args: string[] }) => ({
           capture: async () => {
             await wait;
-            if (!ready) throw new Error("sandbox unavailable");
+            if (!ready) throw new Error("workspace unavailable");
             return { lines: [args.at(-1)] };
           },
           kill,
