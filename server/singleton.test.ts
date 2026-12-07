@@ -315,6 +315,45 @@ describe("standalone launch recovery", () => {
     return setup({ "recover.yaml": body });
   }
 
+  it.each([true, false])("waits for the sandbox before creating a dialog manager (ready: %s)", async (ready) => {
+    const { runtime, paseo } = await recoveryFixture();
+    const launch = { workspaceId: "ws1", playbook: input.playbook, inputs: input.inputs, force: false };
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => { release = resolve; });
+    const dispatch = vi.fn(async () => ({ id: "manager", send: async () => undefined }));
+    const setMetadata = vi.fn(async (_patch: Record<string, unknown>) => {});
+    const kill = vi.fn(async () => {});
+    const ref = paseo.workspaces.ref;
+    vi.spyOn(paseo.workspaces, "ref").mockImplementation((id) => {
+      const original = ref(id);
+      if (id !== "wt1") return original;
+      return {
+        ...original,
+        refresh: async () => ({ ...await original.refresh(), metadata: {
+          "kubernetes-sandbox.execution": { connectionId: "standard", profile: "standard" },
+        } }),
+        setMetadata,
+        terminals: { create: async ({ args }: { args: string[] }) => ({
+          capture: async () => {
+            await wait;
+            if (!ready) throw new Error("sandbox unavailable");
+            return { lines: [args.at(-1)] };
+          },
+          kill,
+        }) },
+      };
+    });
+    vi.spyOn(paseo.workspaces, "create").mockResolvedValue({ id: "wt1", agents: { create: dispatch } });
+    await expect(runtime.startFromDialog(launch)).resolves.toMatchObject({ status: "preparing", workspaceId: "wt1" });
+    expect(dispatch).not.toHaveBeenCalled();
+    await expect(runtime.startFromDialog(launch)).resolves.toMatchObject({ status: "duplicate" });
+    release();
+    const finalState = ready ? null : "preflight-failed";
+    await until(() => setMetadata.mock.calls.some(([patch]) => patch["playbooks.manager-startup"] === finalState));
+    expect(kill).toHaveBeenCalledOnce();
+    expect(dispatch).toHaveBeenCalledTimes(ready ? 1 : 0);
+  });
+
   it.each(["explicit recovery", "late kickoff"])("keeps an ambiguous manager kickoff across reload for %s", async (pathToRun) => {
     const { dir, runtime, store, paseo, listedAgents, sent } = await recoveryFixture();
     initializeBranch(dir);

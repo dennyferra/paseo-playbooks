@@ -7151,6 +7151,12 @@ export class Runtime {
     return started;
   }
 
+  async startFromDialog(input: Parameters<Runtime["startFromPanel"]>[0]) {
+    let reportWorkspace!: (result: { status: "preparing"; workspaceId: string; runId: string }) => void;
+    const preparing = new Promise<Parameters<typeof reportWorkspace>[0]>((resolve) => { reportWorkspace = resolve; });
+    return Promise.race([this.startFromPanel(input, reportWorkspace), preparing]);
+  }
+
   async startFromPanel(input: {
     workspaceId: string;
     playbook: string;
@@ -7170,7 +7176,7 @@ export class Runtime {
     child?: { runId: string; parent: NonNullable<Run["parent"]> } | undefined;
     /** A project with no workspace: its id and root checkout, instead of `workspaceId` (empty). The run always starts in a new workspace. */
     project?: { id: string; root: string } | undefined;
-  }) {
+  }, reportWorkspace?: (result: { status: "preparing"; workspaceId: string; runId: string }) => void) {
     if (input.project && !input.workspaceId) {
       // No workspace to start in: whatever the caller asked for (this workspace, a given agent), the run gets a new one.
       input = { ...input, agentId: undefined, sameWorkspace: false };
@@ -7223,7 +7229,7 @@ export class Runtime {
       const background = fanout?.background === true || ("background" in workspace && workspace.background === true);
       return this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, { ...input.child, background }, input.priority, input.quotaExempt);
     }
-    return this.trackNewStart(workspace.projectId, playbook.id, resolved.inputs, (runId) => this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, undefined, input.force));
+    return this.trackNewStart(workspace.projectId, playbook.id, resolved.inputs, (runId) => this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, undefined, input.force, reportWorkspace));
   }
 
   private async verifiedProjectPlaybooks(projectId: string, root: string) {
@@ -8135,7 +8141,9 @@ export class Runtime {
         throw new UserError("The playbook and inputs must match the original manager kickoff.");
       }
       const pendingKickoff = await this.pendingKickoff(fingerprint, runId);
-      if (kickoff && !pendingKickoff) throw new UserError("The original manager kickoff receipt is unavailable.");
+      const startup = workspace.metadata?.["playbooks.manager-startup"];
+      const beforeDispatch = !pendingKickoff && (startup === "preparing" || startup === "starting" || startup === "preflight-failed");
+      if (kickoff && !pendingKickoff && !beforeDispatch) throw new UserError("The original manager kickoff receipt is unavailable.");
       if (pendingKickoff && (pendingKickoff.runId !== runId || pendingKickoff.workspaceId !== workspaceId || pendingKickoff.branch !== branch)) {
         throw new UserError("The matching kickoff receipt belongs to a different launch.");
       }
@@ -8151,7 +8159,7 @@ export class Runtime {
       const entry = { runId };
       this.startsInFlight.set(key, entry);
       try {
-        if (typeof readinessSha === "string") await this.awaitVerifiedWorkspace(workspaceId, readinessSha);
+        if (typeof readinessSha === "string" || beforeDispatch) await this.awaitVerifiedWorkspace(workspaceId, readinessSha);
         let cursor: string | undefined;
         let retainedManagerId: string | undefined;
         do {
@@ -8196,6 +8204,9 @@ export class Runtime {
           await this.clearLaunchIntent(fingerprint, runId);
           await this.deliver(runId);
         } else if (!pendingKickoff) await this.handOff(managerId, runId, true, false);
+        if (workspace.metadata?.["playbooks.manager-startup"]) await this.api().workspaces.ref(workspaceId)
+          .setMetadata({ "playbooks.manager-startup": null }).catch((error: unknown) =>
+            console.warn("[playbooks] could not clear manager startup status:", errorText(error)));
         return { runId, workspaceId, managerAgentId: managerId, status: this.store.get(runId)!.status, reused: false };
       } finally {
         if (this.startsInFlight.get(key) === entry) this.startsInFlight.delete(key);
@@ -8206,12 +8217,12 @@ export class Runtime {
   }
 
   /** Terminal creation uses the same workspace launch hooks as the manager without starting Codex. */
-  private async awaitVerifiedWorkspace(workspaceId: string, sha: string): Promise<void> {
+  private async awaitVerifiedWorkspace(workspaceId: string, sha?: string): Promise<void> {
     const marker = `playbooks-ready-${randomBytes(12).toString("hex")}`;
     const terminal = await this.api().workspaces.ref(workspaceId).terminals.create({
       name: "Playbooks startup check",
       command: "sh",
-      args: ["-c", 'if test "$(git rev-parse HEAD)" = "$1"; then printf "%s\\n" "$2"; else printf "%s\\n" "$2-mismatch"; fi; read -r line', "playbooks-startup", sha, marker],
+      args: ["-c", 'if test -z "$1" || test "$(git rev-parse HEAD)" = "$1"; then printf "%s\\n" "$2"; else printf "%s\\n" "$2-mismatch"; fi; read -r line', "playbooks-startup", sha ?? "", marker],
     });
     try {
       const deadline = Date.now() + 120_000;
@@ -8258,7 +8269,7 @@ export class Runtime {
     }
   }
 
-  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string, verified?: VerifiedLaunch, allowDuplicate = false) {
+  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string, verified?: VerifiedLaunch, allowDuplicate = false, reportWorkspace?: (result: { status: "preparing"; workspaceId: string; runId: string }) => void) {
     let runId = child?.runId ?? preassignedRunId ?? `run_${shortId()}`;
     let branch = worktreeBranch(playbook.id, runId.replace(/^run_/, ""));
     const base = verified?.sha ?? await freshWorktreeBase(workspaceDir);
@@ -8314,9 +8325,29 @@ export class Runtime {
         throw error;
       }
     }
-    const config = this.managerConfig(playbook, await this.managerSkips(playbook));
-    if (durableKickoff) await this.reserveKickoff(fingerprint, { runId, workspaceId: created.id, branch, priority, quotaExempt });
+    const workspace = this.api().workspaces.ref(created.id);
+    const execution = reportWorkspace && (await workspace.refresh())?.metadata?.["kubernetes-sandbox.execution"];
+    const sandboxed = execution && typeof execution === "object" && !Array.isArray(execution) &&
+      typeof execution.connectionId === "string" && typeof execution.profile === "string";
+    const setStartup = async (state: string | null) => {
+      await workspace.setMetadata({ "playbooks.manager-startup": state }).catch((error: unknown) =>
+        console.warn("[playbooks] could not update manager startup status:", errorText(error)));
+    };
+    if (sandboxed) {
+      await setStartup("preparing");
+      reportWorkspace?.({ status: "preparing", workspaceId: created.id, runId });
+      try {
+        await this.awaitVerifiedWorkspace(created.id);
+      } catch (error) {
+        await setStartup("preflight-failed");
+        console.warn(`[playbooks] sandbox readiness failed for ${runId} in ${created.id}:`, errorText(error));
+        throw new UserError(`Launch ${runId} kept workspace ${created.id}. Sandbox readiness check failed: ${errorText(error)}`);
+      }
+      await setStartup("starting");
+    }
     try {
+      const config = this.managerConfig(playbook, await this.managerSkips(playbook));
+      if (durableKickoff) await this.reserveKickoff(fingerprint, { runId, workspaceId: created.id, branch, priority, quotaExempt });
       const manager = await created.agents.create({
         config,
         title: `Playbook Manager · ${playbook.title}`,
@@ -8326,8 +8357,10 @@ export class Runtime {
         },
         prompt: managerKickoff(playbook, inputs),
       });
+      if (sandboxed) await setStartup(null);
       return { status: "started" as const, workspaceId: created.id, managerAgentId: manager.id, runId };
     } catch (error) {
+      if (sandboxed) await setStartup("manager-failed");
       if (!durableKickoff) throw error;
       throw new UserError(`Launch ${runId} kept workspace ${created.id}. Manager kickoff could not be confirmed. Inspect that workspace and run before recovering the launch.`);
     }
