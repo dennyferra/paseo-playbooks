@@ -143,6 +143,57 @@ function pipelineOf(store: RunStore) {
   return store.list().find((run) => run.playbook.singleton && run.batch === null)!;
 }
 
+describe("new-workspace launch base", () => {
+  it.each(["main", "release/stable"])("selects the fetched %s base before setup and never moves the worktree afterward", async (base) => {
+    const paths = await mkdtemp(path.join(tmpdir(), "playbook-launch-base-"));
+    temps.push(paths);
+    const worktree = path.join(paths, "worktree");
+    const { dir, runtime, paseo, store } = await setup({ "check.yaml": "steps:\n  - id: check\n    gate: { question: Ready? }\n" }, worktree);
+    const origin = path.join(paths, "origin");
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", ["-C", cwd, "-c", "user.name=Test", "-c", "user.email=test@example.test", ...args], { encoding: "utf8" }).trim();
+    await mkdir(origin);
+    git(origin, "init", "-q", "-b", "main");
+    git(origin, "commit", "--allow-empty", "-qm", "root");
+    if (base !== "main") git(origin, "checkout", "-qb", base);
+    git(dir, "clone", "-q", "-b", base, origin, path.join(paths, "clone"));
+    // The test runner already has a project path. Give it the clone's Git metadata.
+    await cp(path.join(paths, "clone", ".git"), path.join(dir, ".git"), { recursive: true });
+    const stale = git(dir, "rev-parse", "HEAD");
+    git(origin, "commit", "--allow-empty", "-qm", "fetched before launch");
+    const expected = git(origin, "rev-parse", "HEAD");
+    let attemptedManagers = 0;
+    const manager = vi.fn(async () => {
+      attemptedManagers++;
+      expect(git(worktree, "rev-parse", "HEAD")).toBe(expected);
+      if (base === "main") throw new Error("setup gate refused manager launch");
+      return { id: "manager", send: async () => undefined };
+    });
+    const create = vi.spyOn(paseo.workspaces, "create").mockImplementation(async ({ source }) => {
+      const { refName, branchName } = source as { refName: string; branchName: string };
+      expect(refName).toBe(`refs/remotes/origin/${base}`);
+      expect(git(dir, "rev-parse", refName)).toBe(expected);
+      git(dir, "worktree", "add", "-qb", branchName, worktree, refName);
+      // The setup gate starts during creation. Origin moving afterward must not move this checkout.
+      expect(git(worktree, "rev-parse", "HEAD")).toBe(expected);
+      git(origin, "commit", "--allow-empty", "-qm", "published while setup runs");
+      return { id: "wt1", agents: { create: manager } };
+    });
+    const input = { workspaceId: "ws1", playbook: "check", inputs: {}, force: false };
+    if (base === "main") {
+      await expect(runtime.startFromPanel(input)).rejects.toThrow("setup gate refused manager launch");
+      await expect(runtime.startFromPanel(input)).resolves.toMatchObject({ status: "duplicate", workspaceId: "wt1" });
+      expect(store.list()).toHaveLength(0);
+    } else {
+      await expect(runtime.startFromPanel(input)).resolves.toMatchObject({ status: "started", managerAgentId: "manager" });
+    }
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(attemptedManagers).toBe(1);
+    expect(git(dir, "rev-parse", "HEAD")).toBe(stale);
+    expect(git(worktree, "rev-parse", "HEAD")).toBe(expected);
+  });
+});
+
 describe("singleton pipelines: validation", () => {
   it("load stages from the top-level steps, and the hand-off's contract from the singleton", async () => {
     const { dir } = await setup();

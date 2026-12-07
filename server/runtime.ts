@@ -44,7 +44,7 @@ import { UsageCache, usageBlock, type UsageBlock, type UsageSnapshot } from "./u
 import * as engine from "./engine";
 import { ADMISSION_TIMEOUT_MS, admissionInput, readAdmission } from "./admission";
 import { assertBranchName } from "./branch-name";
-import { UNREADABLE_CHECKOUT, checkoutSnapshot, currentRef, defaultBranch, exportPaths, fastForward, freshenCheckout, freshRef, freshRefInfo, git as gitOutput, resolveCommit, removedGitlinks, snapshotDiff, checkoutViolationSince, unsavedWork } from "./git";
+import { UNREADABLE_CHECKOUT, checkoutSnapshot, currentRef, defaultBranch, exportPaths, fastForward, freshWorktreeBase, freshRef, freshRefInfo, git as gitOutput, resolveCommit, removedGitlinks, snapshotDiff, checkoutViolationSince, unsavedWork } from "./git";
 import { workspaceTitle } from "../shared/workspace-name";
 import { createWorktree, diskUsedFraction, dirtyPaths, purgeScratch, linkedSubmodules, listWorktreeDirs, pruneWorktrees, unpushedCommits, removeWorktree, repoOfWorktree, worktreeBranch, worktreePath } from "./worktree";
 import { chooseDefinition, definitionMismatch, isAdoptable, readAtRef, resolveForNewRun, shortReason, workspaceWarning } from "./fresh";
@@ -7979,25 +7979,6 @@ export class Runtime {
     return { archived: true, reason: "archived" };
   }
 
-  /** A new workspace branched off this one's current ref, with a new Playbook Manager that starts the run there. */
-  /**
-   * A new workspace branches off the root checkout's local branch, which may be behind origin (a script the playbook
-   * references is then missing). Right after creation it is fast-forwarded to `origin/<branch>`. Best effort: when that is
-   * impossible (offline, diverged) the run starts as it is and a note is logged.
-   */
-  private async freshenNewWorkspace(workspaceId: string, rootDir: string, branch: string | null | undefined): Promise<void> {
-    if (!branch) return;
-    try {
-      const dir = (await this.lookupWorkspace(workspaceId))?.workspaceDirectory;
-      if (!dir || dir === rootDir) return;
-      const result = await freshenCheckout(dir, branch);
-      if (result.note) console.warn(`[playbooks] new workspace ${workspaceId} stays on the root checkout's ${branch}: ${result.note}`);
-      else if (result.updated) console.log(`[playbooks] new workspace ${workspaceId} fast-forwarded to origin/${branch}`);
-    } catch (error) {
-      console.warn(`[playbooks] could not bring new workspace ${workspaceId} up to date:`, errorText(error));
-    }
-  }
-
   /** Resumes a failed top-level new-workspace launch, including one whose reservation was lost on reload. */
   async recoverLaunch(callerWorkspaceId: string | null, input: { runId: string; workspaceId: string; playbook: string; inputs: Record<string, VarValue> }) {
     const { runId, workspaceId } = input;
@@ -8169,7 +8150,7 @@ export class Runtime {
   private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string, verified?: VerifiedLaunch) {
     let runId = child?.runId ?? preassignedRunId ?? `run_${shortId()}`;
     let branch = worktreeBranch(playbook.id, runId.replace(/^run_/, ""));
-    const base = verified?.sha ?? (await currentRef(workspaceDir)) ?? undefined;
+    const base = verified?.sha ?? await freshWorktreeBase(workspaceDir);
     const { metadata } = workspaceMetadata(playbook);
     const key = this.inFlightKey(projectId, playbook.id, inputs);
     const fingerprint = createHash("sha256").update(key).digest("hex");
@@ -8204,7 +8185,6 @@ export class Runtime {
     const reservation: Reservation = { runId, projectId, branch, playbook, inputs, created: true, ...(child ? { parent: child.parent } : {}), ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt: true } : {}), ...(verified ? { verifiedLaunch: { ...verified, phase: "preflight" } } : {}) };
     this.addReservation(created.id, reservation);
     if (verified) return this.finishVerifiedLaunch(created.id, reservation);
-    await this.freshenNewWorkspace(created.id, workspaceDir, base ?? (await defaultBranch(workspaceDir)));
     if (playbook.managerMode === "none") {
       // No manager agent: the plugin creates the run itself, from the reservation, and drives it.
       try {
