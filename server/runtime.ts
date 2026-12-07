@@ -70,7 +70,7 @@ import { gatePayload, OversightProducer, registerOversightTypes, runFieldsOf } f
 import { JOB_TYPES, publicJobEvents } from "./job-events";
 import { FANOUT_TYPES } from "./fanout-events";
 import { gateListing, listAttention, type GateFilter } from "./overseer";
-import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDeciderPrompt, gateDeciderSystemPrompt, gateDecisionReminder, managerAfterRestart, managerKickoff, managerTakeover, managerWaitingNudge, reportReminder, resumeAfterRestart, silenceReminder, singletonKickoff, stepSystemPrompt, withPreamble } from "./prompts";
+import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDeciderPrompt, gateDeciderSystemPrompt, gateDecisionReminder, managerAfterRestart, managerKickoff, managerTakeover, managerWaitingNudge, MANAGER_WAKEUP_ROLE, reportReminder, resumeAfterRestart, silenceReminder, singletonKickoff, stepSystemPrompt, withPreamble } from "./prompts";
 import { askHumanText, choicesOfGate, describeCondition, isDeferred, isTracked, managerQuestionAnswer, needsReview, waitsForHuman } from "../shared/gates";
 import { PERMISSION_POLICY_BY } from "./engine";
 import { DENY_MESSAGE, describePermission, describeQuestion, policyText, type PermissionRequestLike } from "./permissions";
@@ -1576,7 +1576,7 @@ export class Runtime {
           await this.managerOperation(runId, async () => {
             const live = this.store.get(runId)!;
             if (live.managerAgentId !== managerId || live.managerQuotaBlockedId === managerId) return;
-            await this.api().agents.ref(managerId).send(managerWaitingNudge(runId, sent), { activeTurnBehavior: "steer" });
+            await this.api().agents.ref(managerId).send(`${MANAGER_WAKEUP_ROLE}\n\n${managerWaitingNudge(runId, sent)}`, { activeTurnBehavior: "steer" });
           });
           this.wokenManagers.add(managerId);
         } catch (error) {
@@ -1664,7 +1664,7 @@ export class Runtime {
     if (this.retiredManagers.has(run.managerAgentId)) return;
     const inbox = [...run.inbox];
     const takeover = run.managerRecoveryPrompt;
-    const text = [takeover, ...inbox].filter(Boolean).join("\n\n");
+    const text = [MANAGER_WAKEUP_ROLE, takeover, ...inbox].filter(Boolean).join("\n\n");
     if (!text) return;
     try {
       this.busyManagers.add(run.managerAgentId);
