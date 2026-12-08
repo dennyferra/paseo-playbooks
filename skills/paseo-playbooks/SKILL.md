@@ -10,7 +10,7 @@ step runs as a subagent, the plugin enforces the graph, and humans approve gates
 Playbooks panel. You write the playbooks; the plugin validates them.
 
 **Always finish by calling the `validate_playbooks` tool and fixing every error it reports.**
-It uses the same checks as the Playbooks panel. Its result is compact (`results[]`: `id`, `valid`, `errors`, and, when the file parses, `title`,
+It uses the same checks as the Playbooks panel. Its result is compact (`results[]`: `id`, `valid`, `errors`, and, when the file parses, `title`, `hidden`,
 `inputs` (names), `steps` (ids), `after` (task ids), plus `source`, and `ref` or `note` when present); pass `view: "full"` for every playbook in detail (large: add `playbookId`) or
 `playbookId` for one. `list_playbooks` takes the same two options.
 
@@ -267,6 +267,7 @@ manager: { prompt: Check the PR exists before accepting implement., compact: on_
 workspace: { archive: on_end }             # optional: overrides defaults/main.yaml's workspace block
 permissions: { on_request: escalate }      # optional: overrides defaults/main.yaml's permissions block (authorize | escalate | deny)
 isolation: { mode: worktree, submodules: none }  # optional: each run works in its own git worktree (see "Isolated runs"); the string form `isolation: worktree` also works
+hidden: false                              # optional: true moves it to the panel's collapsed "Hidden playbooks" section (for one meant as a sub-playbook or after-task; also left out of the Run Playbook form; it can still be started from the panel section or by start_playbook)
 groups:                                    # optional, presentation only: neighbouring steps the Runs panel folds into one column (see "Step groups")
   - { id: build, title: Build and check, steps: [implement, review] }
 
@@ -590,6 +591,7 @@ workspace** with its own Playbook Manager, keeps at most `max_active` going, and
     inputs: { item_id: "{{ item.id }}", title: "{{ item.title }}" }   # the child's inputs
     workspace_name: "Batch: {{ item.id }}"                # optional, per item
     max_active: 3                                         # default 1, at most 50
+    background: true                                       # optional, inherited by descendant fan-outs
     cancel_children: true                                 # default true
   on: { some_failed: complete }                           # default: some_failed fails the run
   timeout: 8h
@@ -762,7 +764,7 @@ outputs:
 outcomes: [shipped, ejected]                 # each job's, when it leaves the pipeline
 steps:
   - id: dev
-    playbook: { name: train }                # a nested playbook: release, wait, QA
+    playbook: { name: train }                # a hidden playbook: release, wait, QA
     inputs: { env: dev }                     # constants only
     queue: { mode: merge }                   # every waiting job is in the same batch
     retries: 2                               # failed batches a job may be retried here
@@ -985,7 +987,7 @@ steps:
   completes.
 
   ```yaml
-  # env_release.yaml: one environment
+  # env_release.yaml (hidden: true): one environment
   outcomes: [success, no_deploy]
   steps:
     - id: release

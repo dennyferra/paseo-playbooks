@@ -62,23 +62,6 @@ export class RunStore {
     this.changeListeners.push(listener);
   }
 
-  private readonly subscribers = new Set<() => void>();
-
-  subscribe(listener: () => void): () => void {
-    this.subscribers.add(listener);
-    return () => this.subscribers.delete(listener);
-  }
-
-  private notifySubscribers() {
-    for (const listener of this.subscribers) {
-      try {
-        listener();
-      } catch (error) {
-        console.error("[playbooks] run subscriber failed:", error instanceof Error ? error.message : error);
-      }
-    }
-  }
-
   /** Listens to the events committed mutations record (in-process: the first of the internal wake-ups, ADR 2026-11-12-internal-wakeups). A listener's failure never fails the mutation. */
   onEvents(listener: EventListener): void {
     this.listeners.push(listener);
@@ -141,7 +124,6 @@ export class RunStore {
       if (events.length > 0) await this.commit(run, working, events);
       await this.write(working);
       this.runs.set(id, working);
-      this.notifySubscribers();
       for (const listener of this.changeListeners) {
         try {
           listener(run, working);
@@ -160,7 +142,6 @@ export class RunStore {
     if (this.runs.has(run.id)) throw new Error(`run "${run.id}" already exists`);
     await this.write(run);
     this.runs.set(run.id, run);
-    this.notifySubscribers();
   }
 
   /**
@@ -219,7 +200,6 @@ export class RunStore {
     this.queues.delete(id);
     await rm(path.join(this.dir, `${id}.json`), { force: true });
     await this.log.remove(id);
-    this.notifySubscribers();
   }
 
   /** Stops writing (mutations still apply in memory) and waits for the writes in flight. */

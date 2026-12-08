@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/lerenn/paseo-playbooks/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lerenn/paseo-playbooks/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/lerenn/paseo-playbooks?style=flat-square)](https://github.com/lerenn/paseo-playbooks/releases)
-[![Paseo >=0.18.0](https://img.shields.io/badge/Paseo-%3E%3D0.18.0-blue?style=flat-square)](https://github.com/getpaseo/paseo)
+[![Paseo >=0.16.0](https://img.shields.io/badge/Paseo-%3E%3D0.16.0-blue?style=flat-square)](https://github.com/getpaseo/paseo)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](package.json)
 [![GitHub stars](https://img.shields.io/github/stars/lerenn/paseo-playbooks?style=flat-square)](https://github.com/lerenn/paseo-playbooks/stargazers)
 
@@ -68,7 +68,7 @@ More: [the PR workflow](examples/.paseo/plugins/playbooks/pr.yaml),
 - **Run:** durable state, history, outputs, workspaces and recovery data; a failed step can be restarted without replaying the rest.
 - **Project Playbooks Manager** opens a project’s coordinator conversation from the Playbooks screen. It watches runs and proposes workflow changes in pull requests. Configure it with `project_playbooks_manager:` in `project_manager/project_manager.yaml`. Existing `project_manager:` blocks still work.
 
-Choose **Settings → Sidebar → Sidebar view → Playbooks** to group runs by their actual status, including when a manager is idle. Dedicated run workspaces appear through Playbooks. Runs started in existing workspaces keep their workspace visibility. The Playbooks header item still opens the runs overview.
+Set `background: true` inside a `fanout` block to hide item and refill workspaces from the sidebar. Descendant fan-outs inherit background visibility.
 
 More (burn rate limiting, warden, usage log, fan-out, isolation, panel languages):
 [what makes it different](docs/details.md#what-makes-it-different).
@@ -80,7 +80,7 @@ to keep a model-sensitive step on the normal wait policy.
 
 ## Get started
 
-Requires [Paseo](https://github.com/getpaseo/paseo) `0.18` or later, and a repository whose
+Requires [Paseo](https://github.com/getpaseo/paseo) `0.16` or later, and a repository whose
 playbooks and roles you trust: agent steps may run with powerful permission modes,
 including `bypassPermissions`.
 

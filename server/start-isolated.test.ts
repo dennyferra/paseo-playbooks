@@ -106,13 +106,11 @@ describe("start_playbook and isolation: worktree", () => {
   });
 
   it("newWorkspace: true forces a new workspace", async () => {
-    const { call, newWorkspaces, runtime } = await setup();
+    const { call, newWorkspaces } = await setup();
     const result = await call("agent", "ws-user", { playbook: "iso", newWorkspace: true });
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({ status: "preparing", workspaceId: null });
-    const runId = result.structuredContent!.runId!;
-    await vi.waitFor(async () => expect(await runtime.pendingLaunch(runId)).toMatchObject({ status: "manager-started", workspaceId: "new-1" }));
-    expect(newWorkspaces).toEqual(["new-1"]);
+    await vi.waitFor(() => expect(newWorkspaces).toEqual(["new-1"]));
   });
 
   it("a playbook without isolation still always starts in a new workspace, and newWorkspace: false is refused", async () => {

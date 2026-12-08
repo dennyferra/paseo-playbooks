@@ -378,7 +378,7 @@ describe("a project's ProjectPlaybooksManager", () => {
       await vi.waitFor(() => expect(terminal.calls).toBe(1));
       expect(created.workspaces).toHaveLength(2); // The existing PPM conversation and the run.
       expect(created.agents).toHaveLength(1);
-      expect(created.workspaces[1]).toMatchObject({ background: true, source: { refName: sha } });
+      expect(created.workspaces[1]).toMatchObject({ background: false, source: { refName: sha } });
       expect(git("rev-parse", "HEAD")).not.toBe(sha);
       await expect(call()).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace", reused: true } });
     } finally {

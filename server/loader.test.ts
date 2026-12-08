@@ -79,11 +79,11 @@ describe("loadPlaybooks", () => {
     expect(pr.playbook!.steps.find((step) => step.id === "implement")!.agent.mode).toBe("bypassPermissions");
   });
 
-  it("accepts legacy hidden without hiding the definition", async () => {
+  it("reads hidden, false by default", async () => {
     const step = "steps:\n  - id: a\n    role: { name: investigator, prompt: go }\n";
     const dir = await workspace({ "retro.yaml": `hidden: true\n${step}`, "pr.yaml": step });
     const { entries } = await loadPlaybooks(dir);
-    expect(entries.find((entry) => entry.id === "retro")).toMatchObject({ hidden: false, errors: [] });
+    expect(entries.find((entry) => entry.id === "retro")).toMatchObject({ hidden: true, errors: [] });
     expect(entries.find((entry) => entry.id === "pr")).toMatchObject({ hidden: false, errors: [] });
   });
 

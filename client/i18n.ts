@@ -19,10 +19,6 @@ export const messages = defineTranslations({
   resources: {
     en: {
       title: "Playbooks",
-      sidebar: {
-        needsInput: "Needs input", working: "Working", waiting: "Waiting", failed: "Failed or canceled", done: "Done",
-        workspaces: "Workspaces", allRuns: "All runs", loadFailed: "Could not load playbook runs.",
-      },
       openCommand: "Open Playbooks",
       headerWaiting: "Playbooks: a run is waiting for your decision",
       needsYou_one: "{{count}} needs you",
@@ -229,10 +225,6 @@ export const messages = defineTranslations({
     },
     fr: {
       title: "Playbooks",
-      sidebar: {
-        needsInput: "Intervention requise", working: "En cours", waiting: "En attente", failed: "Échouées ou annulées", done: "Terminées",
-        workspaces: "Espaces de travail", allRuns: "Toutes les exécutions", loadFailed: "Impossible de charger les exécutions.",
-      },
       openCommand: "Ouvrir Playbooks",
       headerWaiting: "Playbooks : une exécution attend votre décision",
       needsYou_one: "{{count}} attend votre décision",
@@ -439,10 +431,6 @@ export const messages = defineTranslations({
     },
     "zh-CN": {
       title: "Playbooks",
-      sidebar: {
-        needsInput: "需要处理", working: "运行中", waiting: "等待中", failed: "失败或已取消", done: "已完成",
-        workspaces: "工作区", allRuns: "所有运行", loadFailed: "无法加载 Playbook 运行。",
-      },
       openCommand: "打开 Playbooks",
       headerWaiting: "Playbooks：有一次运行正在等待你的决定",
       needsYou_other: "{{count}} 项需要你处理",

@@ -1,6 +1,6 @@
 # Hidden playbooks stay out of the Run Playbook form
 
-Status: Superseded by [Playbook status in the sidebar](2026-12-08-playbook-sidebar.md)
+Status: Accepted
 
 Extends `2026-11-04-hidden-playbooks-section.md`.
 

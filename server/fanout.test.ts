@@ -210,7 +210,7 @@ steps:
 });
 
 describe("fan-out runs", () => {
-  it.each([true, false])("always backgrounds dedicated workspaces when legacy background is %s", async (background) => {
+  it.each([true, false])("propagates background workspace creation through descendants when configured as %s", async (background) => {
     const outer = SPAWN.replace("max_active: 2", `max_active: 1\n      background: ${background}`);
     const inner = parent(SPAWN.replace("playbook: child", "playbook: leaf").replace("max_active: 2", "max_active: 1\n      background: false"))
       .replace("title: Parent", "title: Child\ninputs: { item: {}, base: {} }");
@@ -219,7 +219,7 @@ describe("fan-out runs", () => {
     await until(() => ctx.created.length === 1);
     await createChild(ctx, 1, "a");
     await until(() => ctx.created.length === 2);
-    expect(ctx.created.map((workspace) => workspace.background)).toEqual([true, true]);
+    expect(ctx.created.map((workspace) => workspace.background)).toEqual(background ? [true, true] : [undefined, undefined]);
   });
 
   it("titles a child's workspace from the child playbook's workspace.title and the child's own inputs", async () => {

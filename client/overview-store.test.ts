@@ -6,7 +6,6 @@ import { createOverviewStore } from "./overview-store";
 function fakeClient() {
   const calls: Array<{ name: string; resolve(value: unknown): void }> = [];
   const client = {
-    subscribe: () => Object.assign(() => undefined, { ready: Promise.resolve() }),
     paseo: { agents: { list: () => new Promise(() => undefined) } },
     rpc: (contract: { name: string }) => new Promise((resolve) => calls.push({ name: contract.name, resolve })),
   } as unknown as PluginClientContext;

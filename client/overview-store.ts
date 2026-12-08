@@ -1,6 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
-import { needsYouRpc, overviewBadgesRpc, overviewChanges, overviewStateRpc } from "../shared/contracts";
+import { needsYouRpc, overviewBadgesRpc, overviewStateRpc } from "../shared/contracts";
 import { needsReview } from "../shared/gates";
 import type { RunSummary } from "../shared/types";
 import { indexBadges, type WorkspaceBadges } from "../shared/workspace-badges";
@@ -99,14 +99,6 @@ export function createOverviewStore(client: PluginClientContext): OverviewStore 
 
   /** Runs while something shows the store: the agent subscription and the fallback timer. */
   const start = () => {
-    let runTimer: ReturnType<typeof setTimeout> | undefined;
-    const updates = client.subscribe(overviewChanges, {}, () => {
-      runTimer ??= setTimeout(() => {
-        runTimer = undefined;
-        refresh();
-      }, EVENTS_BATCH_MS);
-    });
-    void updates.ready.catch((error: unknown) => console.warn("[playbooks] overview subscription failed:", error));
     const unwatch = watchAgents(client.paseo, null, refresh, EVENTS_BATCH_MS);
     const timer = setInterval(refresh, FALLBACK_MS);
     const unwatchVisible = onVisible(() => {
@@ -115,8 +107,6 @@ export function createOverviewStore(client: PluginClientContext): OverviewStore 
       refresh();
     });
     stop = () => {
-      updates();
-      clearTimeout(runTimer);
       unwatch();
       clearInterval(timer);
       unwatchVisible();

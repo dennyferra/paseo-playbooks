@@ -364,13 +364,13 @@ function ToneIcon(props: { tone: Tone; color: string; size?: number }) {
 
 // ---------------------------------------------------------------- screen
 
-export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStore; openAllRuns(): void }) {
+export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStore }) {
   const { t, locale } = useTranslation(messages);
   const { theme, layout, navigation, store } = props;
   const workspaces = useWorkspaces();
   const [projectFilter, setProjectFilter] = useState<string | null>(null);
   const [workspaceFilter, setWorkspaceFilter] = useState<string | null>(null);
-  const [showDone, setShowDone] = useState(Boolean(props.params.runId));
+  const [showDone, setShowDone] = useState(false);
   // The order of the playbooks: kept by the host (default Name, which never jumps); a pick shows at once, before the save lands.
   const settings = useSettings(overviewSettings);
   const [picked, setPicked] = useState<PlaybookSort | null>(null);
@@ -417,7 +417,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
 
   const byId = useMemo(() => new Map(workspaces.map((workspace) => [workspace.id, workspace])), [workspaces]);
   const names = useMemo(() => new Map(workspaces.map((workspace) => [workspace.id, workspace.label])), [workspaces]);
-  const allRuns = (overview.runs ?? []).filter((run) => !props.params.runId || props.params.runId === run.id);
+  const allRuns = overview.runs ?? [];
   const projectOf = (run: RunSummary) => byId.get(run.workspaceId)?.projectId ?? run.projectId;
   // Two levels of chips, from every run not archived (working, waiting, failed or done): a project
   // or workspace without one is not listed.
@@ -519,7 +519,6 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
             actions={
               <>
             <RunPlaybookButton theme={theme} compact={layout.compact} loading={runState === "loading"} emptyReason={runState === "empty" ? (runProjects.length === 0 ? t("form.noWorkspaces") : t("form.noRunnable")) : undefined} onPress={() => setRunForm(true)} />
-            {props.params.runId ? <Chip theme={theme} label={t("sidebar.allRuns")} selected={false} onPress={props.openAllRuns} /> : null}
             {onOpenAgent ? <ProjectManagerMenu theme={theme} compact={layout.compact} projects={registry} openAgent={onOpenAgent} /> : null}
             <Pressable
               accessibilityRole="button"

@@ -1,4 +1,4 @@
-import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { AnalyticsSchema } from "./analytics";
 import { WorkspaceBadgesSchema } from "./workspace-badges";
@@ -287,12 +287,6 @@ export const overviewStateRpc = defineRpc({
   name: "overview.state",
   input: z.object({}),
   output: z.object({ runs: z.array(RunSummarySchema) }),
-});
-
-export const overviewChanges = defineSubscription({
-  name: "overview.changes",
-  input: z.object({}),
-  event: z.object({}),
 });
 
 /** Marks a finished run as seen (opened from the Playbooks screen). */
