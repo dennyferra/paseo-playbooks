@@ -58,6 +58,7 @@ function lookup(entries: Parameters<typeof findEntry>[0], ref: string) {
   const found = findEntry(entries, ref);
   return "entry" in found ? found.entry : undefined;
 }
+import { ArchiveTimeout, DEFAULT_ARCHIVE_TIMEOUT_MS, SubmittedArchiveStore, withArchiveTimeout, type ArchiveOrigin } from "./workspace-archive-queue";
 import { DEFAULT_SUBAGENT_ARCHIVE_AFTER_MS, subagentWorkspaceRefusal, SubagentArchiveStore } from "./project_manager-archive";
 import { DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT, PROJECT_PLAYBOOKS_MANAGER_LABEL, PROJECT_PLAYBOOKS_MANAGER_PROJECT_LABEL, projectManagerGateSweep, projectManagerCompactCommand, projectManagerCompactedNote, projectManagerLimits, projectManagerKickoff, PROJECT_PLAYBOOKS_MANAGER_PASEO_TOOLS, PROJECT_PLAYBOOKS_MANAGER_PLUGIN_TOOLS, ProjectPlaybooksManagerRegistry, projectManagerPrompt, PROJECT_PLAYBOOKS_MANAGER_TITLE } from "./project_manager";
 import { BusError, EventBus, globToRegExp, type BusEvent, type Notifier, type Subscription } from "./bus";
@@ -620,6 +621,16 @@ export class Runtime {
   /** The plugin's own work (scripts, hand-offs, departures) runs one pass at a time; a call during a pass asks for another. */
   private ticking = false;
   private tickAgain = false;
+  /** The archive phases run in their own single-flight loop, not in the tick: `archive_workspace` can take minutes and must not hold up the run phases. */
+  private archiving = false;
+  private archiveAgain = false;
+  private archiveLoop: Promise<void> = Promise.resolve();
+  private disposed = false;
+  /** Workspaces with an `archive_workspace` call in flight in this process (one call per workspace, however many phases ask). */
+  private readonly archivesInFlight = new Map<string, Promise<void>>();
+  /** Calls that timed out and have not answered yet: not sent again while they are pending. */
+  private readonly archiveCallsPending = new Set<string>();
+  private readonly submittedArchives: SubmittedArchiveStore;
   /** Sessions opened with this load of the plugin's tools, and the reload of older ones (stale-sessions.ts). */
   readonly sessions: StaleSessions;
   /** Role deciders reminded once to decide, by agent id. */
@@ -654,7 +665,7 @@ export class Runtime {
 
   constructor(
     private readonly store: RunStore,
-    private readonly options: { dataDir?: string; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number } = {},
+    private readonly options: { dataDir?: string; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number } = {},
   ) {
     const dir = options.dataDir ?? path.dirname(store.dir);
     this.worktreesDir = path.join(dir, "worktrees");
@@ -665,6 +676,7 @@ export class Runtime {
     void this.usageLog.logSize();
     this.projectManagerRegistry = new ProjectPlaybooksManagerRegistry(path.join(dir, "project_manager.json"));
     this.subagentArchives = new SubagentArchiveStore(path.join(dir, "project_manager-archive.json"));
+    this.submittedArchives = new SubmittedArchiveStore(path.join(dir, "workspace-archive-submitted.json"));
     this.bus = new EventBus({ events: path.join(dir, "events.json"), subscriptions: path.join(dir, "subscriptions.json"), pending: path.join(dir, "pending-events.json") }, options.debounceMs === undefined ? {} : { debounceMs: options.debounceMs });
     registerOversightTypes(this.bus);
     for (const def of JOB_TYPES) this.bus.register(def);
@@ -882,6 +894,7 @@ export class Runtime {
 
   /** Stops timers and scripts; resolves once the run files written in flight are on disk, after which nothing is written. */
   dispose(): Promise<void> {
+    this.disposed = true;
     this.launchShutdown.abort();
     this.sessions.stop();
     if (this.eventsTimer) clearInterval(this.eventsTimer);
@@ -899,7 +912,7 @@ export class Runtime {
     this.subagentArchiveTimers.clear();
     for (const id of [...this.scripts.keys()]) this.stopScript(id);
     if (this.limitKick) clearTimeout(this.limitKick);
-    return Promise.all([this.store.close(), this.bus.close(), this.sessions.flush(), this.usageLedger.flush(), this.usageLog.flush()]).then(() => undefined);
+    return Promise.all([this.archiveLoop.then(() => this.store.close()), this.bus.close(), this.sessions.flush(), this.usageLedger.flush(), this.usageLog.flush()]).then(() => undefined);
   }
 
   /**
@@ -2595,11 +2608,7 @@ export class Runtime {
         await this.tickPhase("chaseFollowUps", () => this.chaseFollowUps());
         await this.tickPhase("startBatches", () => this.startBatches());
         await this.tickPhase("cleanupEndedWorktrees", () => this.cleanupEndedWorktrees());
-        await this.tickPhase("archiveEndedWorkspaces", () => this.archiveEndedWorkspaces());
-        await this.tickPhase("archiveAgedWorkspaces", () => this.archiveAgedWorkspaces());
-        await this.tickPhase("autoArchiveRuns", () => this.autoArchiveRuns());
-        await this.tickPhase("autoArchiveFailedWorkspaces", () => this.autoArchiveFailedWorkspaces());
-        await this.tickPhase("retryAutoArchivedWorkspaces", () => this.retryAutoArchivedWorkspaces());
+        this.kickArchives();
       } while (this.tickAgain);
     } finally {
       this.ticking = false;
@@ -3527,7 +3536,7 @@ export class Runtime {
       const verdict = await this.workspaceArchiveVerdict(candidate.id).catch((error: unknown) => ({ skip: `could not check: ${errorText(error)}` }));
       if (verdict === "wait") continue;
       if (verdict === "ok") {
-        const archived = await this.archiveWorkspace(candidate.workspaceId).then(() => null, (error: unknown) => errorText(error));
+        const archived = await this.archiveWorkspace(candidate.workspaceId, { runId: candidate.id, policy: "on_end" }).then(() => null, (error: unknown) => errorText(error));
         if (archived === null) {
           await this.store.mutate(candidate.id, (run) => {
             run.workspaceArchive = "done";
@@ -3550,7 +3559,7 @@ export class Runtime {
   }
 
   /** "ok": archive it; "wait": ask again later (something is still running); otherwise why it is kept. */
-  private async workspaceArchiveVerdict(runId: string): Promise<"ok" | "wait" | { skip: string }> {
+  private async workspaceArchiveVerdict(runId: string, retry = false): Promise<"ok" | "wait" | { skip: string }> {
     const run = this.store.get(runId)!;
     if (run.status === "failed" && run.playbook.workspace.keepFailed) return { skip: "the run failed and keep_failed is true" };
     const others = this.store.list().filter((other) => other.id !== run.id && other.workspaceId === run.workspaceId);
@@ -3564,9 +3573,9 @@ export class Runtime {
     const runIds = new Set(this.store.list().filter((other) => other.workspaceId === run.workspaceId).map((other) => other.id));
     const foreign = agents.filter((agent) => !(agent.labels?.[MANAGER_LABEL] === "true" || (agent.labels?.[RUN_LABEL] && runIds.has(agent.labels[RUN_LABEL]))));
     if (foreign.length > 0) return { skip: `it holds agents the plugin did not create: ${foreign.map((agent) => agent.id).join(", ")}` };
-    if (agents.some((agent) => agent.status === "running" || agent.status === "initializing")) return "wait";
-    if (run.status === "canceled" && workspace.workspaceDirectory && workspace.workspaceDirectory !== workspace.projectRootPath) {
-      const unsaved = await unsavedWork(workspace.workspaceDirectory, true);
+    if (agents.some((agent) => agent.status === "running" || agent.status === "initializing" || (retry && (agent.pendingPermissions?.length ?? 0) > 0))) return "wait";
+    if ((retry || run.status === "canceled") && workspace.workspaceDirectory && workspace.workspaceDirectory !== workspace.projectRootPath) {
+      const unsaved = await unsavedWork(workspace.workspaceDirectory, run.status === "canceled");
       if (unsaved) return { skip: unsaved };
     }
     return "ok";
@@ -5362,6 +5371,21 @@ export class Runtime {
    * cleanup (cleanupEndedWorktrees): archiving the workspace touches neither it nor its state.
    */
   private async archiveWorkspaceWithRun(run: Run, siblings: "unarchived" | "active" = "unarchived"): Promise<{ archived: boolean; reason: string; retry?: boolean }> {
+    const verdict = await this.workspaceArchiveWithRunVerdict(run, siblings);
+    if ("archived" in verdict) return verdict;
+    // Archive idle leftover agents before their workspace so the daemon does not leave them listed.
+    for (const agent of verdict.agents.filter((candidate) => candidate.labels?.[MANAGER_LABEL] === undefined)) {
+      await this.api().agents.ref(agent.id).archive().catch((error: unknown) => console.error(`[playbooks] could not archive leftover agent ${agent.id} of ${run.id}:`, errorText(error)));
+    }
+    try {
+      await this.archiveWorkspace(run.workspaceId, { runId: run.id, policy: siblings });
+    } catch (error) {
+      return { archived: false, reason: `archive_workspace failed: ${errorText(error)}`, retry: true };
+    }
+    return { archived: true, reason: "archived" };
+  }
+
+  private async workspaceArchiveWithRunVerdict(run: Run, siblings: "unarchived" | "active") {
     /** `retry`: the refusal can clear by itself (a busy agent, another run still in it): the auto-archive sweeps ask again. Unsaved work, an agent that is not the run's and a vanished workspace stay refused. */
     const skip = (reason: string, retry = false) => ({ archived: false, reason, retry });
     if (!run.workspaceCreated) return skip("the run did not create its workspace (the project checkout or a workspace someone made is never archived)");
@@ -5394,17 +5418,7 @@ export class Runtime {
       const unsaved = await unsavedWork(dir, run.status === "canceled").catch((error: unknown) => `could not check its git state: ${errorText(error)}`);
       if (unsaved) return skip(unsaved);
     }
-    // Leftover agents of the run (idle or finished: none is busy, checked above) are archived first, so they are not left listed
-    // however the workspace archive treats them. A failure here is not fatal: the workspace archive is still tried.
-    for (const agent of agents.filter((candidate) => candidate.labels?.[MANAGER_LABEL] === undefined)) {
-      await this.api().agents.ref(agent.id).archive().catch((error: unknown) => console.error(`[playbooks] could not archive leftover agent ${agent.id} of ${run.id}:`, errorText(error)));
-    }
-    try {
-      await this.archiveWorkspace(run.workspaceId);
-    } catch (error) {
-      return skip(`archive_workspace failed: ${errorText(error)}`, true);
-    }
-    return { archived: true, reason: "archived" };
+    return { agents };
   }
 
   /**
@@ -6115,13 +6129,123 @@ export class Runtime {
     }
   }
 
-  /** Archives a workspace; the cached list no longer matches the daemon's. */
-  private async archiveWorkspace(workspaceId: string) {
-    try {
-      return await this.api().workspaces.ref(workspaceId).archive();
-    } finally {
-      this.workspaces.invalidate();
+  /**
+   * Archives a workspace; the cached list no longer matches the daemon's. One call per workspace at a time. A call that does
+   * not answer within the timeout counts as submitted, not failed: the daemon writes the archive record within about a second
+   * and is then cleaning up, so the workspace is checked again later (`verifySubmittedArchives`) instead of being archived twice.
+   */
+  private archiveWorkspace(workspaceId: string, origin?: ArchiveOrigin): Promise<void> {
+    const flying = this.archivesInFlight.get(workspaceId);
+    if (flying) return flying;
+    if (this.archiveCallsPending.has(workspaceId)) return Promise.resolve();
+    const ms = this.archiveTimeoutMs();
+    const call = Promise.resolve(this.api().workspaces.ref(workspaceId).archive()).then(() => undefined);
+    const done = (origin ? withArchiveTimeout(workspaceId, call, ms) : call)
+      .then(
+        () => undefined,
+        async (error: unknown) => {
+          if (!origin || !(error instanceof ArchiveTimeout)) throw error;
+          console.warn(`[playbooks] ${error.message}; treated as submitted, checked again later`);
+          this.archiveCallsPending.add(workspaceId);
+          void call.then(() => this.archiveCallsPending.delete(workspaceId), () => this.archiveCallsPending.delete(workspaceId));
+          await this.submittedArchives.noteTimeout(workspaceId, origin, ms);
+        },
+      )
+      .finally(() => {
+        this.archivesInFlight.delete(workspaceId);
+        this.workspaces.invalidate();
+      });
+    this.archivesInFlight.set(workspaceId, done);
+    return done;
+  }
+
+  private archiveTimeoutMs(): number {
+    const fromEnv = Number(process.env.PLAYBOOKS_ARCHIVE_TIMEOUT_MS);
+    return this.options.archiveTimeoutMs ?? (Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : DEFAULT_ARCHIVE_TIMEOUT_MS);
+  }
+
+  /** Starts the archive loop unless it is running, in which case it goes round once more. Returns at once. */
+  private kickArchives(): void {
+    if (this.disposed) return;
+    if (this.archiving) {
+      this.archiveAgain = true;
+      return;
     }
+    this.archiving = true;
+    this.archiveLoop = (async () => {
+      try {
+        do {
+          this.archiveAgain = false;
+          await this.runArchivePhases();
+        } while (this.archiveAgain && !this.disposed);
+      } finally {
+        this.archiving = false;
+      }
+    })().catch((error) => console.error("[playbooks] archive loop failed:", errorText(error)));
+  }
+
+  /** Resolves once the archive loop is idle and has no pass queued (tests, and anything that must see the archives done). */
+  async archivesSettled(): Promise<void> {
+    while (this.archiving) await this.archiveLoop;
+  }
+
+  /** One pass of the archive phases, in the order they ran inside the tick, after the check of archives already submitted. */
+  private async runArchivePhases(): Promise<void> {
+    await this.tickPhase("verifySubmittedArchives", () => this.verifySubmittedArchives());
+    await this.tickPhase("archiveEndedWorkspaces", () => this.archiveEndedWorkspaces());
+    await this.tickPhase("archiveAgedWorkspaces", () => this.archiveAgedWorkspaces());
+    await this.tickPhase("autoArchiveRuns", () => this.autoArchiveRuns());
+    await this.tickPhase("autoArchiveFailedWorkspaces", () => this.autoArchiveFailedWorkspaces());
+    await this.tickPhase("retryAutoArchivedWorkspaces", () => this.retryAutoArchivedWorkspaces());
+  }
+
+  /**
+   * Archives whose call timed out: gone or archived on the daemon's side is done; still there once its check time has come, and no
+   * call of ours still pending, means we may retry after re-checking the original archive policy against current state.
+   * Entries come from disk, so this also covers a plugin reload between the submit and the check.
+   */
+  private async verifySubmittedArchives(): Promise<void> {
+    const now = Date.now();
+    for (const entry of await this.submittedArchives.all()) {
+      if (entry.checkAt > now || this.archivesInFlight.has(entry.workspaceId)) continue;
+      this.workspaces.invalidate();
+      if ((await this.workspaceOf(entry.workspaceId)) === null) {
+        await this.submittedArchives.remove(entry.workspaceId);
+        continue;
+      }
+      if (this.archiveCallsPending.has(entry.workspaceId)) continue;
+      const { runId, policy } = entry.origin;
+      const run = this.store.get(runId);
+      if (!run || run.workspaceId !== entry.workspaceId || !run.workspaceCreated || !isTerminal(run.status) || isActive(run)) {
+        await this.submittedArchives.remove(entry.workspaceId);
+        continue;
+      }
+      const refusal = await this.workspaceArchiveRetryRefusal(run, policy);
+      const current = this.store.get(runId);
+      if (!current || current.workspaceId !== entry.workspaceId || !isTerminal(current.status) || isActive(current)) {
+        await this.submittedArchives.remove(entry.workspaceId);
+        continue;
+      }
+      const starting = this.workspaceStarts.has(entry.workspaceId) || this.recoveringLaunches.has(entry.workspaceId) || this.hasReservation(entry.workspaceId);
+      const reason = refusal ?? (starting ? "a playbook launch is in progress in this workspace" : null);
+      if (reason) {
+        await this.skipWorkspaceArchive(runId, reason);
+        await this.submittedArchives.remove(entry.workspaceId);
+        continue;
+      }
+      const sent = await this.archiveWorkspace(entry.workspaceId, entry.origin).then(() => true, (error: unknown) => (console.error(`[playbooks] could not archive workspace ${entry.workspaceId} again:`, errorText(error)), false));
+      // Answered in time: done. Timed out again: noteTimeout moved the entry's check time out; a refusal keeps it for the next round.
+      if (sent && (await this.submittedArchives.all()).find((other) => other.workspaceId === entry.workspaceId)?.attempts === entry.attempts) await this.submittedArchives.remove(entry.workspaceId);
+    }
+  }
+
+  private async workspaceArchiveRetryRefusal(run: Run, policy: ArchiveOrigin["policy"]): Promise<string | null> {
+    if (policy === "on_end") {
+      const verdict = await this.workspaceArchiveVerdict(run.id, true);
+      return verdict === "ok" ? null : verdict === "wait" ? "the workspace is in use" : verdict.skip;
+    }
+    const verdict = await this.workspaceArchiveWithRunVerdict(run, policy);
+    return "reason" in verdict ? verdict.reason ?? null : null;
   }
 
   /** Drops the cached workspace list: a workspace was created, archived or renamed. */
@@ -6742,7 +6866,7 @@ export class Runtime {
     await this.onManagerTurnEnded(agentId);
     await this.askGatesInChat().catch((error) => console.error("[playbooks] gate question failed:", errorText(error)));
     await this.cleanupEndedWorktrees().catch((error) => console.error("[playbooks] worktree cleanup failed:", errorText(error)));
-    await this.archiveEndedWorkspaces().catch((error) => console.error("[playbooks] workspace archive check failed:", errorText(error)));
+    this.kickArchives();
   }
 
   /** Where the tokens went (see shared/analytics.ts), over the runs on disk. */
