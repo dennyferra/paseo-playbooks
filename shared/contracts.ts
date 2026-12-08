@@ -372,10 +372,16 @@ export const listProjectManagersRpc = defineRpc({
   }),
 });
 
+export const projectManagerExecutionsRpc = defineRpc({
+  name: "project-manager.executions",
+  input: z.object({}),
+  output: z.object({ choices: z.array(z.object({ id: z.string(), label: z.string() })) }),
+});
+
 /** Resolves a registered project and creates or reuses its manager conversation. */
 export const openProjectManagerRpc = defineRpc({
   name: "project-manager.open",
-  input: z.object({ projectId: z.string() }),
+  input: z.object({ projectId: z.string(), executionId: z.string().optional() }),
   output: z.object({ projectId: z.string(), workspaceId: z.string(), agentId: z.string(), created: z.boolean() }),
 });
 

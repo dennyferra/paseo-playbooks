@@ -1,3 +1,4 @@
+import { workspaceExecutions, type WorkspaceExecution } from "./workspace-executions";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -7822,7 +7823,7 @@ export class Runtime {
     return this.withProject(workspaceId, (project) => this.openProjectConversation(project, false));
   }
 
-  async openProjectManager(projectId: string) {
+  async openProjectManager(projectId: string, executionId?: string) {
     const { projects } = await this.api().projects.list();
     const project = projects.find((candidate) => candidate.projectId === projectId);
     if (!project) throw new UserError("project not found");
@@ -7830,13 +7831,13 @@ export class Runtime {
       projectId,
       label: project.projectCustomName || project.projectDisplayName,
       root: project.projectRootPath,
-    }, true);
+    }, true, executionId);
   }
 
-  private openProjectConversation(project: { projectId: string; label: string; root: string }, foreground: boolean) {
+  private openProjectConversation(project: { projectId: string; label: string; root: string }, foreground: boolean, executionId?: string) {
     const pending = this.projectManagerOpening.get(project.projectId);
     if (pending) return pending;
-    const creation = this.serialProjectPlaybooksManager(project.projectId, () => this.ensureProjectPlaybooksManager(project, foreground)).finally(() => this.projectManagerOpening.delete(project.projectId));
+    const creation = this.serialProjectPlaybooksManager(project.projectId, () => this.ensureProjectPlaybooksManager(project, foreground, executionId)).finally(() => this.projectManagerOpening.delete(project.projectId));
     this.projectManagerOpening.set(project.projectId, creation);
     return creation;
   }
@@ -7956,7 +7957,7 @@ export class Runtime {
     return found.filter((project) => project !== null);
   }
 
-  private async ensureProjectPlaybooksManager(project: { projectId: string; label: string; root: string }, foreground = false) {
+  private async ensureProjectPlaybooksManager(project: { projectId: string; label: string; root: string }, foreground = false, executionId?: string) {
     const known = await this.projectManagerRegistry.read(project.projectId);
     if (known) {
       const agent = await this.api().agents.ref(known.agentId).refresh();
@@ -7966,7 +7967,10 @@ export class Runtime {
     if (!load.configured && !foreground) throw new UserError("this project has no ProjectPlaybooksManager: add a project_manager/ folder to its playbooks folder");
     if (load.configured && !load.config) throw new UserError(`the Project Playbooks Manager files have errors:\n${load.errors.join("\n")}`);
     const settings = load.config ? load : { ...load, config: { watch: DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH } };
-    return this.launchProjectPlaybooksManager(project, settings, known, known?.handoff, foreground);
+    const choices = foreground ? await workspaceExecutions() : [];
+    const execution = executionId ? choices.find(({ id }) => id === executionId) : choices.length === 1 ? choices[0] : undefined;
+    if (executionId && !execution) throw new UserError("This execution choice expired or is no longer available. Open the picker again.");
+    return this.launchProjectPlaybooksManager(project, settings, known, known?.handoff, foreground, execution);
   }
 
   /** Targets (`provider/model`) of the ProjectPlaybooksManager's agents found out of tokens, with the time they come back (ms). In memory: a restart forgets them. */
@@ -8037,7 +8041,7 @@ export class Runtime {
   }
 
   /** Creates the manager agent, saves it, and subscribes it to project events. */
-  private async launchProjectPlaybooksManager(project: { projectId: string; label: string; root: string }, load: Awaited<ReturnType<typeof loadProjectPlaybooksManager>>, known: { workspaceId: string } | null, handoff: string | undefined, foreground = false) {
+  private async launchProjectPlaybooksManager(project: { projectId: string; label: string; root: string }, load: Awaited<ReturnType<typeof loadProjectPlaybooksManager>>, known: { workspaceId: string } | null, handoff: string | undefined, foreground = false, execution?: WorkspaceExecution) {
     const settings = load.config!;
     // The tier's first available target (a provider out of tokens, or at its usage threshold, is passed over); without a tier, the one written.
     const primary = { provider: settings.provider, model: settings.model, mode: settings.mode, thinking: settings.thinking };
@@ -8059,9 +8063,20 @@ export class Runtime {
       const workspace = await this.workspaceOf(workspaceId);
       if (!workspace || (foreground && workspace.background)) workspaceId = null;
     }
+    const baseBranch = !workspaceId && execution?.isolation === "worktree" ? await defaultBranch(project.root) : null;
+    if (!workspaceId && execution?.isolation === "worktree" && !baseBranch) {
+      throw new UserError("This execution choice needs a Git project with a base branch.");
+    }
     const workspace = workspaceId
       ? this.api().workspaces.ref(workspaceId)
-      : await this.createWorkspace({ title: PROJECT_PLAYBOOKS_MANAGER_TITLE, source: { kind: "directory", path: project.root, ...(foreground ? { projectId: project.projectId } : {}) }, background: !foreground });
+      : await this.createWorkspace({
+          title: PROJECT_PLAYBOOKS_MANAGER_TITLE,
+          source: baseBranch
+            ? { kind: "worktree", cwd: project.root, action: "branch-off", branchName: `playbooks/project-manager-${randomBytes(4).toString("hex")}`, refName: await freshRef(project.root, baseBranch) }
+            : { kind: "directory", path: project.root, ...(foreground ? { projectId: project.projectId } : {}) },
+          background: !foreground,
+          ...(execution && { metadata: execution.metadata }),
+        });
     for (const warning of load.warnings) console.warn(`[playbooks] ${warning}`);
     const subs = settings.subagents;
     const subChain = settings.providers || subs?.fallback ? await this.projectManagerCandidates({ provider: subs?.provider ?? DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT.provider, model: subs?.model ?? (subs?.provider ? undefined : DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT.model), ...(subs?.mode ? { mode: subs.mode } : {}), ...(subs?.thinking ? { thinking: subs.thinking } : {}) }, subs?.fallback, settings.providers) : null;

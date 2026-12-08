@@ -263,7 +263,7 @@ function fakePaseo(roots: Record<string, string>) {
       ref: (id: string) => workspace(id),
       create: async (options: Record<string, any>) => {
         created.workspaces.push(options);
-        return workspace(`side-${Object.entries(roots).find(([, root]) => root === options.source.path)![0]}`);
+        return workspace(`side-${Object.entries(roots).find(([, root]) => root === (options.source.path ?? options.source.cwd))![0]}`);
       },
     },
   };
@@ -572,6 +572,33 @@ describe("a project's ProjectPlaybooksManager", () => {
     expect(await runtime.projectManagerStatuses()).toEqual([{ projectId: "shop", status: "running" }]);
     archive("agent-1");
     expect(await runtime.projectManagerStatuses()).toEqual([]);
+  });
+
+  it.each(["local", "worktree"] as const)("applies the selected %s execution when creating a manager", async (isolation) => {
+    const { runtime, created, roots } = await setup({ shop: false });
+    const cwd = roots.shop!;
+    if (isolation === "worktree") {
+      execFileSync("git", ["init", "-qb", "main"], { cwd });
+      execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base", "--allow-empty"], { cwd });
+    }
+    const home = await tempDir("playbooks-execution-");
+    await write(home, "plugin-data/workspace-executions/test.json", JSON.stringify({
+      version: 1, pid: process.pid, expiresAt: Date.now() + 60_000,
+      choices: [{ id: "choice", label: "Execution", isolation, metadata: { execution: isolation } }],
+    }));
+    vi.stubEnv("PASEO_HOME", home);
+    try {
+      await expect(runtime.openProjectManager("shop", "expired")).rejects.toThrow("no longer available");
+      expect(created.workspaces).toHaveLength(0);
+      const opened = await runtime.openProjectManager("shop", JSON.stringify(["test.json", "choice"]));
+      expect(created.workspaces).toMatchObject([{
+        source: isolation === "worktree" ? { kind: "worktree", cwd, action: "branch-off", refName: "main" } : { kind: "directory", path: cwd },
+        metadata: { execution: isolation },
+      }]);
+      await expect(runtime.openProjectManager("shop", "expired")).resolves.toMatchObject({ agentId: opened.agentId, created: false });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("opens an existing conversation from the former background workspace", async () => {
