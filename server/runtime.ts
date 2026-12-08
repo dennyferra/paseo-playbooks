@@ -6,6 +6,7 @@ import { scriptLaunch } from "./script-launch";
 import { runInWorkspace, workspaceScriptFile } from "./workspace-exec";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 
 /** The daemon API handed to plugin handlers (typed via the SDK, so the build needs no @getpaseo/client). */
@@ -94,6 +95,13 @@ function workspaceMetadata(playbook: Playbook): { metadata?: NonNullable<Paramet
 }
 
 export class UserError extends Error {}
+
+class WorkspaceReadinessTimeout extends UserError {}
+
+function workspaceReadinessFailure(error: unknown): "preflight-timeout" | "preflight-failed" {
+  return error instanceof WorkspaceReadinessTimeout || (error instanceof Error && error.cause instanceof WorkspaceReadinessTimeout)
+    ? "preflight-timeout" : "preflight-failed";
+}
 
 /** Characters of rationale `dismiss_finding` needs: a reason, not a word. */
 const MIN_RATIONALE = 20;
@@ -7615,7 +7623,7 @@ export class Runtime {
       } else {
         this.recoveringLaunches.set(workspaceId, runId);
         try {
-          await this.awaitVerifiedWorkspace(workspaceId, undefined, 600_000, signal);
+          await this.awaitVerifiedWorkspace(workspaceId);
           const readyWorkspace = await workspace.refresh();
           if (!readyWorkspace || readyWorkspace.archivingAt || readyWorkspace.projectId !== reservation.projectId) {
             throw new UserError("the reserved workspace is unavailable");
@@ -7643,7 +7651,7 @@ export class Runtime {
       if (signal.aborted) throw error;
       const message = errorText(error);
       await this.saveLaunchJob({ ...job, workspaceId, status: dispatching ? "recovery-required" : "failed", error: message });
-      await setStartup(dispatching ? "manager-failed" : "preflight-failed");
+      await setStartup(dispatching ? "manager-failed" : workspaceReadinessFailure(error));
       throw new UserError(`Launch ${runId}: ${message}`);
     }
   }
@@ -8535,7 +8543,7 @@ export class Runtime {
       }
       const pendingKickoff = await this.pendingKickoff(fingerprint, runId);
       const startup = workspace.metadata?.["playbooks.manager-startup"];
-      const beforeDispatch = !pendingKickoff && (startup === "preparing" || startup === "starting" || startup === "preflight-failed");
+      const beforeDispatch = !pendingKickoff && (startup === "preparing" || startup === "starting" || startup === "preflight-failed" || startup === "preflight-timeout");
       if (kickoff && !pendingKickoff && !beforeDispatch) throw new UserError("The original manager kickoff receipt is unavailable.");
       if (pendingKickoff && (pendingKickoff.runId !== runId || pendingKickoff.workspaceId !== workspaceId || pendingKickoff.branch !== branch)) {
         throw new UserError("The matching kickoff receipt belongs to a different launch.");
@@ -8609,28 +8617,47 @@ export class Runtime {
     }
   }
 
-  /** Terminal creation uses the same workspace launch hooks as the manager without starting Codex. */
-  private async awaitVerifiedWorkspace(workspaceId: string, sha?: string, timeoutMs = 120_000, signal?: AbortSignal): Promise<void> {
-    signal?.throwIfAborted();
-    const marker = `playbooks-ready-${randomBytes(12).toString("hex")}`;
-    const terminal = await this.api().workspaces.ref(workspaceId).terminals.create({
-      name: "Playbooks startup check",
-      command: "sh",
-      args: ["-c", 'if test -z "$1" || test "$(git rev-parse HEAD)" = "$1"; then printf "%s\\n" "$2"; else printf "%s\\n" "$2-mismatch"; fi; read -r line', "playbooks-startup", sha ?? "", marker],
-    });
-    try {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        signal?.throwIfAborted();
-        const capture = await terminal.capture({ stripAnsi: true });
-        if (capture.lines.some((line) => line.trim() === `${marker}-mismatch`)) throw new UserError("the workspace checkout differs from the verified origin commit");
-        if (capture.lines.some((line) => line.trim() === marker)) return;
-        await new Promise((resolve) => setTimeout(resolve, 750));
+  /** Terminal creation uses the workspace launch hooks without starting a manager or sending a kickoff. */
+  private async awaitVerifiedWorkspace(workspaceId: string, sha?: string): Promise<void> {
+    const signal = this.launchShutdown.signal;
+    const deadline = Date.now() + 10 * 60_000;
+    const workspace = this.api().workspaces.ref(workspaceId);
+    while (Date.now() < deadline) {
+      signal.throwIfAborted();
+      const marker = `playbooks-ready-${randomBytes(12).toString("hex")}`;
+      const terminal = await workspace.terminals.create({
+        name: "Playbooks startup check",
+        command: "sh",
+        args: ["-c", 'if test -z "$1" || test "$(git rev-parse HEAD)" = "$1"; then printf "%s\\n" "$2"; else printf "%s\\n" "$2-mismatch"; fi; read -r line', "playbooks-startup", sha ?? "", marker],
+      });
+      try {
+        // A launcher can exit while the workspace is still preparing. Give each probe a limited
+        // window, then start a fresh terminal in the same workspace so it can observe current readiness.
+        const probeDeadline = Math.min(deadline, Date.now() + 60_000);
+        while (Date.now() < probeDeadline) {
+          signal.throwIfAborted();
+          const capture = await terminal.capture({ stripAnsi: true }).catch((error: unknown) => {
+            const message = errorText(error);
+            if (/terminal (?:not found|does not exist)/i.test(message)) return null;
+            if (/timed out/i.test(message)) return undefined;
+            throw error;
+          });
+          signal.throwIfAborted();
+          if (capture === null) break;
+          if (capture?.lines.some((line) => line.trim() === `${marker}-mismatch`)) {
+            throw new UserError("the workspace checkout differs from the verified origin commit");
+          }
+          if (capture?.lines.some((line) => line.trim() === marker) && Date.now() <= deadline) return;
+          const remaining = probeDeadline - Date.now();
+          if (remaining > 0) await sleep(Math.min(750, remaining), undefined, { signal });
+        }
+      } finally {
+        await terminal.kill().catch((error: unknown) => console.warn("[playbooks] could not close startup terminal:", errorText(error)));
       }
-      throw new UserError("the workspace terminal did not confirm readiness");
-    } finally {
-      await terminal.kill().catch((error: unknown) => console.warn("[playbooks] could not close startup terminal:", errorText(error)));
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await sleep(Math.min(750, remaining), undefined, { signal });
     }
+    throw new WorkspaceReadinessTimeout("the workspace terminal did not confirm readiness within 10 minutes");
   }
 
   private async finishVerifiedLaunch(workspaceId: string, reservation: Reservation, beforeDispatch?: () => Promise<void>) {
@@ -8639,7 +8666,7 @@ export class Runtime {
     if (this.recoveringLaunches.has(workspaceId) || this.workspaceStarts.has(workspaceId)) throw new UserError("another launch is in progress in this workspace");
     this.recoveringLaunches.set(workspaceId, runId);
     try {
-      await this.awaitVerifiedWorkspace(workspaceId, launch.sha, beforeDispatch ? 600_000 : undefined, beforeDispatch ? this.launchShutdown.signal : undefined);
+      await this.awaitVerifiedWorkspace(workspaceId, launch.sha);
       if (reservation.projectId) this.checkConcurrency(playbook, reservation.projectId);
       const workspace = await this.workspaceOf(workspaceId);
       if (!workspace?.workspaceDirectory || workspace.archivingAt || workspace.projectId !== reservation.projectId) throw new UserError("the reserved workspace is unavailable");
@@ -8659,7 +8686,7 @@ export class Runtime {
       const action = launch.phase === "preflight"
         ? "Retry the same start after workspace readiness is restored."
         : "Check get_run and the workspace agents before using recover_launch.";
-      throw new UserError(`Launch ${runId} kept workspace ${workspaceId}: ${errorText(error)}. ${action}`);
+      throw new UserError(`Launch ${runId} kept workspace ${workspaceId}: ${errorText(error)}. ${action}`, { cause: error });
     } finally {
       this.recoveringLaunches.delete(workspaceId);
     }
@@ -8742,11 +8769,13 @@ export class Runtime {
       try {
         await this.awaitVerifiedWorkspace(created.id);
       } catch (error) {
-        await setStartup("preflight-failed");
+        this.launchShutdown.signal.throwIfAborted();
+        await setStartup(workspaceReadinessFailure(error));
         console.warn(`[playbooks] workspace readiness failed for ${runId} in ${created.id}:`, errorText(error));
         throw new UserError(`Launch ${runId} kept workspace ${created.id}. Workspace readiness check failed: ${errorText(error)}`);
       }
       await setStartup("starting");
+      this.launchShutdown.signal.throwIfAborted();
     }
     try {
       const config = this.managerConfig(playbook, await this.managerSkips(playbook));
