@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by [Playbook status in the sidebar](2026-12-08-playbook-sidebar.md)
 
 ## Context
 

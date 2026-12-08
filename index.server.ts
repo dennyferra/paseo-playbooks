@@ -23,6 +23,7 @@ import {
   headerStateRpc,
   needsYouRpc,
   overviewStateRpc,
+  overviewChanges,
   overviewBadgesRpc,
   analyticsStateRpc,
   quotaLimitationRpc,
@@ -230,6 +231,15 @@ export default function contribute(server: PluginServerContext) {
   });
   handle(quotaLimitationRpc, async ({ workspaces }) => runtime.quotaLimitation(workspaces));
   handle(analyticsStateRpc, async ({ days, playbook, projectId, timeZone }) => runtime.analytics({ days, playbook, projectId, timeZone }));
+  server.handle(overviewChanges, (_, { signal, push }) => {
+    const notify = () => void push({}).catch((error: unknown) => {
+      if (!signal.aborted) console.warn("[playbooks] overview update failed:", error);
+    });
+    if (signal.aborted) return;
+    const unsubscribe = store.subscribe(notify);
+    signal.addEventListener("abort", unsubscribe, { once: true });
+    notify();
+  });
   handle(overviewStateRpc, async () => {
     const all = store.list();
     const priorities = await runtime.priorityViews(all);

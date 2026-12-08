@@ -1,6 +1,6 @@
 # Hidden playbooks section
 
-Status: Accepted
+Status: Superseded by [Playbook status in the sidebar](2026-12-08-playbook-sidebar.md)
 
 Supersedes the "the Playbooks panel leaves it out of its list" rule of
 `2026-11-03-hidden-playbooks.md`.

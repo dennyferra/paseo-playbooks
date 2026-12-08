@@ -1,5 +1,6 @@
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
+import { sidebarGroup } from "../client/playbook-sidebar-state";
 import { overviewStateRpc } from "../shared/contracts";
 import { isActive, isPipeline, RunSummarySchema, summarizeRun, type Playbook, type Run } from "../shared/types";
 import { newRun } from "./engine";
@@ -59,6 +60,24 @@ function heavyRun(): Run {
 }
 
 describe("summarizeRun", () => {
+  it("groups a run by its own work, human gate, and result without an agent status", () => {
+    const run = heavyRun();
+    run.status = "running";
+    run.gates = [];
+    run.steps[playbook.steps[0]!.id]!.status = "running";
+    expect(sidebarGroup(summarizeRun(run))).toBe("working");
+
+    run.status = "waiting_gate";
+    run.gates = [gate("human", "pending")];
+    expect(sidebarGroup(summarizeRun(run))).toBe("needsInput");
+    run.gates[0]!.decider = { by: "role", role: "advisor" };
+    expect(sidebarGroup(summarizeRun(run))).toBe("working");
+
+    run.status = "completed";
+    run.gates = [];
+    expect(sidebarGroup(summarizeRun(run))).toBe("done");
+  });
+
   it("keeps what the overview draws from", () => {
     const run = heavyRun();
     const first = playbook.steps[0]!;

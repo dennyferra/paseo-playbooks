@@ -15,13 +15,15 @@
 <main>
 
 <h1>Getting started</h1>
+<p>In Paseo 0.18 or later, select <strong>Settings → Sidebar → Sidebar view → Playbooks</strong> to see runs grouped by their status. Dedicated run workspaces are available through this sidebar and the Playbooks runs overview.</p>
+
 <p class="lead">Install the plugin, write a first playbook in your repository, and run it from the Playbooks panel.</p>
 
 <h2>Requirements</h2>
 <ul>
-<li>Paseo 0.14 or later (the plugin declares <code>&gt;=0.14.0</code>).</li>
+<li>Paseo 0.18 or later.</li>
 <li>Plugins enabled on the daemon: Settings → Plugins → Enable plugins, or <code>pluginsEnabled: true</code> in the daemon's <code>config.json</code>.</li>
-<li>A git repository opened as a Paseo project. Each run gets its own Paseo worktree.</li>
+<li>A git repository opened as a Paseo project. New-workspace runs get their own Paseo worktree.</li>
 </ul>
 <div class="note warn">Plugins are trusted, unsandboxed code. The plugin's server code runs on the daemon machine and runs <code>git</code> in workspace folders.</div>
 

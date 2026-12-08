@@ -19,7 +19,7 @@
 <details class="grp"><summary><a href="#tools">Tools</a></summary><ul><li><a href="#tools-manager">Manager</a></li><li><a href="#tools-any">Any agent</a></li><li><a href="#tools-other">Step, gate and Project Playbooks Manager</a></li></ul></details>
 <a href="#state">Run state</a>
 <a href="#panel">The Playbooks panel</a>
-<a href="#limits">Limits with Paseo 0.14</a>
+<a href="#limits">Paseo integration</a>
 </nav></aside>
 <main>
 
@@ -109,9 +109,9 @@
 <li>Gates show one button per choice (Approve and Reject by default), some with a comment field.</li>
 </ul>
 
-<h2 id="limits">Limits with Paseo 0.14</h2>
+<h2 id="limits">Paseo integration</h2>
 <ul>
-<li>The plugin uses Paseo 0.14's <code>server.on</code> and <code>server.before</code> hooks. The panel refreshes on agent updates (batched over 400 ms), with a 30-second backstop poll for changes that raise no agent event, such as a step timeout.</li>
+<li>The Playbooks sidebar and runs overview refresh when persisted run state changes, including script steps that finish while their manager is idle.</li>
 <li>The SDK has no call to cancel a turn; the plugin stops a step agent by reloading its session.</li>
 </ul>
 <p>The full design and its decisions are in the <a href="https://github.com/lerenn/paseo-playbooks/blob/main/docs/adrs/2026-11-02-design.md">design record</a>.</p>
