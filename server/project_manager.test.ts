@@ -263,7 +263,7 @@ function fakePaseo(roots: Record<string, string>) {
       ref: (id: string) => workspace(id),
       create: async (options: Record<string, any>) => {
         created.workspaces.push(options);
-        return workspace(`side-${Object.entries(roots).find(([, root]) => root === options.source.path)![0]}`);
+        return workspace(`side-${Object.entries(roots).find(([, root]) => root === (options.source.path ?? options.source.cwd))![0]}`);
       },
     },
   };
@@ -325,6 +325,7 @@ describe("a project's ProjectPlaybooksManager", () => {
       target = {
         ...base,
         id: targetId,
+        ...{ setMetadata: async () => undefined },
         refresh: async () => ({ ...await base.refresh(), id: targetId, projectId: "shop", projectRootPath: root, workspaceDirectory: checkout, projectDisplayName: "SHOP", metadata: options.metadata, workspaceKind: "worktree" }),
         agents: {
           create: async (config) => {
@@ -364,8 +365,12 @@ describe("a project's ProjectPlaybooksManager", () => {
     return { ...fixture, call, recover, terminal, remote, sha, git, targetId };
   }
 
+  function reservedRunId(created: Awaited<ReturnType<typeof verifiedLaunchFixture>>["created"]) {
+    return (created.workspaces[1]?.metadata as Record<string, { runId: string }> | undefined)?.["playbooks.launch"]?.runId ?? "";
+  }
+
   it("starts from the fetched origin commit and creates only one workspace and manager during a cold launch", async () => {
-    const { call, created, terminal, store, sha, sent, git } = await verifiedLaunchFixture();
+    const { call, created, terminal, store, sha, sent, git, runtime } = await verifiedLaunchFixture();
     let release!: () => void;
     terminal.hold = new Promise((resolve) => { release = resolve; });
     const pending = call("launch-1");
@@ -380,18 +385,21 @@ describe("a project's ProjectPlaybooksManager", () => {
       release();
     }
     const result = await pending;
-    expect(result).toMatchObject({ structuredContent: { workspaceId: "verified-workspace", managerAgentId: "agent-2", reused: false } });
+    expect(result).toMatchObject({ structuredContent: { status: "preparing", workspaceId: null, reused: false } });
+    await vi.waitFor(() => expect(store.list()).toHaveLength(1));
+    await vi.waitFor(() => expect(sent.filter(({ agentId }) => agentId === "agent-2")).toHaveLength(1));
     expect(store.list()).toMatchObject([{ workspaceId: "verified-workspace", managerAgentId: "agent-2" }]);
     expect(terminal.cleanup).toBe(1);
     expect(sent.filter(({ agentId, text }) => agentId === "agent-2" && text.includes("verified origin checkout"))).toHaveLength(1);
-    await expect(call("launch-1")).resolves.toMatchObject({ structuredContent: { managerAgentId: "agent-2", reused: true } });
+    await vi.waitFor(async () => expect(await call("launch-1", runtime)).toMatchObject({ structuredContent: { workspaceId: "verified-workspace", reused: true } }));
     expect(created.agents).toHaveLength(2);
   });
 
   it("retains and retries the same workspace after a readiness failure, then takes the warm path", async () => {
-    const { call, created, terminal, store } = await verifiedLaunchFixture();
+    const { call, created, terminal, store, runtime } = await verifiedLaunchFixture();
     terminal.mismatch = true;
-    await expect(call()).resolves.toMatchObject({ isError: true, text: expect.stringMatching(/kept workspace verified-workspace.*differs from the verified origin commit/) });
+    await call();
+    await vi.waitFor(async () => expect(await runtime.pendingLaunch(reservedRunId(created))).toMatchObject({ status: "failed", error: expect.stringMatching(/kept workspace verified-workspace.*differs from the verified origin commit/) }));
     expect(created.workspaces).toHaveLength(2);
     expect(created.agents).toHaveLength(1);
     expect(store.list()).toHaveLength(0);
@@ -403,16 +411,17 @@ describe("a project's ProjectPlaybooksManager", () => {
   });
 
   it("recovers the exact retained workspace after a cold timeout and plugin reload", async () => {
-    const { call, recover, created, terminal, store, paseo } = await verifiedLaunchFixture();
+    const { call, recover, created, terminal, store, paseo, runtime } = await verifiedLaunchFixture();
     terminal.failProvision = true;
-    await expect(call("cold-launch")).resolves.toMatchObject({ isError: true, text: expect.stringContaining("sandbox provisioning timed out") });
+    await call("cold-launch");
+    await vi.waitFor(async () => expect(await runtime.pendingLaunch(reservedRunId(created))).toMatchObject({ status: "failed", error: expect.stringContaining("sandbox provisioning timed out") }));
     expect(created.workspaces).toHaveLength(2);
     expect(created.agents).toHaveLength(1);
     const launch = (created.workspaces[1]!.metadata as Record<string, { runId: string }>)["playbooks.launch"]!;
     const reloaded = new Runtime(store);
     runtimes.push(reloaded);
     await reloaded.attach(paseo as never);
-    await expect(call("cold-launch", reloaded)).resolves.toMatchObject({ isError: true, text: expect.stringContaining(launch.runId) });
+    await expect(call("cold-launch", reloaded)).resolves.toMatchObject({ structuredContent: { status: "failed", runId: launch.runId, reused: true } });
     await expect(recover(reloaded, launch.runId)).resolves.toMatchObject({ isError: true, text: expect.stringContaining("sandbox provisioning timed out") });
     expect(created.agents).toHaveLength(1);
     terminal.failProvision = false;
@@ -423,20 +432,33 @@ describe("a project's ProjectPlaybooksManager", () => {
     expect(store.get(launch.runId)).toMatchObject({ workspaceId: "verified-workspace", managerAgentId: "agent-2" });
   });
 
-  it("replays the exact workspace create request after a lost response and reload while origin is offline", async () => {
-    const { call, created, terminal, store, paseo, git } = await verifiedLaunchFixture();
-    terminal.loseWorkspaceResponse = terminal.hideWorkspace = true;
-    await expect(call("lost")).resolves.toMatchObject({ isError: true, text: expect.stringContaining("workspace creation response lost") });
-    expect(created.workspaces[1]?.idempotencyKey).toMatch(/^playbooks:workspace:run_/);
-    await write(path.dirname(store.dir), `launch-intents/${"0".repeat(64)}.json`, "{");
+  it("resumes a saved preflight after reload without another workspace or origin fetch", async () => {
+    const { call, created, terminal, store, paseo, git, runtime } = await verifiedLaunchFixture();
+    let release!: () => void;
+    terminal.hold = new Promise((resolve) => { release = resolve; });
+    await expect(call("reload")).resolves.toMatchObject({ structuredContent: { status: "preparing" } });
+    await vi.waitFor(() => expect(terminal.calls).toBe(1));
+    const runId = reservedRunId(created);
+    await runtime.dispose();
+    runtimes.splice(runtimes.indexOf(runtime), 1);
     git("remote", "set-url", "origin", "/nonexistent-playbooks-test-origin");
     const reloaded = new Runtime(store);
     runtimes.push(reloaded);
     await reloaded.attach(paseo as never);
-    await expect(call("lost", reloaded)).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace", managerAgentId: "agent-2" } });
+    await expect(call("reload", reloaded)).resolves.toMatchObject({ structuredContent: { runId, workspaceId: "verified-workspace", reused: true } });
+    release();
+    await vi.waitFor(() => expect(store.get(runId)).toMatchObject({ workspaceId: "verified-workspace", managerAgentId: "agent-2" }));
     expect(created.workspaces).toHaveLength(2);
     expect(created.agents).toHaveLength(2);
-    expect(store.list()).toHaveLength(1);
+  });
+
+  it("retries a lost workspace-create reply with the same idempotency key", async () => {
+    const { call, created, terminal, store } = await verifiedLaunchFixture();
+    terminal.loseWorkspaceResponse = terminal.hideWorkspace = true;
+    await expect(call("lost")).resolves.toMatchObject({ structuredContent: { status: "preparing" } });
+    await vi.waitFor(() => expect(store.get(reservedRunId(created))).toMatchObject({ workspaceId: "verified-workspace" }));
+    expect(created.workspaces).toHaveLength(2);
+    expect(created.agents).toHaveLength(2);
   });
 
   it("pins a private run worktree even when origin advances during provisioning", async () => {
@@ -451,8 +473,8 @@ describe("a project's ProjectPlaybooksManager", () => {
     } finally {
       release();
     }
-    await expect(pending).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace" } });
-    expect(store.list()[0]).toMatchObject({ worktree: { baseSha: sha }, definition: { source: "origin", ref: "origin/main", sha } });
+    await expect(pending).resolves.toMatchObject({ structuredContent: { status: "preparing" } });
+    await vi.waitFor(() => expect(store.list()[0]).toMatchObject({ worktree: { baseSha: sha }, definition: { source: "origin", ref: "origin/main", sha } }));
   });
 
   it("recovers a verified managerless launch after the plugin reloads", async () => {
@@ -478,14 +500,15 @@ describe("a project's ProjectPlaybooksManager", () => {
   });
 
   it("keeps the original workspace across reload and refuses a second manager after an uncertain creation", async () => {
-    const { call, recover, created, terminal, store, paseo, targetId } = await verifiedLaunchFixture();
+    const { call, recover, created, terminal, store, paseo, targetId, runtime } = await verifiedLaunchFixture();
     terminal.failManager = true;
-    await expect(call()).resolves.toMatchObject({ isError: true, text: expect.stringMatching(/kept workspace verified-workspace.*manager response lost/) });
+    await call();
+    await vi.waitFor(async () => expect(await runtime.pendingLaunch(reservedRunId(created))).toMatchObject({ status: "recovery-required", error: expect.stringContaining("manager response lost") }));
     await expect(call()).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace", reused: true } });
     const reloaded = new Runtime(store);
     runtimes.push(reloaded);
     await reloaded.attach(paseo as never);
-    await expect(call(undefined, reloaded)).resolves.toMatchObject({ isError: true, text: expect.stringMatching(/already reserved workspace verified-workspace/) });
+    await expect(call(undefined, reloaded)).resolves.toMatchObject({ structuredContent: { workspaceId: targetId, runId: reservedRunId(created), reused: true } });
     expect(created.workspaces).toHaveLength(2);
     expect(created.agents).toHaveLength(2);
     expect(terminal.calls).toBe(1);
@@ -505,7 +528,8 @@ describe("a project's ProjectPlaybooksManager", () => {
   it("retries a saved kickoff on the watchdog even with nudges disabled", async () => {
     const { call, created, store, failSend, runtime, sent } = await verifiedLaunchFixture("manager: { nudge: { enabled: false } }\n");
     failSend.on = true;
-    await expect(call()).resolves.toMatchObject({ structuredContent: { managerAgentId: "agent-2", reused: false } });
+    await expect(call()).resolves.toMatchObject({ structuredContent: { status: "preparing", reused: false } });
+    await vi.waitFor(() => expect(store.list()).toHaveLength(1));
     const [run] = store.list();
     expect(run?.managerRecoveryPrompt).toContain("verified origin checkout");
     failSend.on = false;
@@ -548,6 +572,33 @@ describe("a project's ProjectPlaybooksManager", () => {
     expect(await runtime.projectManagerStatuses()).toEqual([{ projectId: "shop", status: "running" }]);
     archive("agent-1");
     expect(await runtime.projectManagerStatuses()).toEqual([]);
+  });
+
+  it.each(["local", "worktree"] as const)("applies the selected %s execution when creating a manager", async (isolation) => {
+    const { runtime, created, roots } = await setup({ shop: false });
+    const cwd = roots.shop!;
+    if (isolation === "worktree") {
+      execFileSync("git", ["init", "-qb", "main"], { cwd });
+      execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base", "--allow-empty"], { cwd });
+    }
+    const home = await tempDir("playbooks-execution-");
+    await write(home, "plugin-data/workspace-executions/test.json", JSON.stringify({
+      version: 1, pid: process.pid, expiresAt: Date.now() + 60_000,
+      choices: [{ id: "choice", label: "Execution", isolation, metadata: { execution: isolation } }],
+    }));
+    vi.stubEnv("PASEO_HOME", home);
+    try {
+      await expect(runtime.openProjectManager("shop", "expired")).rejects.toThrow("no longer available");
+      expect(created.workspaces).toHaveLength(0);
+      const opened = await runtime.openProjectManager("shop", JSON.stringify(["test.json", "choice"]));
+      expect(created.workspaces).toMatchObject([{
+        source: isolation === "worktree" ? { kind: "worktree", cwd, action: "branch-off", refName: "main" } : { kind: "directory", path: cwd },
+        metadata: { execution: isolation },
+      }]);
+      await expect(runtime.openProjectManager("shop", "expired")).resolves.toMatchObject({ agentId: opened.agentId, created: false });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("opens an existing conversation from the former background workspace", async () => {

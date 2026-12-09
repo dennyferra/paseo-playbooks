@@ -237,7 +237,7 @@ function createRun(input: NewRunInput, inputs: Record<string, VarValue>, kind: "
     quotaExempt: input.quotaExempt ?? false,
     inheritChildExempt: input.inheritChildExempt ?? false,
     dismissedFindings: [],
-    managerWatch: { steps: {}, question: null },
+    managerWatch: { steps: {}, question: null, sessionReloadAt: null },
     warden: { findings: {} },
     steps: Object.fromEntries(
       input.playbook.steps.map((step) => [
@@ -1971,6 +1971,7 @@ export function markResumed(run: Run, stepId: string, now: string): void {
 export function replaceManager(run: Run, managerAgentId: string, reason: string, now: string): void {
   const previous = run.managerAgentId;
   run.managerAgentId = managerAgentId;
+  run.managerWatch.sessionReloadAt = null;
   log(run, now, "manager_replaced", null, `${previous} → ${managerAgentId}: ${reason}`);
 }
 

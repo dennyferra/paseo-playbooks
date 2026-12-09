@@ -1,3 +1,4 @@
+import { workspaceExecutions } from "./server/workspace-executions";
 import { homedir } from "node:os";
 import { overviewSettings } from "./shared/overview-settings";
 import { indexBadges } from "./shared/workspace-badges";
@@ -41,6 +42,7 @@ import {
   listProjectPlaybooksManagersRpc,
   listProjectManagersRpc,
   openProjectManagerRpc,
+  workspaceExecutionsRpc,
   openProjectPlaybooksManagerRpc,
   restartProjectPlaybooksManagerRpc,
   saveProjectPlaybooksManagerAttachmentRpc,
@@ -310,7 +312,8 @@ export default function contribute(server: PluginServerContext) {
     return { queued: true };
   });
   handle(listProjectManagersRpc, async () => ({ managers: await runtime.projectManagerStatuses() }));
-  handle(openProjectManagerRpc, ({ projectId }) => runtime.openProjectManager(projectId));
+  handle(workspaceExecutionsRpc, async () => ({ choices: (await workspaceExecutions()).map(({ id, label }) => ({ id, label })) }));
+  handle(openProjectManagerRpc, ({ projectId, executionId }) => runtime.openProjectManager(projectId, executionId));
   handle(listProjectPlaybooksManagersRpc, async ({ workspaces }) => ({ projects: await runtime.projectManagerProjects(workspaces) }));
   handle(openProjectPlaybooksManagerRpc, ({ workspaceId }) => runtime.openProjectPlaybooksManager(workspaceId));
   handle(restartProjectPlaybooksManagerRpc, ({ workspaceId }) => runtime.restartProjectPlaybooksManager(workspaceId));
