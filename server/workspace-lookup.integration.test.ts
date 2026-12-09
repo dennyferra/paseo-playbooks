@@ -4,6 +4,7 @@
  */
 import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cancelRun, newRun, startAttempt } from "./engine";
@@ -193,7 +194,7 @@ describe("daemon-wide playbooks through the real lookup", () => {
         const root = index === 0 ? a : b;
         await vi.waitFor(() => expect(store.get(started.runId)).toMatchObject({
           projectId: index === 0 ? "a" : "b", workspaceDir: root, status: "completed",
-          steps: { check: { outputs: { root } } },
+          steps: { check: { outputs: { root: realpathSync(root) } } },
         }));
       }
     } finally {
