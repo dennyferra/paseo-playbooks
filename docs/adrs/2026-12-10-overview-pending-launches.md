@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by `2026-12-14-collapse-overview-launch-reservations.md`
 
 ## Context
 

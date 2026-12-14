@@ -649,19 +649,14 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           </Raised>
         ) : null}
 
-        {launches.map((launch) => (
-          <View key={launch.runId} style={{ flexDirection: "row", alignItems: "center", gap: 8, padding: 12, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10 }}>
-            <View style={{ flex: 1 }}>
-              <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>{launch.playbook}</Text>
-              <Text style={{ color: theme.colors.foregroundMuted }}>
-                {launch.runId} · {launch.error ?? t(launch.waiting ? "cards.launch.permission" : "cards.launch.starting")}
-              </Text>
-            </View>
-            {launch.managerAgentId && onOpenAgent ? (
-              <Button theme={theme} label={t("cards.launch.openManager")} onPress={() => onOpenAgent(launch.managerAgentId!)} />
-            ) : null}
-          </View>
-        ))}
+        {launches.length > 0 ? (
+          <LaunchReservations
+            theme={theme}
+            launches={launches}
+            onOpenWorkspace={onOpenWorkspace}
+            onOpenAgent={onOpenAgent}
+          />
+        ) : null}
 
         {/* Earlier groups stack above later ones, so a group's sort menu is not covered by the groups below it. */}
         {grouped
@@ -720,7 +715,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           />
         ))}
 
-        {overview.runs && groups.length === 0 && launches.length === 0 ? (
+        {overview.runs && groups.length === 0 ? (
           <View style={{ alignItems: "center", gap: 8, paddingVertical: 32 }}>
             <Icon name="Workflow" size={28} color={theme.colors.foregroundMuted} />
             {overview.runs.length === 0 ? (
@@ -1195,6 +1190,74 @@ function ProjectHeader(props: { theme: Theme; label: string; counts: ProjectCoun
         </Text>
       ))}
     </Pressable>
+  );
+}
+
+function LaunchReservations({ theme, launches, onOpenWorkspace, onOpenAgent }: {
+  theme: Theme;
+  launches: NonNullable<ReturnType<typeof useOverview>["launches"]>;
+  onOpenWorkspace?: (workspaceId: string) => void;
+  onOpenAgent?: (agentId: string) => void;
+}) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const [open, setOpen] = useState(false);
+  const title = t("cards.launch.reservations", { count: launches.length });
+  const row = { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 12, paddingVertical: 8 } as const;
+  const playbookColumn = { width: 155 };
+  const idColumn = { width: 110 };
+  const statusColumn = { flex: 1, minWidth: 200 };
+  const actionsColumn = { width: 240 };
+  const heading = { color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "700" } as const;
+  const body = { color: theme.colors.foreground, fontSize: 13 };
+
+  return (
+    <View style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, overflow: "hidden" }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
+        onPress={() => setOpen(!open)}
+        style={{ ...row, backgroundColor: theme.colors.surface1 }}
+      >
+        <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={theme.colors.foregroundMuted} />
+        <Text style={{ ...body, fontWeight: "600" }}>{title}</Text>
+      </Pressable>
+      {open ? (
+        <ScrollView horizontal contentContainerStyle={{ flexGrow: 1 }}>
+          <View role="table" accessibilityLabel={title} style={{ flexGrow: 1, minWidth: 765 }}>
+            <View role="row" style={row}>
+              <Text role="columnheader" style={[heading, playbookColumn]}>{t("cards.launch.playbook")}</Text>
+              <Text role="columnheader" style={[heading, idColumn]}>{t("cards.launch.runId")}</Text>
+              <Text role="columnheader" style={[heading, statusColumn]}>{t("cards.launch.status")}</Text>
+              <Text role="columnheader" style={[heading, actionsColumn]}>{t("cards.launch.actions")}</Text>
+            </View>
+            {launches.map(({ runId, playbook, error, waiting, workspaceId, managerAgentId }) => (
+              <View role="row" key={runId} style={{ ...row, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+                <Text role="cell" style={[body, playbookColumn]}>{playbook}</Text>
+                <Text role="cell" selectable style={[body, idColumn]}>{runId}</Text>
+                <Text role="cell" selectable style={[body, statusColumn, { color: error ? semanticColor(theme, "failed") : theme.colors.foregroundMuted }]}>
+                  {error ?? t(waiting ? "cards.launch.permission" : "cards.launch.starting")}
+                </Text>
+                <View role="cell" style={{ ...actionsColumn, flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                  <Button theme={theme} label={t("cards.run.copyId")} onPress={() => {
+                    void copyText(runId).then(
+                      () => toast.show(t("cards.run.copied", { id: runId }), { variant: "success" }),
+                      (error: unknown) => toast.error(error instanceof Error ? error.message : t("cards.run.copyFailed")),
+                    );
+                  }} />
+                  {workspaceId && onOpenWorkspace ? (
+                    <Button theme={theme} label={t("cards.launch.openWorkspace")} onPress={() => onOpenWorkspace(workspaceId)} />
+                  ) : null}
+                  {managerAgentId && onOpenAgent ? (
+                    <Button theme={theme} label={t("cards.launch.openManager")} onPress={() => onOpenAgent(managerAgentId)} />
+                  ) : null}
+                </View>
+              </View>
+            ))}
+          </View>
+        </ScrollView>
+      ) : null}
+    </View>
   );
 }
 
