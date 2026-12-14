@@ -73,7 +73,7 @@ import { gatePayload, OversightProducer, registerOversightTypes, runFieldsOf } f
 import { JOB_TYPES, publicJobEvents } from "./job-events";
 import { FANOUT_TYPES } from "./fanout-events";
 import { gateListing, listAttention, type GateFilter } from "./overseer";
-import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDeciderPrompt, gateDeciderSystemPrompt, gateDecisionReminder, managerAfterRestart, managerKickoff, managerTakeover, managerWaitingNudge, MANAGER_WAKEUP_ROLE, reportReminder, resumeAfterRestart, silenceReminder, singletonKickoff, stepSystemPrompt, withPreamble } from "./prompts";
+import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDeciderPrompt, gateDeciderSystemPrompt, gateDecisionReminder, managerAfterRestart, managerKickoff, managerTakeover, managerWaitingNudge, MANAGER_WAKEUP_ROLE, reportReminder, resumeAfterRestart, silenceReminder, singletonKickoff, stepSystemPrompt, withPreamble, worktreePreamble } from "./prompts";
 import { fullPromptMaterial, stepPromptDelta, type StepPromptMaterial } from "./step-prompt-delta";
 import { askHumanText, choicesOfGate, describeCondition, isDeferred, isTracked, managerQuestionAnswer, needsReview, waitsForHuman } from "../shared/gates";
 import { PERMISSION_POLICY_BY } from "./engine";
@@ -672,7 +672,7 @@ export class Runtime {
   /** `run/step` whose agent is being created (the plugin's auto-start and the manager's start_step must not both create one). */
   private readonly startingSteps = new Set<string>();
   private readonly stepPromptBaselines = new Map<string, Map<string, {
-    agentId: string; attempt: number; sessionId: string | null; material: StepPromptMaterial;
+    agentId: string; attempt: number; sessionId: string | null; preamble: string; material: StepPromptMaterial;
   }>>();
   /** `run/step` of a ready agent step the plugin could not start by itself, with why: left to the manager. */
   private readonly autoStartFailed = new Map<string, string>();
@@ -1161,9 +1161,11 @@ export class Runtime {
   /** Asks a step agent whose turn a daemon restart cut to carry on. Returns false if it could not be sent. */
   private async resumeStep(runId: string, stepId: string, agentId: string): Promise<boolean> {
     try {
-      const attempt = this.store.get(runId)?.steps[stepId]?.attempts.at(-1);
+      const run = this.store.get(runId);
+      const attempt = run?.steps[stepId]?.attempts.at(-1);
       const message = resumeAfterRestart(stepId);
-      await this.api().agents.ref(agentId).send(attempt?.reportToken ? `${message}\n\n${attempt.prompt}` : message);
+      await this.api().agents.ref(agentId).send(run && attempt?.reportToken
+        ? withPreamble(`${message}\n\n${attempt.prompt}`, run) : message);
     } catch (error) {
       console.error(`[playbooks] could not resume step "${stepId}" of ${runId}:`, errorText(error));
       return false;
@@ -5580,20 +5582,21 @@ export class Runtime {
     this.clearSandboxHandoffRetry(`${run.id}/${stepId}`);
     const baseline = this.stepPromptBaselines.get(run.id)?.get(stepId);
     const material = started.material;
+    const preamble = worktreePreamble(run);
     const delta = reused && material && sessionId && baseline?.sessionId === sessionId &&
-      baseline.agentId === agent.id && baseline.attempt === previous?.n
+      baseline.agentId === agent.id && baseline.attempt === previous?.n && baseline.preamble === preamble
       ? stepPromptDelta(baseline.material, material) : null;
-    const prompt = withPreamble(started.prompt, run);
+    const prompt = preamble ? `${preamble}\n\n${started.prompt}` : started.prompt;
     // Keep the full prompt on the attempt. A replacement or daemon recovery has no delta baseline.
     const send = async (target: typeof agent, continuation: string | null, identity: string | null) => {
-      await target.send(continuation === null ? prompt : withPreamble(continuation, run));
+      await target.send(continuation ?? prompt);
       const current = this.store.get(run.id);
       const attempt = current?.steps[stepId]?.attempts.at(-1);
       if (!material || !current || !isActive(current) || current.archivedAt ||
           attempt?.n !== attemptNo || attempt.agentId !== target.id) return;
       const steps = this.stepPromptBaselines.get(run.id) ?? new Map();
       steps.set(stepId, {
-        agentId: target.id, attempt: attemptNo, sessionId: identity,
+        agentId: target.id, attempt: attemptNo, sessionId: identity, preamble,
         material: continuation === null ? fullPromptMaterial(material) : material,
       });
       this.stepPromptBaselines.set(run.id, steps);

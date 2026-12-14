@@ -1,9 +1,11 @@
+import { execFileSync } from "node:child_process";
 import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { RunSchema } from "../shared/types";
 import { newRun } from "./engine";
+import { checkoutSnapshot } from "./git";
 import { loadPlaybooks } from "./loader";
 import { Runtime } from "./runtime";
 import { RunStore } from "./store";
@@ -17,15 +19,25 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function setup({ reuse, reuseReviewer = false, gate = false, draftPrompt = "Plan the change for {{ inputs.request }}." }: {
-  reuse?: boolean; reuseReviewer?: boolean; gate?: boolean; draftPrompt?: string;
+async function setup({ reuse, reuseReviewer = false, gate = false, isolated = false, immediate = false, draftPrompt = "Plan the change for {{ inputs.request }}." }: {
+  reuse?: boolean; reuseReviewer?: boolean; gate?: boolean; isolated?: boolean; immediate?: boolean; draftPrompt?: string;
 } = {}) {
-  const dir = await mkdtemp(path.join(tmpdir(), "reentry-"));
-  dirs.push(dir);
+  const dataDir = await mkdtemp(path.join(tmpdir(), "reentry-"));
+  dirs.push(dataDir);
+  const dir = path.join(dataDir, "checkout");
   const root = path.join(dir, ".paseo/plugins/playbooks");
   await mkdir(root, { recursive: true });
   await cp(path.join(EXAMPLES, "roles"), path.join(root, "roles"), { recursive: true });
-  await writeFile(path.join(root, "plan.yaml"), `
+  await writeFile(path.join(root, "plan.yaml"), immediate ? `
+manager: { mode: none }
+steps:
+  - id: draft
+    role: { name: reviewer, prompt: "Keep the worktree read-only. Current visit: {{ attempt }}" }
+    outcomes: [again, success]
+    on:
+      again: { goto: draft, max_loops: 2 }
+      success: end
+` : `
 inputs:
   request: { type: string, required: true }
 steps:
@@ -48,12 +60,22 @@ ${gate ? `    gate: { question: "Approve?", choices: { approved: { label: Approv
 `);
   const [entry] = (await loadPlaybooks(dir)).entries;
   expect(entry!.errors).toEqual([]);
-  const store = new RunStore(path.join(dir, "runs"));
+  let store = new RunStore(path.join(dataDir, "runs"));
   await store.init();
   const runId = "run_plan";
   const workspaceId = "workspace";
-  const managerId = "manager";
-  await store.create(newRun({ id: runId, playbook: entry!.playbook!, workspaceId, workspaceDir: dir, projectId: "p", branch: null, managerAgentId: managerId, inputs: { request: "database change" }, now: new Date().toISOString() }));
+  const managerId = immediate ? "" : "manager";
+  const run = newRun({ id: runId, playbook: entry!.playbook!, workspaceId, workspaceDir: dir, projectId: "p", branch: null, managerAgentId: managerId, inputs: immediate ? {} : { request: "database change" }, now: new Date().toISOString() });
+  if (isolated) {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    git("init", "-b", "main");
+    git("add", ".");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "canary");
+    const worktreePath = path.join(dataDir, "worktrees", runId);
+    git("worktree", "add", "-b", "step-canary", worktreePath);
+    run.worktree = { path: worktreePath, base: "main", branch: "step-canary", baseSha: git("rev-parse", "HEAD"), linked: [], state: "active", workspaceSnapshot: await checkoutSnapshot(dir) };
+  }
+  await store.create(run);
 
   type Session = {
     id: string; workspaceId: string; labels: Record<string, string>; status: string;
@@ -91,15 +113,25 @@ ${gate ? `    gate: { question: "Approve?", choices: { approved: { label: Approv
     return ref(id);
   };
   const workspace = { id: workspaceId, projectId: "p", workspaceDirectory: dir, metadata };
-  const runtime = new Runtime(store, { autoStartAgents: false });
+  let runtime = new Runtime(store, { autoStartAgents: false });
   runtimes.push(runtime);
-  await runtime.attach({
+  const paseo = {
     agents: { ref, list: async () => ({ entries: [], pageInfo: {} }) },
     workspaces: {
       ref: () => ({ refresh: async () => workspace, agents: { create } }),
       list: async () => ({ entries: [workspace], pageInfo: {} }),
     },
-  } as never);
+  } as never;
+  await runtime.attach(paseo);
+  const reopen = async () => {
+    await runtime.dispose();
+    runtimes.splice(runtimes.indexOf(runtime), 1);
+    store = new RunStore(store.dir);
+    await store.init();
+    runtime = new Runtime(store, { autoStartAgents: false });
+    runtimes.push(runtime);
+    await runtime.attach(paseo);
+  };
 
   const getRun = () => store.get(runId)!;
   const draft = () => getRun().steps.draft!.attempts.at(-1)!;
@@ -114,7 +146,7 @@ ${gate ? `    gate: { question: "Approve?", choices: { approved: { label: Approv
     await runtime.onTurnEnded(agentId, "completed");
     await runtime.completeStep(managerId, runId, stepId, { outcome, ...(stepId === "draft" ? { outputs: { plan: "Saved plan" } } : {}) });
   };
-  return { runtime, store, runId, managerId, start, submit, finish, draft, getRun, sessions, sent, archived, metadata, refuseSend, refusedPrompts };
+  return { runtime, store, runId, managerId, start, submit, finish, draft, getRun, sessions, sent, archived, metadata, refuseSend, refusedPrompts, reopen };
 }
 
 describe("agent step re-entry", () => {
@@ -183,7 +215,7 @@ describe("agent step re-entry", () => {
   });
 
   it.each(["busy", "archived", "workspace moved", "sandbox changed", "send refused"])("falls back with the saved outputs when the session is %s", async (reason) => {
-    const run = await setup();
+    const run = await setup({ isolated: true });
     const author = (await run.start("draft")).agentId;
     await run.finish("draft", author, "success", "Drafted", { plan: "Plan" });
     const reviewer = (await run.start("review")).agentId;
@@ -202,8 +234,10 @@ describe("agent step re-entry", () => {
     if (reason === "send refused") {
       expect(run.refusedPrompts).toHaveLength(1);
       expect(run.refusedPrompts[0]).not.toContain("Plan the change for");
+      expect(run.refusedPrompts[0]).not.toContain("ISOLATED RUN");
       expect(run.refusedPrompts[0]).toContain("Add tests");
     }
+    expect(run.sent.get(starter.agentId)![0]).toContain("ISOLATED RUN");
     expect(run.sent.get(starter.agentId)![0]).toContain("Plan the change for database change.");
     expect(run.sent.get(starter.agentId)![0]).toContain(run.draft().prompt);
     expect(run.sent.get(starter.agentId)![0]).toContain("Saved plan");
@@ -246,6 +280,67 @@ describe("agent step re-entry", () => {
     expect(third).not.toContain(feedback);
     expect(third).not.toContain("Plan the change for");
     expect(await run.submit(author, secondToken)).toMatchObject({ isError: true });
+  });
+
+  it("omits the unchanged preamble on immediate managerless loopbacks in one conversation", async () => {
+    const run = await setup({ isolated: true, immediate: true });
+    await vi.waitFor(() => expect(run.getRun().steps.draft!.status).toBe("running"));
+    const author = run.draft().agentId;
+    const tokens = [];
+    for (const visit of [1, 2, 3]) {
+      // The completed turn drives the next attempt itself, like the live managerless canary.
+      await vi.waitFor(() => expect(run.sent.get(author)).toHaveLength(visit));
+      const prompt = run.sent.get(author)![visit - 1]!;
+      expect(run.draft()).toMatchObject({ n: visit, agentId: author });
+      if (visit === 1) {
+        expect(prompt).toContain("ISOLATED RUN");
+        expect(prompt).toContain("Keep the worktree read-only. Current visit: 1");
+      } else {
+        expect(prompt).not.toContain("ISOLATED RUN");
+        expect(prompt).not.toContain("Keep the worktree read-only");
+        expect(prompt).toContain(`attempt: ${visit}`);
+        expect(prompt).toContain(run.draft().reportToken!);
+        tokens.push(run.draft().reportToken);
+      }
+      await run.runtime.report(author, { outcome: visit === 3 ? "success" : "again", summary: `Visit ${visit}`, outputs: {} }, null, run.draft().reportToken);
+      await run.runtime.onTurnEnded(author, "completed");
+    }
+    expect(new Set(tokens).size).toBe(2);
+    expect(run.getRun().status).toBe("completed");
+  });
+
+  it("sends full instructions if the isolation preamble changes on the same thread", async () => {
+    const run = await setup({ isolated: true });
+    const author = (await run.start("draft")).agentId;
+    await run.finish("draft", author, "success", "Drafted", { plan: "Plan" });
+    const reviewer = (await run.start("review")).agentId;
+    await run.finish("review", reviewer, "changes", "Add tests");
+    await run.store.mutate(run.runId, (current) => { current.worktree!.linked = ["new-submodule"]; });
+
+    expect(await run.start("draft")).toMatchObject({ agentId: author, attempt: 2 });
+    expect(run.sent.get(author)![1]).toContain("ISOLATED RUN");
+    expect(run.sent.get(author)![1]).toContain("Submodules linked there: new-submodule.");
+    expect(run.sent.get(author)![1]).toContain("Plan the change for database change.");
+  });
+
+  it.each(["ready", "in flight"])("includes isolation in the full payload after a reload when the next visit is %s", async (phase) => {
+    const run = await setup({ isolated: true });
+    const author = (await run.start("draft")).agentId;
+    await run.finish("draft", author, "success", "Drafted", { plan: "Plan" });
+    const reviewer = (await run.start("review")).agentId;
+    await run.finish("review", reviewer, "changes", "Add tests");
+    if (phase === "in flight") {
+      await run.start("draft");
+      expect(run.sent.get(author)![1]).not.toContain("ISOLATED RUN");
+    }
+
+    await run.reopen();
+    if (phase === "ready") expect(await run.start("draft")).toMatchObject({ agentId: author, attempt: 2 });
+    const latest = run.sent.get(author)!.at(-1)!;
+    expect(run.draft()).toMatchObject({ n: 2, agentId: author });
+    expect(latest).toContain("ISOLATED RUN");
+    expect(latest).toContain(run.draft().prompt);
+    expect(latest).toContain(run.draft().reportToken!);
   });
 
   it("rerenders a changed binding inside a command", async () => {
