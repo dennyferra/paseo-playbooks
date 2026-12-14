@@ -1,4 +1,22 @@
+import { execFile, type ChildProcess } from "node:child_process";
 import path from "node:path";
+
+/** Stops a live script. On Windows, terminate its descendants before the shell disappears. */
+export function stopScriptProcess(child: ChildProcess, platform = process.platform): void {
+  const { pid } = child;
+  if (!pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (platform !== "win32") {
+    child.kill("SIGTERM");
+    return;
+  }
+  const taskkill = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+  execFile(taskkill, ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 5000 }, (error) => {
+    if (error && child.exitCode === null && child.signalCode === null) {
+      console.warn(`[playbooks] could not stop Windows script tree ${pid}: ${error.message}`);
+      child.kill("SIGTERM");
+    }
+  });
+}
 
 /** How to start a script file: the program and the arguments before the script's own (none). */
 export interface ScriptLaunch {
