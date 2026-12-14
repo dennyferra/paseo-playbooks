@@ -497,6 +497,20 @@ workspace: { metadata: { "${key}": child-profile } }`),
     expect(summarizeRun(ctx.store.get(child.id)!).parent).toEqual({ runId: run.id, stepId: "spawn", key: "a" });
   });
 
+  it("reports a starting child as retryable until its run can be canceled", async () => {
+    const ctx = await setup();
+    const parent = await startParent(ctx);
+    await until(() => ctx.created.length === 2);
+    const childId = stepOf(ctx, parent.id).fanout!.children[0]!.runId!;
+    expect(() => ctx.runtime.runToCancel(childId)).toThrow(/still starting.*Retry cancel_run/);
+    expect(() => ctx.runtime.runToCancel("run_unknown")).toThrow(/unknown run/);
+
+    await createChild(ctx, 1, "a");
+    const target = ctx.runtime.runToCancel(childId);
+    const canceled = await ctx.runtime.cancelRun(target.id, "stop", null);
+    expect(canceled.status).toBe("canceled");
+  });
+
   it("refuses start_step and nudge_step for a fan-out step", async () => {
     const ctx = await setup();
     const run = await startParent(ctx);

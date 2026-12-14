@@ -6003,6 +6003,18 @@ export class Runtime {
     });
   }
 
+  /** Resolves an explicit cancel target, including the interval before a fan-out child has a run record. */
+  runToCancel(runId: string): Run {
+    const run = this.store.get(runId);
+    if (run) return run;
+    if (this.store.list().some((parent) => Object.values(parent.steps).some(
+      (step) => step.status === "running" && step.fanout?.children.some((child) => child.runId === runId && child.status === "starting"),
+    ))) {
+      throw new UserError(`run "${runId}" is still starting. Retry cancel_run shortly.`);
+    }
+    throw new UserError(`unknown run "${runId}"`);
+  }
+
   /** `by` (e.g. "from the panel") tells the manager who canceled; null when the manager did it or is gone. */
   async cancelRun(runId: string, reason: string, by: string | null): Promise<Run> {
     const { effects, canceled } = await this.store.mutate(runId, (current) => ({

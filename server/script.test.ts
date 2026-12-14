@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadPlaybooks } from "./loader";
 import { Runtime } from "./runtime";
-import { AttemptSchema, summarizeRun } from "../shared/types";
+import { AttemptSchema, isActive, summarizeRun } from "../shared/types";
 import { RunStore } from "./store";
 
 const EXAMPLES = path.resolve(__dirname, "..", "examples");
@@ -27,13 +27,14 @@ function fakePaseo() {
   return { paseo: { agents: { ref }, workspaces: { ref: () => ({ refresh: async () => workspace }) } }, sent, workspace };
 }
 
-async function setup(playbook: string, scripts: Record<string, string>) {
+async function setup(playbook: string, scripts: Record<string, string>, otherPlaybooks: Record<string, string> = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "script-"));
   temps.push(dir);
   const root = path.join(dir, ".paseo/plugins/playbooks");
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await cp(path.join(EXAMPLES, ".paseo/plugins/playbooks/roles"), path.join(root, "roles"), { recursive: true });
   await writeFile(path.join(root, "wait.yaml"), playbook);
+  for (const [name, body] of Object.entries(otherPlaybooks)) await writeFile(path.join(root, name), body);
   for (const [name, body] of Object.entries(scripts)) {
     await writeFile(path.join(root, "scripts", name), body);
     await chmod(path.join(root, "scripts", name), 0o755);
@@ -82,6 +83,46 @@ echo '{"summary": "merged", "outputs": {"merged_sha": "abc123"}}'
 `;
 
 describe("script steps", () => {
+  it("settles a restarted run's after-task when its successful script leaves only a skipped successor", async () => {
+    const { loaded, store, runtime } = await setup(`
+title: Restart
+concurrency: 1
+steps:
+  - id: first
+    script: { run: success.sh }
+  - id: middle
+    needs: [first]
+    script: { run: success.sh }
+after:
+  - id: audit
+    trigger: auto
+    playbook: { name: audit }
+`, { "success.sh": "#!/bin/sh\nexit 0\n" }, { "audit.yaml": `
+title: Audit
+steps:
+  - id: check
+    script: { run: success.sh }
+  - id: extra
+    needs: [check]
+    when: { loop: ">=1" }
+    script: { run: success.sh }
+` });
+    expect(loaded.errors).toEqual([]);
+    const caller = { id: "m", workspaceId: "ws", cwd: "/" };
+    const run = await runtime.startPlaybook(caller, "wait", {}, { playbook: loaded.playbook! });
+    await until(() => store.get(run.id)!.steps["audit.extra"]!.status === "skipped");
+    expect(store.get(run.id)!.after.audit!.status).toBe("completed");
+
+    await runtime.restartRun(run.id, "middle", null, caller.id);
+    await until(() => store.get(run.id)!.steps["audit.check"]!.attempts.at(-1)?.n === 2 &&
+      store.get(run.id)!.steps["audit.extra"]!.status === "skipped");
+    const restarted = store.get(run.id)!;
+    expect(restarted.after.audit!.status).toBe("completed");
+    expect(isActive(restarted)).toBe(false);
+    const next = await runtime.startPlaybook(caller, "wait", {}, { playbook: loaded.playbook! });
+    expect(next.id).not.toBe(run.id);
+  });
+
   it("passes the settled upstream retry attempt to a dependent script", async () => {
     const playbook = `
 title: Evidence

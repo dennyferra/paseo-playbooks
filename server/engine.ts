@@ -1126,8 +1126,9 @@ function advance(run: Run, stepId: string, now: string, fx: Effects): void {
     return;
   }
   const { ready, queued } = refreshReady(run, now, fx);
-  if (isTerminal(run.status)) return;
-  // Skipped steps (`when`) may have finished the flow.
+  // A branch can finish the flow inside refreshReady. After-tasks have their own status.
+  if (task ? run.after[task]?.status !== "running" : isTerminal(run.status)) return;
+  // Skipped steps (`when`) may leave the flow with nothing more to run.
   if (flow.every((step) => isStepDone(run.steps[step.id]!.status))) {
     if (task) finishTask(run, task, "completed", "", now, fx);
     else completeRun(run, now, fx);

@@ -1128,7 +1128,7 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
       input: z.object({ runId: IdArg.optional(), reason: z.string().describe("Why, shown on the run") }),
       execute: ({ runId, reason }, { agent }) =>
         guard(async () => {
-          const target = runId ? runtime.allRuns().find((run) => run.id === runId) : defaultRunToCancel(runtime.allRuns(), agent.id, agent.workspaceId);
+          const target = runId ? runtime.runToCancel(runId) : defaultRunToCancel(runtime.allRuns(), agent.id, agent.workspaceId);
           if (!target) throw new UserError(`unknown run "${runId}"`);
           const isManager = target.managerAgentId === agent.id;
           const run = await runtime.cancelRun(target.id, reason, isManager ? null : `by agent ${agent.id}`);
