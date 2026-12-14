@@ -315,7 +315,8 @@ type LaunchIntent = {
 
 type LaunchAcknowledgment = { runId: string; workspaceId: string | null; status: "preparing" | "starting" | "manager-started" | "failed" | "recovery-required"; error?: string; managerAgentId?: string };
 type LaunchRequestKey = { key: string; fingerprint: string };
-type InPlaceLaunch = LaunchRequestKey & {
+export type ExactManagerTarget = AgentTarget & { provider: string; model: string };
+type InPlaceLaunch = Partial<LaunchRequestKey> & {
   runId: string;
   workspaceId: string;
   managerAgentId?: string;
@@ -5538,7 +5539,7 @@ export class Runtime {
    * A `provider/model` the manager passed (start_step, nudge_step, restart_run): refused unless the
    * provider lists that model (list_models), and a thinking option it does not offer.
    */
-  async checkModel(choice: ModelChoice): Promise<ModelChoice> {
+  async checkModel(choice: ModelChoice, requireThinkingMetadata = false): Promise<ModelChoice> {
     const [provider, model] = splitTarget(choice.target.trim());
     if (!provider || !model) throw new UserError(`model "${choice.target}": expected provider/model, such as claude/claude-opus-5-5 (see list_providers and list_models)`);
     let listed: Array<{ id: string; aliases?: string[]; thinkingOptions?: Array<{ id: string }> }> = [];
@@ -5553,10 +5554,27 @@ export class Runtime {
     if (listed.length === 0) throw new UserError(`model "${choice.target}": provider "${provider}" lists no models${problem ? ` (${problem})` : ""}; see list_providers`);
     const found = listed.find((entry) => entry.id === model || entry.aliases?.includes(model));
     if (!found) throw new UserError(`model "${choice.target}": "${provider}" has no model "${model}". It has: ${listed.map((entry) => entry.id).join(", ")}`);
-    if (choice.thinking && found.thinkingOptions && !found.thinkingOptions.some((option) => option.id === choice.thinking)) {
-      throw new UserError(`thinking "${choice.thinking}": ${provider}/${found.id} offers ${found.thinkingOptions.map((option) => option.id).join(", ")}`);
+    if (choice.thinking && (requireThinkingMetadata || found.thinkingOptions) && !found.thinkingOptions?.some((option) => option.id === choice.thinking)) {
+      throw new UserError(`thinking "${choice.thinking}": ${provider}/${found.id} offers ${found.thinkingOptions?.map((option) => option.id).join(", ") || "no listed thinking options"}`);
     }
     return { target: `${provider}/${found.id}`, ...(choice.thinking ? { thinking: choice.thinking } : {}) };
+  }
+
+  private async checkProviderMode(provider: string, mode: string): Promise<void> {
+    const listed = await this.api().providers.listModes(provider as never).catch((error: unknown) => ({ modes: undefined, error: errorText(error) }));
+    if (!listed.modes?.some((candidate) => candidate.id === mode)) {
+      throw new UserError(`mode "${mode}" is not listed for provider "${provider}"${listed.error ? `: ${listed.error}` : ""}`);
+    }
+  }
+
+  private async exactManagerConfig(target: ExactManagerTarget): Promise<AgentConfig> {
+    const model = await this.checkModel({ target: `${target.provider}/${target.model}`, ...(target.thinking ? { thinking: target.thinking } : {}) }, true);
+    if (target.mode) await this.checkProviderMode(target.provider, target.mode);
+    return withCodexQuestionGuidance(preapprove({
+      provider: model.target,
+      ...(target.mode ? { modeId: target.mode } : {}),
+      ...(model.thinking ? { thinkingOptionId: model.thinking } : {}),
+    }, target.provider, MANAGER_TOOL_NAMES));
   }
 
   private async stepAgentConfig(run: Run, step: Pick<Step, "id" | "agent">, tools = STEP_TOOL_NAMES, override?: ModelChoice, notes?: string[]) {
@@ -7703,6 +7721,7 @@ export class Runtime {
     allowDuplicate: boolean;
     notifyOnCompletion?: boolean | undefined;
     requestKey?: LaunchRequestKey | undefined;
+    managerTarget?: ExactManagerTarget | undefined;
   }) {
     if (!caller.workspaceId) throw new UserError("An attached manager needs the caller's workspace.");
     if (await this.isProjectPlaybooksManager(caller.id)) throw new UserError("A Project Playbooks Manager launches runs outside its hidden workspace.");
@@ -7736,6 +7755,7 @@ export class Runtime {
         quotaExempt: input.quotaExempt,
         subscribeToCompletion,
         requestKey: input.requestKey,
+        managerTarget: input.managerTarget,
       });
       return { ...result, ...(subscriptionId ? { subscriptionId } : {}) };
     } catch (error) {
@@ -7785,6 +7805,7 @@ export class Runtime {
     subscribeToCompletion?: ((runId: string) => Promise<void | string>) | undefined;
     sameWorkspace?: boolean | undefined;
     requestKey?: LaunchRequestKey | undefined;
+    managerTarget?: ExactManagerTarget | undefined;
     /** false: the new manager creates the run and leaves its ready steps unstarted (default true). */
     autoStart?: boolean | undefined;
     /** Title of the new workspace (only when one is created); empty: the default title. */
@@ -7828,13 +7849,17 @@ export class Runtime {
     if (prior && prior.workspaceId !== workspace.id) throw new UserError("This request_id belongs to another workspace.");
     if (!input.force && !prior) {
       const duplicate = this.duplicateOf(workspace.projectId, playbook.id, resolved.inputs);
-      if (duplicate) return duplicate;
+      if (duplicate) {
+        if (input.managerTarget) throw new UserError(`Run "${duplicate.runId}" already has these inputs. Use its original request_id to recover it, or allow_duplicate to launch with an exact manager target.`);
+        return duplicate;
+      }
     }
     this.checkConcurrency(playbook, workspace.projectId);
     if ((input.agentId || input.sameWorkspace) && this.recoveringLaunches.has(workspace.id)) throw new UserError("a launch recovery is in progress in this workspace");
     if (input.agentId && playbook.managerMode === "none") throw new UserError(`"${playbook.id}" has no Playbook Manager (manager.mode: none): no agent manages it; start it without choosing one`);
-    if (input.sameWorkspace && input.requestKey) {
-      return this.startInPlaceRequest(input.requestKey, prior, workspace, playbook, resolved.inputs, input);
+    if (input.sameWorkspace && (input.requestKey || input.managerTarget)) {
+      const exactConfig = input.managerTarget ? await this.exactManagerConfig(input.managerTarget) : undefined;
+      return this.startInPlaceRequest(input.requestKey, prior, workspace, playbook, resolved.inputs, input, exactConfig);
     }
     if (input.agentId) return this.startWithAgent(workspace.id, input.agentId, playbook, resolved.inputs, input);
     if (input.sameWorkspace && playbook.managerMode === "none") {
@@ -7934,25 +7959,27 @@ export class Runtime {
   }
 
   private async startInPlaceRequest(
-    request: LaunchRequestKey,
+    request: LaunchRequestKey | undefined,
     previous: InPlaceLaunch | undefined,
     workspace: { id: string; workspaceDirectory?: string | null; projectRootPath: string },
     playbook: Playbook,
     inputs: Record<string, VarValue>,
     options: Parameters<Runtime["startFromPanel"]>[0],
+    exactConfig?: AgentConfig,
   ) {
     const launch = previous ?? { ...request, runId: `run_${shortId()}`, workspaceId: workspace.id };
-    const file = this.inPlaceLaunchFile(request.key);
+    const file = request && this.inPlaceLaunchFile(request.key);
     const cwd = workspace.workspaceDirectory ?? workspace.projectRootPath;
     this.checkWorkspaceFree(workspace.id, playbook.isolation.mode === "worktree");
-    if (this.workspaceStarts.has(workspace.id)) throw new UserError("another launch is in progress in this workspace");
+    if (this.workspaceStarts.has(workspace.id) || this.recoveringLaunches.has(workspace.id)) throw new UserError("another launch is in progress in this workspace");
     this.recoveringLaunches.set(workspace.id, launch.runId);
     const save = async () => {
+      if (!file) return;
       await writeFile(`${file}.tmp`, JSON.stringify(launch), { mode: 0o600, flush: true });
       await rename(`${file}.tmp`, file);
     };
     try {
-      if (!previous) {
+      if (!previous && file) {
         await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
         await save();
       }
@@ -7974,18 +8001,34 @@ export class Runtime {
           if (!launch.managerRequest) {
             launch.managerRequest = {
               ...(options.managerParentId ? { parent: options.managerParentId } : {}),
-              config: this.managerConfig(playbook, await this.managerSkips(playbook)),
+              config: exactConfig ?? this.managerConfig(playbook, await this.managerSkips(playbook)),
               title: `Playbook Manager · ${playbook.title}`,
             };
             await save();
           }
           launch.managerAgentId = (await this.api().workspaces.ref(workspace.id).agents.create({
             ...launch.managerRequest,
-            idempotencyKey: `playbooks:in-place:${request.key}`,
+            ...(request ? { idempotencyKey: `playbooks:in-place:${request.key}` } : {}),
             labels: { [MANAGER_LABEL]: "true" },
           })).id;
         }
         await save();
+      }
+      if (exactConfig) {
+        const handle = this.api().agents.ref(launch.managerAgentId);
+        const snapshot = (await handle.refresh())?.agent;
+        if (!snapshot || snapshot.archivedAt || snapshot.workspaceId !== workspace.id) {
+          throw new UserError("Could not verify the selected manager in the caller's workspace before kickoff.");
+        }
+        const mismatches = [
+          `${snapshot.provider}/${snapshot.model}` !== exactConfig.provider ? "provider/model" : null,
+          exactConfig.modeId !== undefined && snapshot.currentModeId !== exactConfig.modeId ? "mode" : null,
+          exactConfig.thinkingOptionId !== undefined && snapshot.thinkingOptionId !== exactConfig.thinkingOptionId ? "thinking" : null,
+        ].filter(Boolean);
+        if (mismatches.length > 0) {
+          if (!options.agentId) await handle.archive().catch(() => undefined);
+          throw new UserError(`Manager "${launch.managerAgentId}" did not match the requested ${mismatches.join(", ")}. Kickoff was withheld.`);
+        }
       }
       if (!launch.subscriptionId && options.subscribeToCompletion) {
         const subscriptionId = await options.subscribeToCompletion(launch.runId);

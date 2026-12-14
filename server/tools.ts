@@ -488,6 +488,12 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           .describe("An existing workspace of this project to use as an explicit base (or to host an isolated run). A Project Playbooks Manager should omit this for a normal launch: the plugin verifies the project's origin default branch and creates one run workspace."),
         managerAgentId: z.string().min(1).optional().describe("Use the caller or one of its direct subagents as manager in the caller's workspace. Pass the agent ID."),
         attachToCaller: z.boolean().optional().describe("Create a Playbook Manager as a direct subagent of the caller in the caller's workspace."),
+        managerTarget: z.strictObject({
+          provider: z.string().trim().min(1),
+          model: z.string().trim().min(1),
+          thinking: z.string().trim().min(1).optional(),
+          mode: z.string().trim().min(1).optional(),
+        }).optional().describe("With attachToCaller or managerAgentId, require this exact provider and model and any supplied thinking and mode. The manager must match before kickoff."),
         notifyOnCompletion: z.boolean().optional().describe("With an attached manager, subscribe the caller to this new run's completion, failure and cancellation before kickoff. The returned subscriptionId can be removed with unsubscribe_events."),
         workspaceName: z
           .string()
@@ -536,7 +542,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           .default(true)
           .describe("Start the run's ready agent steps right away, as start_step would with no brief (default true). false: leave them ready; with workspaceId or a ProjectPlaybooksManager, the new manager then waits to be told to start them"),
       }),
-      execute: ({ playbook, inputs, name, newWorkspace: requested, workspaceId, autoStart, workspaceName, forJob, replaces, replaceReason, priority, quota, managerAgentId, attachToCaller, notifyOnCompletion, allow_duplicate: allowDuplicate, request_id: requestId, waitForPreflightMs }, { agent }) =>
+      execute: ({ playbook, inputs, name, newWorkspace: requested, workspaceId, autoStart, workspaceName, forJob, replaces, replaceReason, priority, quota, managerAgentId, attachToCaller, managerTarget, notifyOnCompletion, allow_duplicate: allowDuplicate, request_id: requestId, waitForPreflightMs }, { agent }) =>
         guard(async () => {
           const quotaExempt = quota?.exempt === true;
           const requestKeyFor = (fingerprint: string) => requestId ? {
@@ -548,7 +554,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
             if (workspaceId || requested === true || workspaceName || forJob || replaces || name) {
               throw new UserError("Attached managers start in the caller's workspace. Omit workspaceId, newWorkspace: true, workspaceName, forJob, replaces and name.");
             }
-            const attached = { playbook, inputs, managerAgentId, autoStart, priority, quotaExempt, notifyOnCompletion, allowDuplicate: allowDuplicate === true };
+            const attached = { playbook, inputs, managerAgentId, managerTarget, autoStart, priority, quotaExempt, notifyOnCompletion, allowDuplicate: allowDuplicate === true };
             const fingerprint = canonicalJson({ attachToCaller: attachToCaller === true, ...attached });
             const requestKey = requestKeyFor(fingerprint);
             if (requestKey) {
@@ -570,6 +576,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
               ? ok(once.result.text ?? "", { ...(once.result.structuredContent as Record<string, unknown> | undefined), reused: true, reason: "request_id" })
               : once.result;
           }
+          if (managerTarget) throw new UserError("managerTarget requires attachToCaller or managerAgentId.");
           if (notifyOnCompletion) throw new UserError("notifyOnCompletion requires an attached manager.");
           const fingerprint = canonicalJson({ playbook, inputs, workspaceId: workspaceId ?? null, newWorkspace: requested ?? null, workspaceName: workspaceName ?? null, name: name ?? null, autoStart, priority, quotaExempt, forJob, replaces, replaceReason, allowDuplicate: allowDuplicate === true });
           const requestKey = requestKeyFor(fingerprint);

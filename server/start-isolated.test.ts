@@ -19,7 +19,7 @@ afterEach(async () => {
 
 const STEPS = "steps:\n  - id: a\n    role: { name: implementer, agent: { provider: claude, model: claude-haiku-5-5 } }\n";
 
-async function setup(opts: { createGate?: Promise<void>; createFails?: { value: boolean }; managerWaiting?: boolean; loseManagerReply?: boolean } = {}) {
+async function setup(opts: { createGate?: Promise<void>; createFails?: { value: boolean }; managerWaiting?: boolean; loseManagerReply?: boolean; managerModeMismatch?: boolean } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "start-iso-"));
   temps.push(dir);
   const root = path.join(dir, ".paseo/plugins/playbooks");
@@ -31,6 +31,7 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
   await store.init();
   const managers: Array<{ workspaceId: string; title: string; parent?: string | undefined }> = [];
   const managerIds = new Map<string, string>();
+  const managerConfigs = new Map<string, { provider: string; modeId?: string; thinkingOptionId?: string }>();
   const startTool = (runtime: Runtime) => managerTools(runtime).find((tool) => tool.name === "start_playbook")!;
   let loseManagerReply = opts.loseManagerReply;
   const newWorkspaces: string[] = [];
@@ -53,11 +54,12 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
       }),
     },
     agents: {
-      create: async (input: { title: string; parent?: string; idempotencyKey?: string }) => {
+      create: async (input: { title: string; parent?: string; idempotencyKey?: string; config: { provider: string; modeId?: string; thinkingOptionId?: string } }) => {
         let managerId = input.idempotencyKey ? managerIds.get(input.idempotencyKey) : undefined;
         if (!managerId) {
           managers.push({ workspaceId: id, title: input.title, parent: input.parent });
           managerId = `mgr-${managers.length}`;
+          managerConfigs.set(managerId, input.config);
           if (input.idempotencyKey) managerIds.set(input.idempotencyKey, managerId);
         }
         if (loseManagerReply) {
@@ -71,7 +73,11 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
   const paseo = {
     agents: {
       list: async () => ({ entries: [] }),
-      ref: (agentId: string) => ({ refresh: async () => ({ agent: { id: agentId, workspaceId: "ws-user", cwd: dir, parentAgentId: agentId === "child" ? "agent" : null, status: "idle", provider: "claude", model: null, archivedAt: null, pendingPermissions: opts.managerWaiting && agentId.startsWith("mgr-") ? [{ id: "request" }] : [] } }), send, reload: async () => undefined, archive: async () => undefined }),
+      ref: (agentId: string) => ({ refresh: async () => {
+        const config = managerConfigs.get(agentId);
+        const [provider, model] = config?.provider.split("/") ?? ["claude", null];
+        return { agent: { id: agentId, workspaceId: "ws-user", cwd: dir, parentAgentId: agentId === "child" ? "agent" : null, status: "idle", provider, model, currentModeId: opts.managerModeMismatch ? "default" : config?.modeId, thinkingOptionId: config?.thinkingOptionId, archivedAt: null, pendingPermissions: opts.managerWaiting && agentId.startsWith("mgr-") ? [{ id: "request" }] : [] } };
+      }, send, reload: async () => undefined, archive: async () => undefined }),
     },
     workspaces: {
       ref: (id: string) => ({ ...workspaceFor(id), refresh: async () => workspaceFor(id) }),
@@ -83,7 +89,10 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
         return workspaceFor(id);
       },
     },
-    providers: { listModels: async (provider: string) => ({ provider, models: [{ id: "claude-haiku-5-5" }] }) },
+    providers: {
+      listModels: async (provider: string) => ({ provider, models: [{ id: "claude-haiku-5-5", thinkingOptions: [{ id: "high" }] }] }),
+      listModes: async (provider: string) => ({ provider, modes: [{ id: "requested" }] }),
+    },
   };
   const runtime = new Runtime(store, { autoStartAgents: false, debounceMs: 0 });
   runtimes.push(runtime);
@@ -98,6 +107,32 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
 }
 
 describe("start_playbook and isolation: worktree", () => {
+  const exactTarget = { provider: "claude", model: "claude-haiku-5-5", mode: "requested", thinking: "high" };
+
+  it("verifies the chosen child manager before sending kickoff", async () => {
+    const { call, send, store } = await setup();
+    const result = await call("agent", "ws-user", { playbook: "plain", attachToCaller: true, managerTarget: exactTarget });
+    expect(result.structuredContent).toMatchObject({ managerAgentId: "mgr-1", runId: expect.any(String) });
+    expect(store.get(result.structuredContent!.runId!)?.managerAgentId).toBe("mgr-1");
+    expect(send).toHaveBeenCalledWith(expect.stringContaining("You are now the Playbook Manager"), expect.anything());
+  });
+
+  it.each([{ mode: "missing" }, { model: "missing" }, { thinking: "missing" }])("refuses an unavailable exact manager target %j before creating a manager", async (override) => {
+    const { call, managers, send } = await setup();
+    const result = await call("agent", "ws-user", { playbook: "plain", attachToCaller: true, managerTarget: { ...exactTarget, ...override } });
+    expect(result).toMatchObject({ isError: true, text: expect.stringMatching(/missing/) });
+    expect(managers).toHaveLength(0);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("withholds kickoff if the daemon reports a different manager mode", async () => {
+    const { call, managers, send, store } = await setup({ managerModeMismatch: true });
+    const result = await call("agent", "ws-user", { playbook: "plain", attachToCaller: true, managerTarget: exactTarget });
+    expect(result).toMatchObject({ isError: true, text: expect.stringMatching(/requested mode.*Kickoff was withheld/) });
+    expect(managers).toHaveLength(1);
+    expect(store.list()).toHaveLength(0);
+    expect(send).not.toHaveBeenCalled();
+  });
   it.each([undefined, true])("recovers an in-place request after reload (lost manager reply: %s)", async (loseManagerReply) => {
     const { call, dir, managers, paseo, runtime, store } = await setup(loseManagerReply ? { loseManagerReply } : {});
     await git(dir, ["init", "-b", "main"]);
