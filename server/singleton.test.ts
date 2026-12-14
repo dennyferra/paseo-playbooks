@@ -315,7 +315,7 @@ describe("standalone launch recovery", () => {
     return setup({ "recover.yaml": body });
   }
 
-  it.each(["ready", "empty probe", "closed terminal", "unavailable", "deadline"] as const)(
+  it.each(["ready", "empty probe", "closed terminal", "repository pending", "repository deadline", "unavailable", "deadline"] as const)(
     "waits for the workspace before creating a dialog manager (%s)", async (outcome) => {
       const { runtime, paseo } = await recoveryFixture();
       const launch = { workspaceId: "ws1", playbook: input.playbook, inputs: input.inputs, force: false };
@@ -329,6 +329,11 @@ describe("standalone launch recovery", () => {
       const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + elapsed);
       const createProbe = vi.fn(async ({ args }: { args: string[] }) => {
         const first = createProbe.mock.calls.length === 1;
+        if (outcome === "repository deadline" || (first && outcome === "repository pending")) {
+          await wait;
+          if (outcome === "repository deadline") elapsed = 600_001;
+          throw new Error("Plugin kubernetes-sandbox terminal.create.before failed: Kubernetes Sandbox is still checking the workspace repository. Retry the original launch shortly.");
+        }
         return {
           capture: async () => {
             await wait;
@@ -355,12 +360,15 @@ describe("standalone launch recovery", () => {
         expect(dispatch).not.toHaveBeenCalled();
         await expect(runtime.startFromDialog(launch)).resolves.toMatchObject({ status: "duplicate" });
         release();
-        const ready = outcome !== "unavailable" && outcome !== "deadline";
-        const finalState = ready ? null : outcome === "deadline" ? "preflight-timeout" : "preflight-failed";
+        const timedOut = outcome === "deadline" || outcome === "repository deadline";
+        const ready = outcome !== "unavailable" && !timedOut;
+        const finalState = ready ? null : timedOut ? "preflight-timeout" : "preflight-failed";
         await vi.waitFor(() => expect(setMetadata).toHaveBeenCalledWith({ "playbooks.manager-startup": finalState }), { timeout: 3000 });
         expect(createWorkspace).toHaveBeenCalledOnce();
-        expect(createProbe).toHaveBeenCalledTimes(outcome === "closed terminal" || outcome === "empty probe" ? 2 : 1);
-        expect(kill).toHaveBeenCalledTimes(createProbe.mock.calls.length);
+        const retried = outcome === "closed terminal" || outcome === "empty probe" || outcome === "repository pending";
+        expect(createProbe).toHaveBeenCalledTimes(retried ? 2 : 1);
+        const refusedProbes = outcome === "repository pending" || outcome === "repository deadline" ? 1 : 0;
+        expect(kill).toHaveBeenCalledTimes(createProbe.mock.calls.length - refusedProbes);
         expect(dispatch).toHaveBeenCalledTimes(ready ? 1 : 0);
       } finally {
         release();

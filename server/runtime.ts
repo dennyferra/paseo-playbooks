@@ -9063,6 +9063,7 @@ export class Runtime {
         const message = errorText(error);
         const sandboxHook = "Plugin kubernetes-sandbox terminal.create.before failed: ";
         if (message.includes(SANDBOX_TERMINAL_PROVISIONING)
+          || message.includes(sandboxHook + "Kubernetes Sandbox is still checking the workspace repository. Retry the original launch shortly.")
           || message.includes(sandboxHook + "Kubernetes Sandbox could not start the sandbox: Could not reach the Gateway (timeout).")
           || message.includes(sandboxHook + "Plugin RPC timed out: kubernetes-sandbox.hook")) return null;
         throw error;
