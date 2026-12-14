@@ -612,6 +612,25 @@ function failureText(entries: ReadonlyArray<{ item?: Record<string, unknown> }>)
   return lastAssistantText(entries as never) ?? "";
 }
 
+function isProviderSafetyDiagnostic(message: string): boolean {
+  return /^(?:\[System Error\]\s*)?This content was flagged for possible cybersecurity risk\./i.test(message.trim());
+}
+
+/** Recognize the latest turn’s system error or the provider’s prefixed timeline notice. */
+function hasProviderSafetyStop(entries: ReadonlyArray<{ item?: Record<string, unknown> }>): boolean {
+  for (const { item } of [...entries].reverse()) {
+    if (item?.type === "user_message") break;
+    if (item?.type === "assistant_message") {
+      const text = typeof item.text === "string" ? item.text.trim() : "";
+      if (text.startsWith("[System Error] ") && isProviderSafetyDiagnostic(text)) return true;
+      continue;
+    }
+    if (item?.type !== "error" && item?.type !== "system_error") continue;
+    if (isProviderSafetyDiagnostic(failureText([{ item }]))) return true;
+  }
+  return false;
+}
+
 /** The manager's line for a step agent's report. */
 function reportedLine(stepId: string, n: number, report: { outcome: string; summary: string; outputs: Record<string, unknown> }): string {
   return `step "${stepId}" attempt ${n} reported ${report.outcome}: ${report.summary}${Object.keys(report.outputs).length ? ` Outputs: ${JSON.stringify(report.outputs)}.` : ""}`;
@@ -846,7 +865,11 @@ export class Runtime {
       deliver: async (subscription: Subscription, _events: BusEvent[], text: string) => {
         const id = subscription.sink.target;
         const managerRun = this.store.list().find((run) => run.managerAgentId === id || run.managerRecoveries.some((entry) => entry.from === id));
-        const suppressed = () => managerRun && (this.store.get(managerRun.id)?.managerAgentId !== id || this.store.get(managerRun.id)?.managerQuotaBlockedId === id);
+        const suppressed = () => {
+          const owner = managerRun && this.store.get(managerRun.id);
+          return (owner && (owner.managerAgentId !== id || owner.managerQuotaBlockedId === id))
+            || this.store.list().some((run) => isPaused(run) && run.providerSafetyStop?.agentId === id);
+        };
         if (suppressed()) return "held";
         const steer = subscription.delivery === "steer";
         if (!steer && this.busyManagers.has(id)) return "held";
@@ -2006,7 +2029,7 @@ export class Runtime {
     if (!woke && !gate) return;
     if (this.busyManagers.has(agentId) || this.retiredManagers.has(agentId)) return;
     const runs = this.runsOfManager(agentId).filter((run) => isActive(run));
-    if (runs.length === 0 || runs.some((run) => run.inbox.length > 0)) return;
+    if (runs.length === 0 || runs.some((run) => isPaused(run) || run.inbox.length > 0)) return;
     this.wokenManagers.delete(agentId);
     this.gateManagers.delete(agentId);
     const policy = runs[0]!.playbook.managerCompact;
@@ -2020,7 +2043,7 @@ export class Runtime {
       }
       await this.managerOperation(runs[0]!.id, async () => {
         const live = this.store.get(runs[0]!.id)!;
-        if (live.managerAgentId !== agentId || live.managerQuotaBlockedId === agentId) return;
+        if (live.managerAgentId !== agentId || live.managerQuotaBlockedId === agentId || isPaused(live)) return;
         this.busyManagers.add(agentId);
         await this.api().agents.ref(agentId).send("/compact");
       });
@@ -6425,7 +6448,15 @@ export class Runtime {
 
   /** Lifts the pause and wakes the manager with everything that queued up meanwhile. */
   async resumeRun(runId: string): Promise<Run> {
-    const changed = await this.store.mutate(runId, (current) => engine.resumeRun(current, nowIso()));
+    const changed = await this.store.mutate(runId, (current) => {
+      const safetyStop = current.providerSafetyStop;
+      const resumed = engine.resumeRun(current, nowIso());
+      if (resumed && safetyStop && !isManagerless(current)) {
+        const agent = safetyStop.stepId ? `step "${safetyStop.stepId}"` : "the previous manager turn";
+        current.inbox.unshift(`[playbooks] ${runId} · The provider interrupted ${agent} for safety review. Inspect the saved run state and outstanding findings before proceeding. Preserve the existing review and QA gates.`);
+      }
+      return resumed;
+    });
     // Slots freed while paused went to other runs; this run may take one now.
     await this.admitQueued();
     // Script steps that finished during the pause complete now; their wake-ups join the others.
@@ -7142,7 +7173,7 @@ export class Runtime {
     return true;
   }
 
-  async onStepTurnEnded(runId: string, agentId: string, turnEnd: "completed" | "failed" | "canceled" | "lost" | "timeout", canWait = true): Promise<void> {
+  async onStepTurnEnded(runId: string, agentId: string, turnEnd: "completed" | "failed" | "canceled" | "lost" | "timeout", canWait = true, safetyDiagnostic = false): Promise<void> {
     const run = this.store.get(runId);
     if (!run) return;
     const found = engine.findAttemptByAgent(run, agentId);
@@ -7156,8 +7187,12 @@ export class Runtime {
     }
     let lastMessage: string | null = null;
     let outOfTokens = false;
-    if (!found.attempt.report) {
-      const page = await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 30 }).catch(() => null);
+    const providerTurn = turnEnd === "completed" || turnEnd === "failed" || turnEnd === "canceled";
+    const page = !safetyDiagnostic && (providerTurn || !found.attempt.report)
+      ? (await this.api().agents.ref(agentId).timeline?.refetch({ direction: "tail", limit: 30 }).catch(() => null)) ?? null
+      : null;
+    const safetyStop = safetyDiagnostic || (providerTurn && page !== null && hasProviderSafetyStop(page.entries as never));
+    if (!found.attempt.report && !safetyStop) {
       lastMessage = page ? lastAssistantText(page.entries as never) : null;
       // A failed turn whose error says so, or a turn that ended on the provider's own notice ("You've hit your weekly limit").
       const reason = turnEnd === "failed" && page ? failureText(page.entries as never) : turnEnd === "completed" ? lastMessage : null;
@@ -7171,10 +7206,11 @@ export class Runtime {
     const ended = await this.store.mutate(runId, (current) => {
       if (engine.currentAttempt(current, found.stepId)?.n !== found.attempt.n) return null;
       const result = engine.endTurn(current, agentId, { turnEnd, lastMessage, now: nowIso() });
+      if (result && safetyStop && isActive(current)) engine.pauseRun(current, nowIso(), { agentId, stepId: result.stepId });
       if (result && violation) engine.markReadonlyViolation(current, result.stepId, violation.detail, nowIso(), violation.kind);
       return result;
     });
-    if (!ended) return;
+    if (!ended || safetyStop) return;
     // No manager: the plugin applies the report (or the failure) itself, in its tick.
     if (isManagerless(run)) {
       await this.tick();
@@ -7399,7 +7435,8 @@ export class Runtime {
   }
 
   /** Lifecycle hook: any agent's turn ended. */
-  async onTurnEnded(agentId: string, outcome: "completed" | "failed" | "canceled", parentAgentId: string | null = null): Promise<void> {
+  async onTurnEnded(agentId: string, outcome: "completed" | "failed" | "canceled", parentAgentId: string | null = null, providerError = ""): Promise<void> {
+    const safetyDiagnostic = isProviderSafetyDiagnostic(providerError);
     const initialStep = this.stepRunOf(agentId);
     const initialAttempt = initialStep?.run.steps[initialStep.stepId]?.attempts.at(-1)?.n;
     // First, while the agent is idle: what follows may send it a new turn.
@@ -7412,7 +7449,22 @@ export class Runtime {
     const step = this.stepRunOf(agentId);
     if (step && (!engine.stepDef(step.run, step.stepId).reuseAgentOnReentry
       || (initialStep?.run.id === step.run.id && initialStep.stepId === step.stepId && initialAttempt === step.run.steps[step.stepId]!.attempts.at(-1)?.n))) {
-      await this.onStepTurnEnded(step.run.id, agentId, outcome);
+      await this.onStepTurnEnded(step.run.id, agentId, outcome, true, safetyDiagnostic);
+    }
+    const managedRuns = this.runsOfManager(agentId).filter((run) => isActive(run) && !run.archivedAt);
+    if (managedRuns.length > 0) {
+      const page = safetyDiagnostic ? null : (await this.api().agents.ref(agentId).timeline?.refetch({ direction: "tail", limit: 30 }).catch(() => null)) ?? null;
+      if (safetyDiagnostic || (page && hasProviderSafetyStop(page.entries as never))) {
+        for (const managed of managedRuns) {
+          await this.store.mutate(managed.id, (run) => {
+            if (isActive(run) && !run.archivedAt && run.managerAgentId === agentId) {
+              engine.pauseRun(run, nowIso(), { agentId, stepId: null });
+            }
+          });
+        }
+        this.busyManagers.delete(agentId);
+        return;
+      }
     }
     const handoff = this.pendingHandoffs.get(agentId);
     if (handoff) {

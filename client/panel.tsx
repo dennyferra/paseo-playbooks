@@ -618,6 +618,11 @@ function RunChip(props: { theme: Theme; run: Run; label?: string | undefined; se
                   <Text selectable style={{ flex: 1, color: theme.colors.foreground, fontSize: 12 }}>{value}</Text>
                 </View>
               ))}
+              {paused && run.providerSafetyStop ? (
+                <Text selectable style={{ color: semanticColor(theme, "paused"), fontSize: 12 }}>
+                  {t("detail.safetyStop.text", { agent: run.providerSafetyStop.stepId ?? t("detail.safetyStop.manager") })}
+                </Text>
+              ) : null}
               {run.rateHold ? (
                 <View style={{ gap: 4 }}>
                   <Text selectable style={{ color: semanticColor(theme, "paused"), fontSize: 12 }}>

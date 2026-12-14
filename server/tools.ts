@@ -112,6 +112,7 @@ function managerView(run: Run) {
   return {
     managerAgentId: run.managerAgentId,
     managerRecovery: run.managerRecoveries.at(-1) ?? null,
+    ...(isPaused(run) && run.providerSafetyStop ? { providerSafetyStop: run.providerSafetyStop } : {}),
     managerQuotaBlocked: run.managerQuotaBlockedId === run.managerAgentId,
     managerTakeoverPending: run.managerRecoveryPrompt !== null,
   };

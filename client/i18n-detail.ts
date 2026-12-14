@@ -52,6 +52,7 @@ export const detailEn = {
     note: "Note: {{note}}",
     openManager: "Open the Playbook Manager",
   },
+  safetyStop: { text: "The provider stopped {{agent}} for safety review. Inspect the agent timeline and outstanding findings before resuming.", manager: "the playbook manager" },
   hold: {
     text: "On hold ({{kind}}): {{reason}}",
     retry: ". The plugin looks again at {{when}}",
@@ -326,6 +327,7 @@ export const detailFr = {
     note: "Note : {{note}}",
     openManager: "Ouvrir le Playbook Manager",
   },
+  safetyStop: { text: "Le fournisseur a interrompu {{agent}} pour un contrôle de sécurité. Consultez le journal de l’agent et les problèmes en suspens avant de reprendre.", manager: "le gestionnaire du playbook" },
   hold: {
     text: "Mise en attente ({{kind}}) : {{reason}}",
     retry: ". Le plugin réessaie à {{when}}",
@@ -599,6 +601,7 @@ export const detailZh = {
     note: "备注：{{note}}",
     openManager: "打开 Playbook Manager",
   },
+  safetyStop: { text: "提供商已暂停{{agent}}以进行安全审查。恢复前，请检查代理时间线以及尚待处理的问题。", manager: "工作流管理器" },
   hold: {
     text: "已暂缓（{{kind}}）：{{reason}}",
     retry: "。插件将于 {{when}} 再次检查",

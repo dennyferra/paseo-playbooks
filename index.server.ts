@@ -149,7 +149,7 @@ export default function contribute(server: PluginServerContext) {
   server.on("agent.turn_ended", ({ agent, outcome }, context) =>
     quietly("turn_ended", async () => {
       await enter(context.paseo);
-      await runtime.onTurnEnded(agent.id, outcome.kind, agent.parentAgentId ?? null);
+      await runtime.onTurnEnded(agent.id, outcome.kind, agent.parentAgentId ?? null, outcome.kind === "failed" ? outcome.error.message : undefined);
     }),
   );
   server.on("agent.permission_requested", ({ agent, request }, context) =>

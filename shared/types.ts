@@ -1343,8 +1343,10 @@ export const RunSchema = z.object({
   archivedAt: z.string().nullable().default(null),
   /** Set when a human first opens the finished run from the Playbooks screen: done runs turn from green to grey. */
   seenAt: z.string().nullable().default(null),
-  /** Set while a human has paused the run: no step starts and the manager is not woken until resume. */
+  /** Set while the run is paused: no step starts and the manager is not woken until resume. */
   pausedAt: z.string().nullable().default(null),
+  /** The agent whose provider stopped work, retained while an operator reviews the pause. */
+  providerSafetyStop: z.object({ agentId: z.string(), stepId: z.string().nullable() }).nullable().default(null),
   /** Set while rate limiting holds the run's new steps (limits or quota pacing); null otherwise. */
   rateHold: RateHoldSchema.nullable().default(null),
   /** Ms the run spent in dependency waits that are over (see `runDependencyWait`); its duration leaves them out. Kept by the store (shared/wait.ts). */
