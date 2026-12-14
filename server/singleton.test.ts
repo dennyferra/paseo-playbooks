@@ -10,6 +10,7 @@ import * as engine from "./engine";
 import { verifyLog } from "./event-core";
 import { checkTypes, matchesFilter } from "./bus";
 import { JOB_TYPES } from "./job-events";
+import { managerTools, runTools } from "./tools";
 
 const EXAMPLES = path.resolve(__dirname, "..", "examples");
 const temps: string[] = [];
@@ -1067,7 +1068,8 @@ steps:
     handoff: { name: train }
     inputs: { pr_url: ~ }
 `;
-  const FILES = { "rel.yaml": SUB, "train.yaml": TRAIN, "hand.yaml": HAND };
+  const REWORK = "title: Rework\ninputs:\n  pr_url: { type: string, required: true }\nsteps:\n  - id: work\n    gate: { question: Ready? }\n";
+  const FILES = { "rel.yaml": SUB, "train.yaml": TRAIN, "hand.yaml": HAND, "rework.yaml": REWORK };
 
   async function ejected(setupResult: Awaited<ReturnType<typeof setup>>) {
     const { store, runtime } = setupResult;
@@ -1103,18 +1105,144 @@ steps:
     // Nothing to record for a job that is not detached-and-ended; an unknown job is refused.
     await expect(s.runtime.recordFollowUp("job_nope", { runId: null, note: "x", by: null })).rejects.toThrow(/no pipeline has a job/);
     await expect(s.runtime.recordFollowUp(jobId, { runId: null, note: " ", by: null })).rejects.toThrow(/give a note/);
-    s.runtime.checkFollowUp(jobId);
-    const recorded = await s.runtime.recordFollowUp(jobId, { runId: "run_rework", note: null, by: batch.managerAgentId }, batch.id);
-    expect(recorded.job.followUps).toMatchObject([{ runId: "run_rework", by: batch.managerAgentId }]);
+    await expect(s.runtime.recordFollowUp(jobId, { runId: "run_missing", note: null, by: batch.managerAgentId }, batch.id)).rejects.toThrow(/no saved start/);
+    const rework = await s.runtime.startPlaybook({ id: "rework", workspaceId: "ws2", cwd: s.dir }, "rework", { pr_url: "2" }, { hold: true });
+    const recorded = await s.runtime.recordFollowUp(jobId, { runId: rework.id, note: null, by: batch.managerAgentId }, batch.id);
+    expect(recorded.job.followUps).toMatchObject([{ runId: rework.id, by: batch.managerAgentId }]);
     expect(engine.pendingFollowUps(pipelineOf(s.store), s.store.get(batch.id)!)).toEqual([]);
     // The batch's own copy shows it too; the query is the job's followUps.
     expect(s.store.get(batch.id)!.jobs[0]!.followUps).toHaveLength(1);
     await new Promise((resolve) => setTimeout(resolve, 50));
     const events = (await s.runtime.bus.recent({ types: ["job.followup", "job.followup_pending"] })).events;
     expect(events.map((event) => event.type)).toEqual(["job.followup_pending", "job.followup"]);
-    expect(events[1]!.payload).toMatchObject({ jobId, followUpRunId: "run_rework", outcome: "ejected" });
+    expect(events[1]!.payload).toMatchObject({ jobId, followUpRunId: rework.id, outcome: "ejected" });
     const pipeline = pipelineOf(s.store);
     expect(verifyLog(EVENT_AREAS, pipeline, (await s.store.log.read(pipeline.id)).events)).toEqual([]);
+  });
+
+  it("keeps a failed follow-up pending across reload and confirms the same job only after recovery saves its run", async () => {
+    const s = await setup(FILES);
+    const { batch, jobId } = await ejected(s);
+    const { dir, paseo, runtime, store } = s;
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base", "--allow-empty"], { cwd: dir });
+    let metadata: Record<string, unknown> = {};
+    let release!: () => void;
+    const creating = new Promise<void>((resolve) => { release = resolve; });
+    const create = vi.spyOn(paseo.workspaces, "create").mockImplementation(async (request) => {
+      await creating;
+      const options = request as unknown as { metadata: Record<string, unknown>; source: { branchName: string } };
+      metadata = options.metadata;
+      execFileSync("git", ["branch", "-m", options.source.branchName], { cwd: dir });
+      return { id: "wt2", agents: { create: async () => { throw new Error("unexpected direct kickoff"); } } };
+    });
+    let fail = true;
+    const ref = paseo.workspaces.ref;
+    const createManager = vi.fn(async (options?: { labels?: Record<string, string> }) => ref("wt2").agents.create(options));
+    vi.spyOn(paseo.workspaces, "ref").mockImplementation((id) => id !== "wt2" ? ref(id) : {
+      ...ref(id),
+      refresh: async () => ({ ...await ref(id).refresh(), projectRootPath: dir, metadata }),
+      setMetadata: async (patch: Record<string, unknown>) => { metadata = { ...metadata, ...patch }; },
+      terminals: {
+        create: async ({ args }: { args: string[] }) => {
+          if (fail) throw new Error("repository check failed");
+          return { capture: async () => ({ lines: [args.at(-1)] }), kill: async () => undefined };
+        },
+      },
+      agents: { create: createManager },
+    });
+    const invoke = async (target: Runtime, name: string, input: unknown) => {
+      const tool = [...managerTools(target), ...runTools(target)].find((tool) => tool.name === name)!;
+      return tool.execute(tool.input.parse(input), { agent: { id: batch.managerAgentId, workspaceId: batch.workspaceId, cwd: dir } } as never);
+    };
+    const inputs = { pr_url: "replacement inputs" };
+    const request = { playbook: "rework", inputs, forJob: jobId, newWorkspace: true, waitForPreflightMs: 0, autoStart: false };
+    const result = await invoke(runtime, "start_playbook", request);
+    expect(result.structuredContent).toMatchObject({ status: "preparing" });
+    const runId = (result.structuredContent as { runId: string }).runId;
+    expect((await invoke(runtime, "start_playbook", request)).text).toContain(runId);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(pipelineOf(store).jobs[0]!.followUps).toEqual([]);
+    release();
+    await vi.waitFor(async () => expect(await runtime.pendingLaunch(runId)).toMatchObject({ status: "failed", error: "repository check failed" }));
+    expect(createManager).not.toHaveBeenCalled();
+
+    const reloaded = new Runtime(store, { autoStartAgents: false });
+    runtimes.push(reloaded);
+    await reloaded.attach(paseo as never);
+    const job = pipelineOf(store).jobs[0]!;
+    expect(reloaded.followUpPending(pipelineOf(store), job)).toBe(true);
+    expect(await reloaded.followUpLaunchStates(job)).toMatchObject([{ runId, status: "failed", workspaceId: "wt2" }]);
+    expect((await invoke(reloaded, "start_playbook", request)).text).toContain(runId);
+    fail = false;
+    const recover = { runId, workspaceId: "wt2", playbook: "rework", inputs };
+    expect((await invoke(reloaded, "recover_launch", { ...recover, inputs: { pr_url: "different" } })).isError).toBe(true);
+    expect(createManager).not.toHaveBeenCalled();
+    const recovered = await invoke(reloaded, "recover_launch", recover);
+    expect(recovered.structuredContent).toMatchObject({ runId, workspaceId: "wt2", reused: false });
+    expect(store.get(runId)).toMatchObject({ inputs, held: ["work"] });
+    expect(createManager).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ idempotencyKey: `playbooks:recover-launch:wt2:${runId}` }));
+    expect(pipelineOf(store).jobs[0]!.followUps).toMatchObject([{ runId }]);
+    expect(store.get(batch.id)!.jobs[0]!.followUps).toMatchObject([{ runId }]);
+    expect(reloaded.followUpPending(pipelineOf(store), pipelineOf(store).jobs[0]!)).toBe(false);
+    expect((await invoke(reloaded, "recover_launch", recover)).structuredContent).toMatchObject({ runId, reused: true });
+    expect(createManager).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a legacy phantom follow-up pending and requires a failed dispatch receipt before replacing its missing manager", async () => {
+    const s = await setup(FILES);
+    const { batch, jobId } = await ejected(s);
+    const { dir, paseo, runtime, store, listedAgents } = s;
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base", "--allow-empty"], { cwd: dir });
+    let metadata: Record<string, unknown> = {};
+    vi.spyOn(paseo.workspaces, "create").mockImplementation(async (request) => {
+      const options = request as unknown as { metadata: Record<string, unknown>; source: { branchName: string } };
+      metadata = options.metadata;
+      execFileSync("git", ["branch", "-m", options.source.branchName], { cwd: dir });
+      return { id: "wt2", agents: { create: async () => { throw new Error("legacy provider call failed"); } } };
+    });
+    const ref = paseo.workspaces.ref;
+    const createManager = vi.fn(async (options?: { labels?: Record<string, string> }) => ref("wt2").agents.create(options));
+    vi.spyOn(paseo.workspaces, "ref").mockImplementation((id) => id !== "wt2" ? ref(id) : {
+      ...ref(id),
+      refresh: async () => ({ ...await ref(id).refresh(), projectRootPath: dir, metadata }),
+      terminals: {
+        create: async ({ args }: { args: string[] }) => ({
+          capture: async () => ({ lines: [args.at(-1)] }), kill: async () => undefined,
+        }),
+      },
+      agents: { create: createManager },
+    });
+    const agentRef = paseo.agents.ref;
+    vi.spyOn(paseo.agents, "ref").mockImplementation((id) => id !== "failed" ? agentRef(id) : {
+      ...agentRef(id), refresh: async () => null as never,
+    });
+    const inputs = { pr_url: "both changes" };
+    await expect(runtime.startPlaybookElsewhere({ workspaceId: batch.workspaceId, cwd: dir }, "rework", inputs))
+      .rejects.toThrow(/kickoff could not be confirmed/);
+    const runId = (metadata["playbooks.manager-kickoff"] as { runId: string }).runId;
+    const pipeline = pipelineOf(store);
+    await store.mutate(pipeline.id, (current) => engine.recordFollowUp(current, jobId, {
+      runId, note: "Original recovery evidence", by: batch.managerAgentId, now: now(),
+    }));
+    const reloaded = new Runtime(store, { autoStartAgents: false });
+    runtimes.push(reloaded);
+    await reloaded.attach(paseo as never);
+    expect(reloaded.followUpPending(pipeline, store.get(pipeline.id)!.jobs[0]!)).toBe(true);
+    const recovery = { runId, workspaceId: "wt2", playbook: "rework", inputs };
+    await expect(reloaded.recoverLaunch("ws1", recovery)).rejects.toThrow(/original kickoff may have been accepted/);
+    listedAgents.push({ agent: { workspaceId: "wt2", id: "still-live", status: "running" } });
+    await expect(reloaded.recoverLaunch("ws1", { ...recovery, failedManagerId: "failed" })).rejects.toThrow(/cannot be reused/);
+    listedAgents.pop();
+    expect(createManager).not.toHaveBeenCalled();
+    await expect(reloaded.recoverLaunch("ws1", { ...recovery, failedManagerId: "failed" })).resolves.toMatchObject({ runId, reused: false });
+    await expect(reloaded.recoverLaunch("ws1", { ...recovery, failedManagerId: "failed" })).resolves.toMatchObject({ runId, reused: true });
+    expect(createManager).toHaveBeenCalledTimes(1);
+    expect(store.get(runId)).toMatchObject({ inputs, held: ["work"] });
+    const job = store.get(pipeline.id)!.jobs[0]!;
+    expect(job.followUps).toMatchObject([{ runId, note: "Original recovery evidence" }]);
+    expect(reloaded.followUpPending(pipeline, job)).toBe(false);
   });
 
   it("holds the retirement of a batch's manager while a follow-up is pending, and retires it once recorded", async () => {

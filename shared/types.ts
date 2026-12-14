@@ -1526,7 +1526,7 @@ export const RunSummarySchema = z.object({
   /** After-tasks' statuses. */
   after: z.record(z.string(), z.object({ status: AfterTaskStatusSchema })),
   /** Jobs without their inputs and outputs: what the stages and the job counts show. */
-  jobs: z.array(JobSchema.pick({ id: true, label: true, status: true, waiting: true, requeued: true, detached: true, outcome: true, followUps: true, reopens: true })),
+  jobs: z.array(JobSchema.pick({ id: true, label: true, status: true, waiting: true, requeued: true, detached: true, outcome: true, followUps: true, reopens: true }).extend({ followUpPending: z.boolean().optional() })),
   batch: RunSchema.shape.batch,
   /** Set on a run a fan-out step started: its parent run, step and the item's key. */
   parent: RunSchema.shape.parent.default(null),

@@ -348,7 +348,8 @@ type InPlaceLaunch = Partial<LaunchRequestKey> & {
 };
 type ExternalRunCheckout = { checkout: PinnedCheckout; definition: RunDefinition };
 const COMPLETION_EVENTS = ["run.completed", "run.failed", "run.canceled", "run.manager_lost"];
-type BackgroundLaunch = { acknowledge: (result: LaunchAcknowledgment) => void; requestKey?: LaunchRequestKey };
+export type FollowUpLaunch = { jobId: string; by: string; endedAt: string | null; reopenCount: number };
+type BackgroundLaunch = { followUp?: FollowUpLaunch; acknowledge: (result: LaunchAcknowledgment) => void; requestKey?: LaunchRequestKey };
 type LaunchJob = LaunchAcknowledgment & {
   request: LaunchIntent["request"];
   reservation: Reservation;
@@ -356,6 +357,7 @@ type LaunchJob = LaunchAcknowledgment & {
   requestKey?: LaunchRequestKey;
   autoStart: boolean;
   dismissedAt?: string;
+  followUp?: FollowUpLaunch;
 };
 type StartedWorkspace = { status: "started"; workspaceId: string; managerAgentId: string; runId: string };
 
@@ -375,6 +377,8 @@ interface PendingKickoff {
   branch: string;
   priority?: number;
   quotaExempt?: boolean;
+  managed?: boolean;
+  autoStart?: boolean;
 }
 
 interface Reservation {
@@ -2209,7 +2213,7 @@ export class Runtime {
     manager: { id: string; workspaceId: string | null; cwd: string },
     playbookId: string,
     inputs: Record<string, unknown>,
-    options: { playbook?: Playbook; name?: string; hold?: boolean; priority?: number; quotaExempt?: boolean; recoveredLaunchId?: string; verifiedLaunchId?: string; inPlaceLaunchId?: string; external?: ExternalRunCheckout; pauseForKickoffRecovery?: boolean; beforeCreate?: (runId: string) => Promise<void> } = {},
+    options: { playbook?: Playbook; name?: string; hold?: boolean; priority?: number; quotaExempt?: boolean; recoveredLaunchId?: string; verifiedLaunchId?: string; inPlaceLaunchId?: string; external?: ExternalRunCheckout; pauseForKickoffRecovery?: boolean; kickoffAfterSave?: boolean; beforeCreate?: (runId: string) => Promise<void> } = {},
   ): Promise<Run> {
     if (!manager.workspaceId) throw new UserError("this agent has no workspace");
     const workspaceId = manager.workspaceId;
@@ -2297,7 +2301,7 @@ export class Runtime {
         branch: worktree?.branch ?? reservation?.branch ?? (await currentRef(workspaceDir)),
         // manager.mode: none: the run has no manager agent (the plugin drives it); `manager` here is only the caller.
         managerAgentId: playbook.managerMode === "none" ? "" : manager.id,
-        workspaceCreated: !options.recoveredLaunchId && reservation?.created === true,
+        workspaceCreated: reservation?.created === true && (!options.recoveredLaunchId || Boolean(this.launchJobs.get(runId)?.followUp)),
         ...(worktree ? { worktree } : {}),
         ...(chosen ? { definition: chosen.definition } : {}),
         name: runName(options.name),
@@ -2317,7 +2321,7 @@ export class Runtime {
         engine.noteEvent(run, "guard_not_armed", null, ISOLATION_BASELINE_ERROR, now);
         engine.failRun(run, ISOLATION_BASELINE_ERROR, now);
       }
-      if ((options.verifiedLaunchId || options.inPlaceLaunchId) && run.managerAgentId && !isTerminal(run.status)) {
+      if ((options.verifiedLaunchId || options.inPlaceLaunchId || options.kickoffAfterSave) && run.managerAgentId && !isTerminal(run.status)) {
         const kickoff = managerTakeover(run, options.hold ? [] : engine.readySteps(run), options.verifiedLaunchId ? "from the project's verified origin checkout" : undefined);
         run.managerRecoveryPrompt = options.hold ? `${kickoff}\nLeave the ready steps unstarted until asked to start them.` : kickoff;
       }
@@ -2331,6 +2335,9 @@ export class Runtime {
       this.creatingWorktrees.delete(runId);
     }
     if (reservation) this.dropReservation(workspace.id, reservation);
+    const followUp = this.launchJobs.get(run.id)?.followUp;
+    if (followUp) await this.confirmFollowUp(run, followUp).catch((error: unknown) =>
+      console.error(`[playbooks] could not confirm follow-up ${run.id}:`, errorText(error)));
     if (pending?.runId === runId) {
       await rm(this.kickoffFile(fingerprint, runId), { force: true }).catch(() => {
         console.error(`[playbooks] could not remove the completed kickoff receipt for ${runId}`);
@@ -2845,6 +2852,7 @@ export class Runtime {
         await this.tickPhase("runDeciders", () => this.runDeciders());
         await this.tickPhase("noticeBatchGates", () => this.noticeBatchGates());
         await this.tickPhase("endBatches", () => this.endBatches());
+        await this.tickPhase("confirmFollowUps", () => this.confirmSavedFollowUps());
         await this.tickPhase("chaseFollowUps", () => this.chaseFollowUps());
         await this.tickPhase("startBatches", () => this.startBatches());
         await this.tickPhase("cleanupEndedWorktrees", () => this.cleanupEndedWorktrees());
@@ -4475,7 +4483,8 @@ export class Runtime {
   private followUpsPending(batchRunId: string): Job[] {
     const batch = this.store.get(batchRunId);
     const pipeline = batch?.batch ? this.store.get(batch.batch.pipelineId) : undefined;
-    return batch && pipeline ? engine.pendingFollowUps(pipeline, batch) : [];
+    return batch && pipeline ? pipeline.jobs.filter((job) =>
+      batch.jobs.some((copy) => copy.id === job.id) && this.followUpPending(pipeline, job)) : [];
   }
 
   /**
@@ -4502,7 +4511,7 @@ export class Runtime {
       this.followUpReminders.set(batch.id, sent + 1);
       const lines = pending.map((job) => `- ${job.id} (${job.label}): ${job.outcome}${job.summary ? `, ${job.summary.slice(0, 200)}` : ""}`);
       await this.enqueue(batch.id, [
-        `Batch ${batch.id} ended, but ${pending.length} job(s) it settled were handed off without waiting (detached) and nobody was told: no follow-up is recorded for them, and you are the only one who can start it (reminder ${sent + 1}/${FOLLOW_UP_REMINDERS}). Do not end your turn before each has one:\n${lines.join("\n")}\nFor each, per your playbook's instructions, start the follow-up with start_playbook (newWorkspace: true, forJob: "<jobId>": the plugin records the run you started), or, when none is needed, call record_followup ({ runId: "${batch.id}", jobId, note: "why" }). get_run on the pipeline shows each job's followUps: do not start one that already has a run.`,
+        `Batch ${batch.id} ended, but ${pending.length} job(s) it settled were handed off without waiting (detached) and nobody was told: no follow-up is recorded for them, and you are the only one who can start it (reminder ${sent + 1}/${FOLLOW_UP_REMINDERS}). Do not end your turn before each has one:\n${lines.join("\n")}\nFor each, per your playbook's instructions, start the follow-up with start_playbook (newWorkspace: true, forJob: "<jobId>": the plugin records the run you started), or, when none is needed, call record_followup ({ runId: "${batch.id}", jobId, note: "why" }). Check get_run on the pipeline for each job's followUpLaunches before starting anything. Recover an existing launch using its original workspace and inputs.`,
       ]);
       await this.deliver(batch.id);
     }
@@ -4515,19 +4524,73 @@ export class Runtime {
     return pipeline;
   }
 
-  /** Checks, without changing anything, that a follow-up can be recorded for the job (start_playbook forJob checks it before it starts a run). */
-  checkFollowUp(jobId: string): void {
-    const pipeline = this.pipelineOfJob(jobId);
-    try {
-      engine.recordFollowUp(structuredClone(pipeline), jobId, { runId: null, note: "check", by: null, now: nowIso() });
-    } catch (error) {
-      if (error instanceof engine.EngineError) throw new UserError(error.message);
-      throw error;
+  followUpPending(run: Run, job: Job): boolean {
+    const pipeline = run.batch ? this.store.get(run.batch.pipelineId) : run;
+    return Boolean(pipeline && engine.needsFollowUp(pipeline, job, (id) => this.followUpRunSaved(id)));
+  }
+
+  private followUpRunSaved(runId: string): boolean {
+    const run = this.store.get(runId);
+    return Boolean(run && run.failure !== ISOLATION_BASELINE_ERROR);
+  }
+
+  private async confirmFollowUp(run: Run, followUp: FollowUpLaunch): Promise<void> {
+    if (!this.followUpRunSaved(run.id)) return;
+    const pipeline = this.pipelineOfJob(followUp.jobId);
+    const job = pipeline.jobs.find(({ id }) => id === followUp.jobId)!;
+    if (job.endedAt !== followUp.endedAt || job.reopens.length !== followUp.reopenCount ||
+        job.followUps.some(({ runId }) => runId === run.id) || !this.followUpPending(pipeline, job)) return;
+    await this.recordFollowUp(job.id, { runId: run.id, note: null, by: followUp.by }, pipeline.id, followUp);
+  }
+
+  private async confirmSavedFollowUps(): Promise<void> {
+    for (const { runId, followUp } of this.launchJobs.values()) {
+      const run = followUp && this.store.get(runId);
+      if (run) await this.confirmFollowUp(run, followUp).catch((error: unknown) =>
+        console.error(`[playbooks] could not reconcile follow-up ${runId}:`, errorText(error)));
     }
   }
 
+  /** Serializes launches for one settlement and keeps the original durable launch available for recovery. */
+  async startJobFollowUp<T>(jobId: string, by: string, start: (followUp: FollowUpLaunch) => Promise<T>): Promise<T> {
+    return this.changeLaunchJob(jobId, async () => {
+      await this.loadLaunchJobs();
+      const pipeline = this.pipelineOfJob(jobId);
+      const job = pipeline.jobs.find(({ id }) => id === jobId)!;
+      if (!this.followUpPending(pipeline, job)) throw new UserError(`Job ${jobId} has no pending follow-up.`);
+      const prior = [...this.launchJobs.values()].find(({ followUp }) =>
+        followUp?.jobId === jobId && followUp.endedAt === job.endedAt && followUp.reopenCount === job.reopens.length);
+      const legacy = job.followUps.find(({ runId }) => runId && !this.followUpRunSaved(runId));
+      if (prior || legacy) {
+        const runId = prior?.runId ?? legacy!.runId;
+        throw new UserError(`Job ${jobId} already has follow-up launch ${runId}. Check get_run and recover the original launch before starting another.`);
+      }
+      return start({ jobId, by, endedAt: job.endedAt, reopenCount: job.reopens.length });
+    });
+  }
+
+  async followUpLaunchStates(job: Job) {
+    await this.loadLaunchJobs();
+    const ids = new Set(job.followUps.flatMap(({ runId }) => runId ? [runId] : []));
+    for (const { runId, followUp } of this.launchJobs.values()) {
+      if (followUp?.jobId === job.id && followUp.endedAt === job.endedAt && followUp.reopenCount === job.reopens.length) ids.add(runId);
+    }
+    return Promise.all([...ids].map(async (runId) => {
+      const saved = this.store.get(runId);
+      if (saved) return { runId, workspaceId: saved.workspaceId, status: saved.status, ...(saved.failure ? { error: saved.failure } : {}) };
+      const job = await this.pendingLaunch(runId);
+      if (job) return job;
+      const reservation = [...this.reservations.entries()].find(([, entries]) => entries.some((entry) => entry.runId === runId));
+      if (reservation) return { runId, workspaceId: reservation[0], status: "starting" };
+      const workspace = await this.workspaces.all().then((items) => items.find(({ metadata }) =>
+        kickoffMetadata(metadata)?.runId === runId)).catch(() => undefined);
+      return { runId, workspaceId: workspace?.id ?? null, status: "unconfirmed",
+        error: "No saved run or launch job. Check the original workspace and manager receipt before retrying." };
+    }));
+  }
+
   /** record_followup / start_playbook forJob: what was done for a detached job that ended with an outcome. */
-  async recordFollowUp(jobId: string, input: { runId: string | null; note: string | null; by: string | null }, scope?: string): Promise<{ pipeline: Run; job: Job }> {
+  async recordFollowUp(jobId: string, input: { runId: string | null; note: string | null; by: string | null }, scope?: string, followUp?: FollowUpLaunch): Promise<{ pipeline: Run; job: Job }> {
     const pipeline = this.pipelineOfJob(jobId);
     if (scope) {
       const given = this.store.get(scope);
@@ -4535,7 +4598,13 @@ export class Runtime {
       if ((given.batch ? given.batch.pipelineId : given.id) !== pipeline.id) throw new UserError(`job ${jobId} belongs to pipeline ${pipeline.id}, not to run ${scope}`);
     }
     try {
-      const job = await this.store.mutate(pipeline.id, (current) => engine.recordFollowUp(current, jobId, { ...input, now: nowIso() }));
+      if (input.runId && !this.followUpRunSaved(input.runId)) throw new UserError(`Follow-up run ${input.runId} has no saved start. Check its launch with get_run.`);
+      const job = await this.store.mutate(pipeline.id, (current) => {
+        const job = current.jobs.find(({ id }) => id === jobId)!;
+        if (input.runId && job.followUps.some(({ runId }) => runId === input.runId)) return job;
+        if (followUp && (job.endedAt !== followUp.endedAt || job.reopens.length !== followUp.reopenCount || !this.followUpPending(current, job))) return job;
+        return engine.recordFollowUp(current, jobId, { ...input, now: nowIso() });
+      });
       for (const batch of this.store.list().filter((candidate) => candidate.batch?.pipelineId === pipeline.id && candidate.jobs.some((copy) => copy.id === jobId))) {
         await this.store.mutate(batch.id, (current) => engine.mirrorJob(current, job));
       }
@@ -8186,7 +8255,7 @@ export class Runtime {
     await this.loadLaunchJobs();
     await this.changeLaunchJob(runId, async () => {
       const job = this.launchJobs.get(runId);
-      if (job?.status !== "failed" || this.store.get(runId) || this.runningLaunchJobs.has(runId) ||
+      if (job?.status !== "failed" || job.followUp || this.store.get(runId) || this.runningLaunchJobs.has(runId) ||
           (job.workspaceId && (this.workspaceStarts.has(job.workspaceId) || this.recoveringLaunches.has(job.workspaceId)))) {
         throw new UserError("Only a terminal launch reservation can be dismissed.");
       }
@@ -8224,7 +8293,7 @@ export class Runtime {
         managerAgentId: managerAgentId ?? null,
         waiting,
         error: latest?.error ?? error ?? null,
-        dismissible: latest?.status === "failed",
+        dismissible: latest?.status === "failed" && !latest.followUp,
       };
     }));
     return pending.filter(({ runId }) => !this.store.get(runId) && !this.launchJobs.get(runId)?.dismissedAt);
@@ -8325,17 +8394,31 @@ export class Runtime {
           if (!readyWorkspace || readyWorkspace.archivingAt || readyWorkspace.projectId !== reservation.projectId) {
             throw new UserError("the reserved workspace is unavailable");
           }
-          const config = this.managerConfig(playbook, await this.managerSkips(playbook));
-          await beforeDispatch();
-          await this.reserveKickoff(fingerprint, { runId, workspaceId, branch: reservation.branch!, priority, quotaExempt });
-          signal.throwIfAborted();
-          const manager = await workspace.agents.create({
-            config,
-            title: `Playbook Manager · ${playbook.title}`,
-            labels: { [MANAGER_LABEL]: "true", [LAUNCH_RECOVERY_LABEL]: runId, [LAUNCH_RECOVERY_INPUTS_LABEL]: fingerprint },
-            prompt: managerKickoff(playbook, inputs, job.autoStart),
-          });
-          result = { status: "started", workspaceId, runId, managerAgentId: manager.id };
+          if (job.followUp) {
+            await beforeDispatch();
+            if (playbook.managerMode !== "none") await this.reserveKickoff(fingerprint, {
+              runId, workspaceId, branch: reservation.branch!, priority, quotaExempt, managed: true, autoStart: job.autoStart,
+            });
+            const cwd = readyWorkspace.workspaceDirectory ?? readyWorkspace.projectRootPath;
+            const managerAgentId = playbook.managerMode === "none" ? "" : (await this.createReplacementManager(workspaceId, playbook, { runId, fingerprint })).id;
+            const run = await this.startPlaybook({ id: managerAgentId, workspaceId, cwd }, playbook.id, inputs, {
+              playbook, recoveredLaunchId: runId, kickoffAfterSave: true, hold: !job.autoStart,
+            });
+            if (run.managerRecoveryPrompt) await this.deliver(runId);
+            result = { status: "started", workspaceId, runId, managerAgentId };
+          } else {
+            const config = this.managerConfig(playbook, await this.managerSkips(playbook));
+            await beforeDispatch();
+            await this.reserveKickoff(fingerprint, { runId, workspaceId, branch: reservation.branch!, priority, quotaExempt });
+            signal.throwIfAborted();
+            const manager = await workspace.agents.create({
+              config,
+              title: `Playbook Manager · ${playbook.title}`,
+              labels: { [MANAGER_LABEL]: "true", [LAUNCH_RECOVERY_LABEL]: runId, [LAUNCH_RECOVERY_INPUTS_LABEL]: fingerprint },
+              prompt: managerKickoff(playbook, inputs, job.autoStart),
+            });
+            result = { status: "started", workspaceId, runId, managerAgentId: manager.id };
+          }
         } finally {
           this.recoveringLaunches.delete(workspaceId);
         }
@@ -9276,7 +9359,7 @@ export class Runtime {
   }
 
   /** Resumes a failed top-level new-workspace launch, including one whose reservation was lost on reload. */
-  async recoverLaunch(callerWorkspaceId: string | null, input: { runId: string; workspaceId: string; playbook: string; inputs: Record<string, VarValue> }) {
+  async recoverLaunch(callerWorkspaceId: string | null, input: { runId: string; workspaceId: string; playbook: string; inputs: Record<string, VarValue>; failedManagerId?: string | undefined }) {
     const { runId, workspaceId } = input;
     if (!/^run_[a-f0-9]{6}$/.test(runId)) throw new UserError("invalid run id");
     if (this.recoveringLaunches.has(workspaceId) || [...this.recoveringLaunches.values()].includes(runId)) throw new UserError(`launch recovery for ${runId} or workspace ${workspaceId} is already in progress`);
@@ -9301,6 +9384,9 @@ export class Runtime {
         step.fanout?.children.some((child) => child.runId === runId) || step.fanout?.pool?.passes.some((pass) => pass.runId === runId),
       ))) throw new UserError("launch recovery is only for standalone runs");
       const reservations = this.reservations.get(workspaceId) ?? [];
+      await this.loadLaunchJobs();
+      const launchJob = this.launchJobs.get(runId);
+      if (this.runningLaunchJobs.has(runId)) throw new UserError("The original launch is still in progress.");
       const reserved = reservations.find((entry) => entry.runId === runId);
       if (reservations.some((entry) => entry !== reserved) || (reserved && (!reserved.created || reserved.parent || reserved.playbook.id !== input.playbook))) {
         throw new UserError("the workspace has an incompatible launch reservation");
@@ -9311,7 +9397,7 @@ export class Runtime {
       if (readinessSha !== undefined && (typeof readinessSha !== "string" || !/^[a-f0-9]{40,64}$/.test(readinessSha))) {
         throw new UserError("the reserved checkout commit is invalid");
       }
-      let playbook = reserved?.playbook;
+      let playbook = reserved?.playbook ?? launchJob?.reservation.playbook;
       if (!playbook) {
         const options = { projectId: workspace.projectId };
         if (readinessSha && !isGlobalPlaybook(input.playbook)) {
@@ -9322,7 +9408,7 @@ export class Runtime {
           playbook = lookup((await loadPlaybooks(workspace.workspaceDirectory, options)).entries, input.playbook)?.playbook ?? undefined;
         }
       }
-      if (!playbook || playbook.id !== input.playbook || playbook.singleton || (playbook.managerMode === "none" && !readinessSha)) throw new UserError("recovery requires the exact id of a valid standalone playbook with its own workspace");
+      if (!playbook || playbook.id !== input.playbook || playbook.singleton || (playbook.managerMode === "none" && !readinessSha && !launchJob?.followUp)) throw new UserError("recovery requires the exact id of a valid standalone playbook with its own workspace");
       const resolved = engine.resolveRunInputs(playbook, input.inputs);
       if (!resolved.ok) throw new UserError(resolved.errors.join("; "));
       if (reserved && canonicalJson(resolved.inputs) !== canonicalJson(reserved.inputs)) throw new UserError("inputs do not match the original launch");
@@ -9333,9 +9419,21 @@ export class Runtime {
         throw new UserError("The playbook and inputs must match the original manager kickoff.");
       }
       const pendingKickoff = await this.pendingKickoff(fingerprint, runId);
+      if (launchJob && (launchJob.workspaceId !== workspaceId || launchJob.fingerprint !== fingerprint)) throw new UserError("The saved launch job does not match the original workspace and inputs.");
+      const managed = pendingKickoff?.managed === true || Boolean(launchJob?.followUp && !pendingKickoff);
+      const legacyRetry = Boolean(input.failedManagerId && pendingKickoff && !pendingKickoff.managed &&
+        this.store.list().some((run) => isPipeline(run) && run.jobs.some((job) =>
+          this.followUpPending(run, job) && job.followUps.some((entry) => entry.runId === runId))));
+      if (input.failedManagerId && !legacyRetry) throw new UserError("A failed manager receipt can only be used for an unconfirmed legacy job follow-up.");
+      if (input.failedManagerId) {
+        const failed = (await this.api().agents.ref(input.failedManagerId).refresh())?.agent;
+        if (failed && (!failed.archivedAt || failed.workspaceId !== workspaceId)) {
+          throw new UserError("The failed manager receipt does not identify a missing or archived manager of this workspace.");
+        }
+      }
       const startup = workspace.metadata?.["playbooks.manager-startup"];
       const beforeDispatch = !pendingKickoff && (startup === "preparing" || startup === "starting" || startup === "preflight-failed" || startup === "preflight-timeout");
-      if (kickoff && !pendingKickoff && !beforeDispatch) throw new UserError("The original manager kickoff receipt is unavailable.");
+      if (kickoff && !pendingKickoff && !beforeDispatch && !managed) throw new UserError("The original manager kickoff receipt is unavailable.");
       if (pendingKickoff && (pendingKickoff.runId !== runId || pendingKickoff.workspaceId !== workspaceId || pendingKickoff.branch !== branch)) {
         throw new UserError("The matching kickoff receipt belongs to a different launch.");
       }
@@ -9351,7 +9449,7 @@ export class Runtime {
       const entry = { runId };
       this.startsInFlight.set(key, entry);
       try {
-        if (typeof readinessSha === "string" || beforeDispatch) await this.awaitVerifiedWorkspace(workspaceId, readinessSha);
+        if (typeof readinessSha === "string" || beforeDispatch || managed || legacyRetry) await this.awaitVerifiedWorkspace(workspaceId, readinessSha);
         let cursor: string | undefined;
         let retainedManagerId: string | undefined;
         do {
@@ -9361,7 +9459,11 @@ export class Runtime {
             page: { limit: 100, ...(cursor ? { cursor } : {}) },
           });
           for (const { agent } of listed.entries) {
-            if (agent.workspaceId !== workspaceId) continue;
+            if (agent.workspaceId !== workspaceId) {
+              if (!agent.archivedAt && agent.labels?.[LAUNCH_RECOVERY_LABEL] === runId) throw new UserError("The launch manager exists in another workspace.");
+              continue;
+            }
+            if (legacyRetry && agent.id === input.failedManagerId && agent.archivedAt) continue;
             if (playbook.managerMode === "none" || retainedManagerId || agent.archivedAt || agent.status !== "idle" || agent.pendingPermissions?.length ||
               agent.labels?.[MANAGER_LABEL] !== "true" || agent.labels?.[LAUNCH_RECOVERY_LABEL] !== runId ||
               agent.labels?.[LAUNCH_RECOVERY_INPUTS_LABEL] !== fingerprint ||
@@ -9374,27 +9476,33 @@ export class Runtime {
         } while (cursor);
         if (this.store.list().some((run) => run.workspaceId === workspaceId || run.id === runId)) throw new UserError("a run appeared during recovery");
         this.checkConcurrency(playbook, workspace.projectId);
-        if (pendingKickoff && !retainedManagerId) {
+        if (pendingKickoff && !retainedManagerId && !managed && !legacyRetry) {
           throw new UserError("The original kickoff may have been accepted. Recovery cannot create another manager or send the kickoff again.");
         }
+        if (legacyRetry && retainedManagerId) throw new UserError("A live manager already exists for the legacy launch. Recover it without a failed manager receipt.");
         if (!reserved) this.addReservation(workspaceId, {
           runId, projectId: workspace.projectId, branch, playbook, inputs: resolved.inputs, created: true,
           ...(readinessSha ? { verifiedLaunch: { sha: readinessSha, ref: typeof verified?.ref === "string" ? verified.ref : readinessSha, phase: "manager", autoStart: verified?.autoStart !== false } } : {}),
           ...(pendingKickoff?.priority !== undefined ? { priority: pendingKickoff.priority }
+            : launchJob?.reservation.priority !== undefined ? { priority: launchJob.reservation.priority }
             : typeof verified?.priority === "number" ? { priority: verified.priority } : {}),
-          ...(pendingKickoff?.quotaExempt || verified?.quotaExempt === true ? { quotaExempt: true } : {}),
+          ...(pendingKickoff?.quotaExempt || launchJob?.reservation.quotaExempt || verified?.quotaExempt === true ? { quotaExempt: true } : {}),
         });
         const managerId = playbook.managerMode === "none" ? "" : retainedManagerId ?? (await this.createReplacementManager(workspaceId, playbook, { runId, fingerprint })).id;
         try {
           await this.startPlaybook({ id: managerId, workspaceId, cwd: workspace.workspaceDirectory }, playbook.id, resolved.inputs, typeof readinessSha === "string"
             ? { playbook, verifiedLaunchId: runId, recoveredLaunchId: runId, hold: (reserved?.verifiedLaunch?.autoStart ?? verified?.autoStart) === false }
-            : { playbook, recoveredLaunchId: runId, ...(pendingKickoff && { hold: true, pauseForKickoffRecovery: true }) });
+            : { playbook, recoveredLaunchId: runId,
+                ...(managed || legacyRetry ? { kickoffAfterSave: true, hold: (pendingKickoff?.autoStart ?? launchJob?.autoStart ?? false) === false }
+                  : pendingKickoff ? { hold: true, pauseForKickoffRecovery: true } : {}) });
         } catch (error) {
           throw new UserError(`recovery retained manager ${managerId} in workspace ${workspaceId}; inspect it and run ${runId} before retrying: ${errorText(error)}`);
         }
         if (typeof readinessSha === "string") {
           await this.clearLaunchIntent(fingerprint, runId);
           await this.deliver(runId);
+        } else if (managed || legacyRetry) {
+          if (this.store.get(runId)?.managerRecoveryPrompt) await this.deliver(runId);
         } else if (!pendingKickoff) await this.handOff(managerId, runId, true, false);
         if (workspace.metadata?.["playbooks.manager-startup"]) await this.api().workspaces.ref(workspaceId)
           .setMetadata({ "playbooks.manager-startup": null }).catch((error: unknown) =>
@@ -9553,10 +9661,11 @@ export class Runtime {
       }
     }
     const reservation: Reservation = { runId, projectId, branch, playbook, inputs, created: true, ...(child ? { parent: child.parent } : {}), ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt: true } : {}), ...(verified ? { verifiedLaunch: { ...verified, phase: "preflight" } } : {}) };
-    if (background && playbook.managerMode !== "none") {
+    if (background && (playbook.managerMode !== "none" || background.followUp)) {
       const job: LaunchJob = {
         status: "preparing", runId, workspaceId: null, request: { ...request, idempotencyKey: `playbooks:workspace:${runId}` },
         reservation, fingerprint, autoStart, requestKey: background.requestKey,
+        ...(background.followUp ? { followUp: background.followUp } : {}),
       };
       await this.saveLaunchJob(job);
       const running = this.runLaunchJob(job);

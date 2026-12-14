@@ -2686,8 +2686,8 @@ export function reopenJob(pipeline: Run, jobId: string, reason: string, now: str
  * A job whose hand-off is pending: detached (nobody was told how it ended), settled with an outcome other than the singleton's
  * first (the normal finish: ejected, no_deploy...) and no follow-up recorded. Only the batch's manager can start what follows.
  */
-export function needsFollowUp(pipeline: Run, job: Job): boolean {
-  return job.detached && job.status === "settled" && job.outcome !== null && job.outcome !== pipeline.playbook.outcomes[0] && job.followUps.length === 0;
+export function needsFollowUp(pipeline: Run, job: Job, hasRun: (id: string) => boolean = () => true): boolean {
+  return job.detached && job.status === "settled" && job.outcome !== null && job.outcome !== pipeline.playbook.outcomes[0] && !job.followUps.some(({ runId }) => runId === null || hasRun(runId));
 }
 
 /**

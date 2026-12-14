@@ -243,7 +243,11 @@ export default function contribute(server: PluginServerContext) {
     const launches = await runtime.overviewLaunches();
     const all = store.list();
     const priorities = await runtime.priorityViews(all);
-    return { launches, runs: all.filter((run) => !run.archivedAt).map((run) => summarizeRun(run, priorities.get(run.id) ?? null)) };
+    const runs = all.filter((run) => !run.archivedAt).map((run) => {
+      const summary = summarizeRun(run, priorities.get(run.id) ?? null);
+      return { ...summary, jobs: summary.jobs.map((job, index) => ({ ...job, followUpPending: runtime.followUpPending(run, run.jobs[index]!) })) };
+    });
+    return { launches, runs };
   });
   handle(overviewBadgesRpc, async () => {
     const runs = store.list().filter((run) => !run.archivedAt);

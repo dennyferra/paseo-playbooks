@@ -17,7 +17,7 @@ import { conversationText } from "./conversation";
 import { attentionText } from "./overseer";
 import { PROJECT_PLAYBOOKS_MANAGER_LABEL, PROJECT_PLAYBOOKS_MANAGER_PROJECT_LABEL } from "./project_manager";
 import { MANAGER_PROTOCOL, managerAddedText, worktreePreamble } from "./prompts";
-import { UserError, canonicalJson, type ModelChoice, type RefreshResult, type Runtime } from "./runtime";
+import { UserError, canonicalJson, type FollowUpLaunch, type ModelChoice, type RefreshResult, type Runtime } from "./runtime";
 
 function ok(text: string, structuredContent?: unknown): AgentToolResult {
   return structuredContent === undefined ? { text } : { text, structuredContent };
@@ -509,7 +509,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
         forJob: z
           .string()
           .optional()
-          .describe("A batch manager starting the follow-up (rework) of a detached job it settled with an outcome (ejected...): its job id. The plugin records the run you start as that job's follow-up (record_followup, get_run `jobs[].followUps`) so the batch is not left with a hand-off pending. Works whether the run starts in a workspace of its own or in yours (isolated playbook)"),
+          .describe("A batch manager starting the follow-up (rework) of a detached job it settled with an outcome (ejected...): its job id. The plugin keeps the follow-up pending until its run is saved. Check get_run jobs[].followUpLaunches for startup or recovery status. Works whether the run starts in a workspace of its own or in yours (isolated playbook)"),
         replaces: z
           .string()
           .optional()
@@ -608,7 +608,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           const newWorkspace = reserved ? (requested ?? false) : !inPlace;
           if (forJob) {
             if (!newWorkspace && !inPlace) throw new UserError("forJob records the run you start as the job's follow-up: it starts in a new workspace, not as your own run");
-            runtime.checkFollowUp(forJob);
+            if (replaces) throw new UserError("Choose forJob or replaces for this launch.");
           }
           if (replaces) {
             if (!newWorkspace && !inPlace) throw new UserError("replaces attaches the run you start to a fan-out item: it starts in a new workspace, not as your own run");
@@ -639,41 +639,45 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
               if (existing) return describeLaunch(existing, true);
             }
             const launch = async (): Promise<AgentToolResult> => {
-              let acknowledge!: (result: Promise<AgentToolResult>) => void;
-              const accepted = new Promise<AgentToolResult>((resolve) => { acknowledge = resolve; });
-              let acknowledged = false;
-              const background = newWorkspace && !attaches ? {
-                requestKey,
-                acknowledge: (result: Parameters<typeof describeLaunch>[0]) => {
-                  acknowledged = true;
-                  acknowledge(describeLaunch(result, false));
-                },
-              } : undefined;
-              const finish = async (): Promise<AgentToolResult> => {
-                const started = inPlace
-                  ? await runtime.startPlaybookInWorkspace(agent, { playbook, inputs, workspaceId: target!, newWorkspace: false, autoStart, priority, quotaExempt, requestKey: attaches ? undefined : requestKey, ...dupOpts })
-                  : workspaceId || project_manager
-                    ? await runtime.startPlaybookInWorkspace(agent, { playbook, inputs, workspaceId, newWorkspace: true, autoStart, workspaceName, priority, quotaExempt, ...dupOpts }, background)
-                    : await runtime.startPlaybookElsewhere(agent, playbook, inputs, workspaceName, priority, quotaExempt, attaches || allowDuplicate === true, background, autoStart);
-                if (started.status === "duplicate") {
-                  return ok(
-                    `NOT started again: ${started.message} It is run ${started.runId} (status ${started.runStatus}${started.workspaceId ? `, workspace ${started.workspaceId}` : ""}): reused, no second run was created. Follow it with get_run / list_runs. Pass allow_duplicate: true only if you really want another run with the same inputs.`,
-                    { runId: started.runId, status: started.runStatus, workspaceId: started.workspaceId, reused: true, reason: "same_inputs" },
-                  );
-                }
-                await afterStart(started);
-                const follow = "the plugin tells you how it goes through your event subscription (list_runs shows it)";
-                const text = inPlace
-                  ? `Run ${started.runId} of "${playbook}" is starting in workspace ${started.workspaceId}, in its own private worktree (isolation: worktree), with ${managerText(started)}. It shows in that workspace's Playbook panel next to its other runs. You do not manage it: ${follow}.`
-                  : `Run ${started.runId} of "${playbook}" is starting in a new workspace ${started.workspaceId} with ${managerText(started)}. You do not manage it: ${workspaceId || project_manager ? follow : "carry on with your own run"}.`;
-                return ok(text, { ...started, reused: false });
+              const start = async (followUp?: FollowUpLaunch): Promise<AgentToolResult> => {
+                let acknowledge!: (result: Promise<AgentToolResult>) => void;
+                const accepted = new Promise<AgentToolResult>((resolve) => { acknowledge = resolve; });
+                let acknowledged = false;
+                const background = newWorkspace && !replaces ? {
+                  requestKey,
+                  ...(followUp ? { followUp } : {}),
+                  acknowledge: (result: Parameters<typeof describeLaunch>[0]) => {
+                    acknowledged = true;
+                    acknowledge(describeLaunch(result, false));
+                  },
+                } : undefined;
+                const finish = async (): Promise<AgentToolResult> => {
+                  const started = inPlace
+                    ? await runtime.startPlaybookInWorkspace(agent, { playbook, inputs, workspaceId: target!, newWorkspace: false, autoStart, priority, quotaExempt, requestKey: attaches ? undefined : requestKey, ...dupOpts })
+                    : workspaceId || project_manager
+                      ? await runtime.startPlaybookInWorkspace(agent, { playbook, inputs, workspaceId, newWorkspace: true, autoStart, workspaceName, priority, quotaExempt, ...dupOpts }, background)
+                      : await runtime.startPlaybookElsewhere(agent, playbook, inputs, workspaceName, priority, quotaExempt, Boolean(replaces) || allowDuplicate === true, background, autoStart);
+                  if (started.status === "duplicate") {
+                    return ok(
+                      `NOT started again: ${started.message} It is run ${started.runId} (status ${started.runStatus}${started.workspaceId ? `, workspace ${started.workspaceId}` : ""}): reused, no second run was created. Follow it with get_run / list_runs. Pass allow_duplicate: true only if you really want another run with the same inputs.`,
+                      { runId: started.runId, status: started.runStatus, workspaceId: started.workspaceId, reused: true, reason: "same_inputs" },
+                    );
+                  }
+                  if (!acknowledged) await afterStart(started);
+                  const follow = "the plugin tells you how it goes through your event subscription (list_runs shows it)";
+                  const text = inPlace
+                    ? `Run ${started.runId} of "${playbook}" is starting in workspace ${started.workspaceId}, in its own private worktree (isolation: worktree), with ${managerText(started)}. It shows in that workspace's Playbook panel next to its other runs. You do not manage it: ${follow}.`
+                    : `Run ${started.runId} of "${playbook}" is starting in a new workspace ${started.workspaceId} with ${managerText(started)}. You do not manage it: ${workspaceId || project_manager ? follow : "carry on with your own run"}.`;
+                  return ok(text, { ...started, reused: false });
+                };
+                if (!background) return finish();
+                const finished = finish();
+                return Promise.race([accepted, finished.then(
+                  (result) => acknowledged ? accepted : result,
+                  (error: unknown) => acknowledged ? accepted : Promise.reject(error),
+                )]);
               };
-              if (!background) return finish();
-              const finished = finish();
-              return Promise.race([accepted, finished.then(
-                (result) => acknowledged ? accepted : result,
-                (error: unknown) => acknowledged ? accepted : Promise.reject(error),
-              )]);
+              return forJob ? runtime.startJobFollowUp(forJob, agent.id, start) : start();
             };
             if (!requestId) return launch();
             const once = await runtime.startOnce(agent.id, requestId, fingerprint, launch);
@@ -949,8 +953,10 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
   return [
     defineAgentTool({
       name: "recover_launch",
-      description: "Resume a failed standalone playbook launch on its original new worktree. Use only at the human's request after confirming the original launch stopped and the sandbox is ready. Supply the original run id, workspace, playbook and exact inputs. A verified project launch rechecks the original commit and request metadata before starting its manager. For older launches, verify the original inputs and playbook definition after a plugin reload. Requires an empty workspace or the single idle manager already assigned to this launch. If an original manager kickoff is unconfirmed, recovery can attach only the matching idle manager, leaves the run paused and sends no prompt. If a matching run record already exists, returns its state.",
-      input: z.object({ runId: IdArg, workspaceId: z.string().min(1), playbook: z.string().min(1), inputs: z.record(z.string(), VarValueSchema) }),
+      description: "Resume a failed standalone playbook launch on its original new worktree. Use only at the human's request after confirming the original launch stopped and the sandbox is ready. Supply the original run id, workspace, playbook and exact inputs. A verified project launch rechecks the original commit and request metadata before starting its manager. For older launches, verify the original inputs and playbook definition after a plugin reload. Requires an empty workspace or the single idle manager already assigned to this launch. For a legacy job follow-up with an unconfirmed kickoff, pass failedManagerId only after the daemon has confirmed the original agent creation failed with a known outcome. Recovery refuses live or ambiguous managers and leaves the replacement run's ready steps held for inspection. If a matching run record already exists, returns its state.",
+      input: z.object({ runId: IdArg, workspaceId: z.string().min(1), playbook: z.string().min(1), inputs: z.record(z.string(), VarValueSchema),
+        failedManagerId: z.string().min(1).optional().describe("Legacy job follow-up only. Agent ID from the original daemon creation receipt, after checking it is terminal failed with outcomeUnknown false and no dispatch in flight."),
+      }),
       execute: (input, { agent }) => guard(async () => {
         const result = await runtime.recoverLaunch(agent.workspaceId, input);
         return ok(JSON.stringify(result), result);
@@ -1008,7 +1014,19 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
           if (run.managerAgentId === agent.id) await runtime.clearInbox(run.id);
           const slow = new SlowIndex(runtime.allRuns()).of(run);
           const summary = view === "full" ? runFull(run, steps, slow) : runCompact(run, steps, slow);
-          return ok(JSON.stringify(summary, null, 2), summary);
+          const data = run.jobs.length === 0 ? summary : {
+            ...summary,
+            jobs: await Promise.all(jobStatus(run, view === "full").map(async (item, index) => {
+              const job = run.jobs[index]!;
+              if (!job.detached) return item;
+              return {
+                ...item,
+                followUpPending: runtime.followUpPending(run, job),
+                followUpLaunches: await runtime.followUpLaunchStates(job),
+              };
+            })),
+          };
+          return ok(JSON.stringify(data, null, 2), data);
         }),
     }),
     defineAgentTool({
@@ -1199,7 +1217,7 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
     defineAgentTool({
       name: "record_followup",
       description:
-        "Batches of a singleton pipeline: say what was done for a detached job (handed off: its run was never told how it ends) that a batch settled with an outcome other than the singleton's first (ejected, no_deploy...). The plugin keeps that batch's manager open and reminds it until every such job has a follow-up recorded: either the run you started for it (start_playbook with forJob records it for you), or, with no followUpRunId, an explicit \"none needed\" and a note saying why. More than one may be recorded. Refused for a job that is open, failed, settled with the first outcome, or handed off by a step of an older plugin version that was waiting for its result (that step is told by the plugin). get_run `jobs[].followUps` (pipeline and batch) shows what is recorded, and list_events has job.followup_pending and job.followup. Works from any agent.",
+        "Batches of a singleton pipeline: say what was done for a detached job (handed off: its run was never told how it ends) that a batch settled with an outcome other than the singleton's first (ejected, no_deploy...). The plugin keeps that batch's manager open and reminds it until every such job has a follow-up recorded: either the run you started for it (start_playbook with forJob records it for you), after it has a saved run record, or, with no followUpRunId, an explicit \"none needed\" and a note saying why. More than one may be recorded. Refused for a job that is open, failed, settled with the first outcome, or handed off by a step of an older plugin version that was waiting for its result (that step is told by the plugin). get_run `jobs[].followUps` (pipeline and batch) shows what is recorded, and list_events has job.followup_pending and job.followup. Works from any agent.",
       input: z.object({
         runId: IdArg.describe("The pipeline run, or one of its batches"),
         jobId: z.string().describe("A settled, detached job of the pipeline"),
