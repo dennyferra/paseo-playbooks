@@ -20,7 +20,7 @@ import { dotGroups, isRead, runTone, splitTabs, type DotGroup, type RunTone } fr
 import type { Tr } from "./tr";
 import { openJobsLabel, Stages, batchName } from "./stages";
 import { splitError } from "../shared/errors";
-import { withAlpha, type Theme } from "./theme";
+import { runStatusColor, withAlpha, type Theme } from "./theme";
 import { semanticColor, semanticOn } from "./semantic-colors";
 
 interface Card {
@@ -433,7 +433,7 @@ function RunBar(props: { theme: Theme; run: Run; hostLabel: string }) {
   const { t } = useTranslation(messages);
   return (
     <View style={{ gap: 6 }}>
-      {run.failure ? <Text style={{ color: semanticColor(theme, "failed"), fontSize: 12 }}>{run.failure}</Text> : null}
+      {run.failure ? <Text style={{ color: run.status === "canceled" ? runStatusColor(theme, run.status) : semanticColor(theme, "failed"), fontSize: 12 }}>{run.failure}</Text> : null}
       {workspaceKeptUntil(run) ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{t("panel.workspaceKept", { when: new Date(workspaceKeptUntil(run)!).toLocaleString() })}</Text> : null}
       {run.definition?.warning ? (
         <View accessibilityRole="alert" style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
@@ -834,7 +834,8 @@ function toneColor(theme: Theme, tone: RunTone): string {
     case "paused":
       return semanticColor(theme, "paused");
     case "failed":
-      return semanticColor(theme, "failed");
+    case "canceled":
+      return semanticColor(theme, tone);
     case "done":
       return semanticColor(theme, "done");
     case "seen":
@@ -920,7 +921,7 @@ function HistoryMenu(props: { theme: Theme; runs: Run[]; readRuns: string[]; onS
 /**
  * The card's runs as one dot per status, left of Start, most urgent first, with a count when
  * more than one: yellow and pulsing while a gate waits, blue and pulsing while running, red when
- * failed or canceled, green when done and not yet opened, grey once opened. The row keeps its
+ * failed, slate gray when canceled, green when done and not yet opened, grey once opened. The row keeps its
  * width however many runs there are. Pressing a dot opens the card on that status's first run.
  */
 function RunDots(props: { theme: Theme; runs: Run[]; readRuns: string[]; onOpen(run: Run): void }) {

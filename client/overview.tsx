@@ -255,6 +255,8 @@ function toneIcon(tone: Tone): string {
       return "CirclePause";
     case "failed":
       return "CircleX";
+    case "canceled":
+      return "CircleMinus";
     default:
       return "CircleCheck";
   }
@@ -294,7 +296,7 @@ function progressStatus(t: T, locale: string, run: RunSummary): { position: numb
   const marks = live.length > 0 ? live : [Math.min(done, (completed.at(-1) ?? -1) + 1)];
   const position = Math.max(...marks);
   const at = steps[position] ? stepTitle(steps[position]!) : t("cards.status.done");
-  if (run.status === "failed" || run.status === "canceled") return { position, marks, tone: "failed", status: t(run.status === "failed" ? "cards.status.failedAt" : "cards.status.canceledAt", { step: at }) };
+  if (run.status === "failed" || run.status === "canceled") return { position, marks, tone: run.status, status: t(run.status === "failed" ? "cards.status.failedAt" : "cards.status.canceledAt", { step: at }) };
   if (isPaused(run)) return { position, marks, tone: "paused", status: t("cards.status.pausedAt", { step: at }) };
   const gates = pendingGates(run);
   if (gates.length > 0) return { position, marks, tone: "waiting", status: t("cards.status.readyForYou", { steps: gates.map((gate) => stepTitleOf(run.playbook, gate.stepId)).join(", ") }) };
@@ -485,7 +487,8 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
     paused: runs.filter((run) => isPaused(run)).length,
     // Counted even when hidden, so new done runs are not missed.
     done: inScope.filter(isDone).length,
-    failed: runs.filter((run) => run.status === "failed" || run.status === "canceled").length,
+    failed: runs.filter((run) => run.status === "failed").length,
+    canceled: runs.filter((run) => run.status === "canceled").length,
   };
 
   const playbookSortOptions = PLAYBOOK_SORTS.map((sort) => ({ key: sort.key, label: t(`cards.playbookSort.${sort.key}.label`), hint: t(`cards.playbookSort.${sort.key}.hint`) }));
@@ -502,6 +505,12 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
               <>
                 {" · "}
                 <Text style={{ color: semanticColor(theme, "failed") }}>{counts.failed}</Text> {t("cards.summary.failed")}
+              </>
+            ) : null}
+            {counts.canceled > 0 ? (
+              <>
+                {" · "}
+                <Text style={{ color: semanticColor(theme, "canceled") }}>{counts.canceled}</Text> {t("cards.summary.canceled")}
               </>
             ) : null}
             {counts.done > 0 ? (
@@ -1172,6 +1181,7 @@ function ProjectHeader(props: { theme: Theme; label: string; counts: ProjectCoun
     { key: "waiting", count: counts.waiting, tone: "dependency" as const, text: t("cards.byProject.waiting", { count: counts.waiting }) },
     { key: "running", count: counts.running, tone: "running" as const, text: t("cards.byProject.running", { count: counts.running }) },
     { key: "failed", count: counts.failed, tone: "failed" as const, text: t("cards.byProject.failed", { count: counts.failed }) },
+    { key: "canceled", count: counts.canceled, tone: "canceled" as const, text: t("cards.byProject.canceled", { count: counts.canceled }) },
   ].filter((part) => part.count > 0);
   return (
     <Pressable
@@ -1393,6 +1403,7 @@ function stepTint(theme: Theme, tone: StepTone | undefined): string | undefined 
 function stateTint(theme: Theme, state: CollapseState): string | undefined {
   switch (state) {
     case "failed":
+    case "canceled":
     case "running":
     case "paused":
     case "dependency":
@@ -1416,6 +1427,7 @@ function GroupSummaryLine(props: { theme: Theme; summary: GroupSummary }) {
     { key: "dependency", count: summary.dependency, tone: "dependency" as const, text: t("cards.byProject.waiting", { count: summary.dependency }) },
     { key: "paused", count: summary.paused, tone: "paused" as const, text: t("cards.collapse.paused", { count: summary.paused }) },
     { key: "failed", count: summary.failed, tone: "failed" as const, text: t("cards.byProject.failed", { count: summary.failed }) },
+    { key: "canceled", count: summary.canceled, tone: "canceled" as const, text: t("cards.byProject.canceled", { count: summary.canceled }) },
     { key: "done", count: summary.done, tone: "done" as const, text: t("cards.collapse.done", { count: summary.done }) },
   ].filter((part) => part.count > 0);
   const waiting = summary.attention.filter((item) => item.state === "waiting").map((item) => item.title);
@@ -1664,19 +1676,19 @@ const LANES_SHOWN = 6;
 
 const LANE_RANK: Record<FanoutChildInfo["status"], number> = { running: 1, starting: 1, pending: 2, not_started: 3, failed: 3, canceled: 3, completed: 4 };
 
-/** A pass's counts: started, running, done (completed), failed (failed, canceled or never started). */
+/** A pass's counts: started, running, done (completed), canceled, and failed (failed or never started). */
 function fanoutCounts(children: FanoutChildInfo[]) {
   const count = (...statuses: FanoutChildInfo["status"][]) => children.filter((child) => statuses.includes(child.status)).length;
-  return { started: children.filter((child) => child.runId !== null).length, running: count("starting", "running"), waiting: count("pending"), done: count("completed"), failed: count("failed", "canceled", "not_started") };
+  return { started: children.filter((child) => child.runId !== null).length, running: count("starting", "running"), waiting: count("pending"), done: count("completed"), failed: count("failed", "not_started"), canceled: count("canceled") };
 }
 
 function countsText(t: T, children: FanoutChildInfo[], pool?: RunSummary["fanouts"][string]["pool"]): string {
   const counts = fanoutCounts(children);
   if (pool) {
     // A work pool grows: "started of total" would keep moving, so the counts are by state.
-    return [t("cards.counts.running", { count: counts.running }), t("cards.counts.done", { count: counts.done }), counts.waiting ? t("cards.counts.queued", { count: counts.waiting }) : "", counts.failed ? t("cards.counts.failed", { count: counts.failed }) : "", t("cards.counts.refills", { count: pool.refills }), pool.status === "stopped" ? t("cards.counts.refillStopped") : ""].filter(Boolean).join(" · ");
+    return [t("cards.counts.running", { count: counts.running }), t("cards.counts.done", { count: counts.done }), counts.waiting ? t("cards.counts.queued", { count: counts.waiting }) : "", counts.failed ? t("cards.counts.failed", { count: counts.failed }) : "", counts.canceled ? t("cards.counts.canceled", { count: counts.canceled }) : "", t("cards.counts.refills", { count: pool.refills }), pool.status === "stopped" ? t("cards.counts.refillStopped") : ""].filter(Boolean).join(" · ");
   }
-  return [t("cards.counts.started", { started: counts.started, total: children.length }), counts.running ? t("cards.counts.running", { count: counts.running }) : "", counts.waiting ? t("cards.counts.waiting", { count: counts.waiting }) : "", t("cards.counts.done", { count: counts.done }), counts.failed ? t("cards.counts.failed", { count: counts.failed }) : ""].filter(Boolean).join(" · ");
+  return [t("cards.counts.started", { started: counts.started, total: children.length }), counts.running ? t("cards.counts.running", { count: counts.running }) : "", counts.waiting ? t("cards.counts.waiting", { count: counts.waiting }) : "", t("cards.counts.done", { count: counts.done }), counts.failed ? t("cards.counts.failed", { count: counts.failed }) : "", counts.canceled ? t("cards.counts.canceled", { count: counts.canceled }) : ""].filter(Boolean).join(" · ");
 }
 
 /** The refill passes of a work pool, oldest first and never removed: what each was given and which items it added. */

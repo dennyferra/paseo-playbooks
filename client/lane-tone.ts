@@ -1,4 +1,4 @@
-export type LaneTone = "running" | "waiting" | "dependency" | "paused" | "done" | "seen" | "failed";
+import type { Tone } from "./run-line";
 
 export type LaneChildStatus = "pending" | "starting" | "running" | "completed" | "failed" | "canceled" | "not_started";
 
@@ -7,14 +7,15 @@ export type LaneChildStatus = "pending" | "starting" | "running" | "completed" |
  * The fan-out's own record of the child wins once it is final: an archived or unknown child run
  * must never turn a completed child hollow. The live run only refines a child still in flight.
  */
-export function laneTone(status: LaneChildStatus, runTone: LaneTone | null): LaneTone | null {
+export function laneTone(status: LaneChildStatus, runTone: Tone | null): Tone | null {
   switch (status) {
     case "completed":
       return "done";
     case "failed":
-    case "canceled":
     case "not_started":
       return "failed";
+    case "canceled":
+      return "canceled";
     case "running":
     case "starting":
       return runTone ?? "running";

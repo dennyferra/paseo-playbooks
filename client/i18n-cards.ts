@@ -8,6 +8,7 @@ export const cardsEn = {
     waiting: "{{count}} waiting",
     paused: "{{count}} paused",
     failed: "failed",
+    canceled: "canceled",
     done: "done",
   },
   ppm: {
@@ -57,6 +58,7 @@ export const cardsEn = {
     waiting: "{{count}} waiting",
     running: "{{count}} running",
     failed: "{{count}} failed",
+    canceled: "{{count}} canceled",
   },
   sortLabel: { playbooks: "Sort playbooks: {{current}}", runs: "Sort runs: {{current}}" },
   playbookSort: {
@@ -152,6 +154,7 @@ export const cardsEn = {
     queued: "{{count}} queued",
     done: "{{count}} done",
     failed: "{{count}} failed",
+    canceled: "{{count}} canceled",
     refills: "refills {{count}}",
     refillStopped: "refilling stopped",
   },
@@ -206,6 +209,7 @@ export const cardsFr = {
     waiting: "{{count}} en attente",
     paused: "{{count}} en pause",
     failed: "échouée(s)",
+    canceled: "annulée(s)",
     done: "terminée(s)",
   },
   ppm: {
@@ -255,6 +259,7 @@ export const cardsFr = {
     waiting: "{{count}} en attente",
     running: "{{count}} en cours",
     failed: "{{count}} en échec",
+    canceled: "{{count}} annulée(s)",
   },
   sortLabel: { playbooks: "Trier les playbooks : {{current}}", runs: "Trier les exécutions : {{current}}" },
   playbookSort: {
@@ -350,6 +355,7 @@ export const cardsFr = {
     queued: "{{count}} en file",
     done: "{{count}} terminées",
     failed: "{{count}} échouées",
+    canceled: "{{count}} annulées",
     refills: "recharges {{count}}",
     refillStopped: "recharge arrêtée",
   },
@@ -403,6 +409,7 @@ export const cardsZh = {
     waiting: "{{count}} 项等待中",
     paused: "{{count}} 项已暂停",
     failed: "失败",
+    canceled: "已取消",
     done: "已完成",
   },
   ppm: {
@@ -451,6 +458,7 @@ export const cardsZh = {
     waiting: "{{count}} 项等待中",
     running: "{{count}} 项运行中",
     failed: "{{count}} 项失败",
+    canceled: "{{count}} 项已取消",
   },
   sortLabel: { playbooks: "排序 playbook：{{current}}", runs: "排序运行：{{current}}" },
   playbookSort: {
@@ -544,6 +552,7 @@ export const cardsZh = {
     queued: "{{count}} 排队中",
     done: "{{count}} 已完成",
     failed: "{{count}} 失败",
+    canceled: "{{count}} 已取消",
     refills: "补充 {{count}} 次",
     refillStopped: "已停止补充",
   },

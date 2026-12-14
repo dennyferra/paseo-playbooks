@@ -1,5 +1,5 @@
 import { isDarkColor } from "./analytics-chart";
-import type { LaneTone } from "./lane-tone";
+import type { Tone } from "./run-line";
 
 /** Violet of a paused run: the host theme has none, so one per surface (contrast on its surface: about 7:1 dark, 5.7:1 light). */
 export const PAUSED_DARK = "#a78bfa";
@@ -17,4 +17,4 @@ export function pausedColor(surface: string): string {
 }
 
 /** Order of tones under "Status": what needs a look first. Paused sits right after running, before the ended runs. */
-export const TONE_RANK: Record<LaneTone, number> = { waiting: 0, running: 1, dependency: 2, paused: 3, failed: 4, done: 5, seen: 6 };
+export const TONE_RANK: Record<Tone, number> = { waiting: 0, running: 1, dependency: 2, paused: 3, failed: 4, canceled: 5, done: 6, seen: 7 };

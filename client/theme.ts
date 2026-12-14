@@ -89,7 +89,7 @@ export function runStatusTone(status: RunStatus): SemanticTone {
       return "done";
     case "failed":
     case "canceled":
-      return "failed";
+      return status;
     case "waiting_gate":
     case "boarding":
       return "waiting";

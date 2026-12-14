@@ -7,8 +7,9 @@ import type { Theme } from "./theme";
  * the theme's accent turns green in some themes, which made a running run look like a done one.
  * Only the light or dark variant follows the theme. Text, backgrounds, borders, buttons and links stay on theme colours.
  */
-export type { SemanticTone } from "../shared/workspace-badges";
-import type { SemanticTone } from "../shared/workspace-badges";
+import type { SemanticTone as WorkspaceTone } from "../shared/workspace-badges";
+
+export type SemanticTone = WorkspaceTone | "canceled";
 
 export interface ToneColors {
   /** Text, icon, border or fill of the tone. */
@@ -24,6 +25,7 @@ export const SEMANTIC_DARK: Readonly<Record<SemanticTone, ToneColors>> = {
   dependency: { color: DEPENDENCY_DARK, on: "#111111" },
   done: { color: "#3ecf8e", on: "#111111" },
   failed: { color: "#ff6b6b", on: "#111111" },
+  canceled: { color: "#a1aaba", on: "#111111" },
   paused: { color: PAUSED_DARK, on: "#111111" },
 };
 
@@ -34,6 +36,7 @@ export const SEMANTIC_LIGHT: Readonly<Record<SemanticTone, ToneColors>> = {
   dependency: { color: DEPENDENCY_LIGHT, on: "#ffffff" },
   done: { color: "#15803d", on: "#ffffff" },
   failed: { color: "#c92a2a", on: "#ffffff" },
+  canceled: { color: "#586478", on: "#ffffff" },
   paused: { color: PAUSED_LIGHT, on: "#ffffff" },
 };
 

@@ -18,7 +18,7 @@ import { formatSlowDuration, type SlowInfo } from "../shared/slow";
 import { messages } from "./i18n";
 import type { Tr } from "./tr";
 import { useNow } from "./now";
-import { agentBackground, gateBackground, stepTitle, nodeColor, nodeIcon, STEP_KINDS, type NodeState, type Theme } from "./theme";
+import { agentBackground, gateBackground, stepTitle, nodeColor, nodeIcon, runStatusColor, STEP_KINDS, type NodeState, type Theme } from "./theme";
 import { semanticColor } from "./semantic-colors";
 import { ScriptProgressBar } from "./script-progress";
 
@@ -418,11 +418,7 @@ function AfterTaskFrame(props: GraphProps & { available: number; task: AfterTask
   const color =
     !run || status === "pending"
       ? theme.colors.foregroundMuted
-      : status === "running"
-        ? semanticColor(theme, "running")
-        : status === "completed"
-          ? semanticColor(theme, "done")
-          : semanticColor(theme, "failed");
+      : runStatusColor(theme, status);
   const ended = run !== null && isTerminal(run.status);
   const label = !run
     ? task.trigger === "auto"
@@ -561,7 +557,7 @@ function Terminal(props: {
     : run?.status === "completed"
       ? semanticColor(theme, "done")
       : run?.status === "failed" || run?.status === "canceled"
-        ? semanticColor(theme, "failed")
+        ? runStatusColor(theme, run.status)
         : theme.colors.foregroundMuted;
   const label = start ? t("graph.terminal.start") : run?.status === "failed" ? t("graph.terminal.failed") : run?.status === "canceled" ? t("graph.terminal.canceled") : t("graph.terminal.end");
   const detail = names.length > 0 ? names.join(t("graph.sep")) : start ? t("graph.terminal.noInputs") : t("graph.terminal.noOutputs");

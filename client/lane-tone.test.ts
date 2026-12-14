@@ -9,9 +9,9 @@ describe("fan-out child tone", () => {
     expect(laneTone("completed", "running")).toBe("done");
   });
 
-  it("shows failed, canceled and not started children red without a run", () => {
+  it("distinguishes canceled children from failures without a run", () => {
     expect(laneTone("failed", null)).toBe("failed");
-    expect(laneTone("canceled", null)).toBe("failed");
+    expect(laneTone("canceled", null)).toBe("canceled");
     expect(laneTone("not_started", null)).toBe("failed");
   });
 
