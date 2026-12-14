@@ -10,6 +10,7 @@ import { parse as parseYaml, stringify as toYaml } from "yaml";
 import type { DismissedFinding, GateWaitCondition, PoolPass, AfterTask, AskChoice, Attempt, AttemptAgent, FanoutChild, FanoutState, Gate, GateDecider, Job, Playbook, RateHold, Run, RunDefinition, RunStep, RunWorktree, Step, Transition, VarValue, When } from "../shared/types";
 import { isActive, isUnavailableHold, isAgentlessAttempt, isFanoutAttempt, isManagerless, MAX_FANOUT_PAST, MAX_POOL_PASSES, isPaused, isPipeline, isStepDone, isStepLive, isTerminal, restartBlocker, runningAfterTasks } from "../shared/types";
 import { coerceValue, formatValue, type ListItem, lookup, parseDuration, parseList, renderTemplate, replaceRefs, resolveValue, singleRef, templateRefs } from "../shared/vars";
+import { stepPromptBindings, type StepPromptMaterial } from "./step-prompt-delta";
 
 export class EngineError extends Error {}
 
@@ -588,6 +589,7 @@ export interface StartedStep {
   attempt: Attempt;
   /** First prompt for the step agent: rendered step prompt, inputs, feedback and brief. */
   prompt: string;
+  material?: StepPromptMaterial;
 }
 
 /** Records a new attempt for a ready agent step. `guardUnarmed`: the readonly guard's starting snapshot could not be read. */
@@ -655,24 +657,31 @@ export function startAttempt(
   const rendered = renderTemplate(step.prompt, context).trim();
   if (rendered) sections.push(rendered);
   const reentry = step.reuseAgentOnReentry && n > 1;
-  if (Object.keys(values).length > 0 && (reentry || !step.prompt.includes("{{"))) {
+  const fullIncludesInputs = reentry || !step.prompt.includes("{{");
+  if (Object.keys(values).length > 0 && fullIncludesInputs) {
     sections.push(["Inputs:", ...Object.entries(values).map(([name, entry]) => `- ${name}: ${formatValue(entry.value)}`)].join("\n"));
   }
-  if (reentry) {
-    const saved = state.attempts.findLast((prior) => prior.savedOutputs && Object.keys(prior.savedOutputs).length > 0)?.savedOutputs;
-    if (saved) sections.push(["Latest saved outputs for this step:", ...Object.entries(saved).map(([name, value]) => `- ${name}: ${formatValue(value)}`)].join("\n"));
-  }
-  if (input.reportToken) sections.push(`This is attempt ${n}. Include attemptToken="${input.reportToken}" when you call report_step_result for this attempt.`);
+  const outputs = reentry ? state.attempts.findLast((prior) => prior.savedOutputs && Object.keys(prior.savedOutputs).length > 0)?.savedOutputs : undefined;
+  if (outputs) sections.push(["Latest saved outputs for this step:", ...Object.entries(outputs).map(([name, value]) => `- ${name}: ${formatValue(value)}`)].join("\n"));
+  const attemptNotice = input.reportToken ? `This is attempt ${n}. Include attemptToken="${input.reportToken}" when you call report_step_result for this attempt.` : `This is attempt ${n}.`;
+  if (input.reportToken) sections.push(attemptNotice);
+  const { feedback } = state;
+  const brief = input.brief.trim();
+  const material = step.reuseAgentOnReentry ? {
+    template: step.prompt, rendered, bindings: stepPromptBindings(step.prompt, context),
+    inputs: values, outputs: outputs ?? {}, fullIncludesInputs: Boolean(fullIncludesInputs),
+    feedback, brief, attempt: attemptNotice,
+  } : undefined;
   state.nextRetry = null;
-  if (state.feedback) sections.push(`Feedback to address (from the previous round):\n${state.feedback}`);
-  if (input.brief.trim()) sections.push(`Brief from the Playbook Manager:\n${input.brief.trim()}`);
+  if (feedback) sections.push(`Feedback to address (from the previous round):\n${feedback}`);
+  if (brief) sections.push(`Brief from the Playbook Manager:\n${brief}`);
   state.attempts.push(attempt);
   state.status = "running";
   state.feedback = null;
   log(run, input.now, "step_started", stepId, `attempt ${n}, agent ${input.agentId}`);
   if (input.guardUnarmed) log(run, input.now, "guard_not_armed", stepId, `attempt ${n}: the readonly guard is not armed: the checkout could not be read at the start of the step (even after retries), so its changes are not checked at the end`);
   attempt.prompt = sections.join("\n\n");
-  return { attempt, prompt: attempt.prompt };
+  return { attempt, prompt: attempt.prompt, ...(material ? { material } : {}) };
 }
 
 /**

@@ -74,6 +74,7 @@ import { JOB_TYPES, publicJobEvents } from "./job-events";
 import { FANOUT_TYPES } from "./fanout-events";
 import { gateListing, listAttention, type GateFilter } from "./overseer";
 import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDeciderPrompt, gateDeciderSystemPrompt, gateDecisionReminder, managerAfterRestart, managerKickoff, managerTakeover, managerWaitingNudge, MANAGER_WAKEUP_ROLE, reportReminder, resumeAfterRestart, silenceReminder, singletonKickoff, stepSystemPrompt, withPreamble } from "./prompts";
+import { fullPromptMaterial, stepPromptDelta, type StepPromptMaterial } from "./step-prompt-delta";
 import { askHumanText, choicesOfGate, describeCondition, isDeferred, isTracked, managerQuestionAnswer, needsReview, waitsForHuman } from "../shared/gates";
 import { PERMISSION_POLICY_BY } from "./engine";
 import { DENY_MESSAGE, describePermission, describeQuestion, policyText, type PermissionRequestLike } from "./permissions";
@@ -651,6 +652,9 @@ export class Runtime {
   private readonly busyManagers = new Set<string>();
   /** `run/step` whose agent is being created (the plugin's auto-start and the manager's start_step must not both create one). */
   private readonly startingSteps = new Set<string>();
+  private readonly stepPromptBaselines = new Map<string, Map<string, {
+    agentId: string; attempt: number; sessionId: string | null; material: StepPromptMaterial;
+  }>>();
   /** `run/step` of a ready agent step the plugin could not start by itself, with why: left to the manager. */
   private readonly autoStartFailed = new Map<string, string>();
   private readonly sandboxHandoffRetries = new Map<string, {
@@ -814,6 +818,7 @@ export class Runtime {
     // Capacity freed (a run ends or is archived, a step ends): held and paused runs are looked at again at once, not at the next 15 s timer.
     store.onChange((before, after) => {
       const running = (run: Run) => Object.values(run.steps).filter((state) => state.status === "running").length;
+      if (!isActive(after) || after.archivedAt) this.stepPromptBaselines.delete(after.id);
       if (isActive(before) && !isActive(after)) this.wakeDependents(after.id);
       // A run entering or leaving a dependency wait gives back or takes a place in the playbook cap (rate-limit.ts admittedRunIds).
       if ((runDependencyWait(before) === null) !== (runDependencyWait(after) === null)) this.kickLimits();
@@ -5491,6 +5496,7 @@ export class Runtime {
       });
     const resumeRef = reentry ? this.api().agents.ref(previous.agentId) : null;
     let fallbackReason: string | null = null;
+    let sessionId: string | null = null;
     if (resumeRef && previous) {
       if (previous.turnEnd !== "completed" || previous.infraFailure) {
         fallbackReason = "the previous turn did not finish normally";
@@ -5506,6 +5512,8 @@ export class Runtime {
           || (config.modeId !== undefined && prior.currentModeId !== config.modeId)
           || (config.thinkingOptionId !== undefined && prior.thinkingOptionId !== config.thinkingOptionId)) {
           fallbackReason = "the previous session's ownership or configuration changed";
+        } else {
+          sessionId = prior.runtimeInfo?.sessionId ?? null;
         }
       }
     }
@@ -5547,11 +5555,30 @@ export class Runtime {
       this.refreshAdmittedNeeds();
     }
     this.clearSandboxHandoffRetry(`${run.id}/${stepId}`);
+    const baseline = this.stepPromptBaselines.get(run.id)?.get(stepId);
+    const material = started.material;
+    const delta = reused && material && sessionId && baseline?.sessionId === sessionId &&
+      baseline.agentId === agent.id && baseline.attempt === previous?.n
+      ? stepPromptDelta(baseline.material, material) : null;
     const prompt = withPreamble(started.prompt, run);
+    // Keep the full prompt on the attempt. A replacement or daemon recovery has no delta baseline.
+    const send = async (target: typeof agent, continuation: string | null, identity: string | null) => {
+      await target.send(continuation === null ? prompt : withPreamble(continuation, run));
+      const current = this.store.get(run.id);
+      const attempt = current?.steps[stepId]?.attempts.at(-1);
+      if (!material || !current || !isActive(current) || current.archivedAt ||
+          attempt?.n !== attemptNo || attempt.agentId !== target.id) return;
+      const steps = this.stepPromptBaselines.get(run.id) ?? new Map();
+      steps.set(stepId, {
+        agentId: target.id, attempt: attemptNo, sessionId: identity,
+        material: continuation === null ? fullPromptMaterial(material) : material,
+      });
+      this.stepPromptBaselines.set(run.id, steps);
+    };
     if (reused) {
       // A transport error may arrive after acceptance. Replace the session only while the
       // attempt still belongs to it and has no report.
-      const refused = await agent.send(prompt).then(() => null, (error: unknown) => errorText(error));
+      const refused = await send(agent, delta, sessionId).then(() => null, (error: unknown) => errorText(error));
       if (refused === null) {
         await this.store.mutate(run.id, (current) => engine.noteEvent(current, "step_reentry_resumed", stepId, `attempt ${attemptNo}, agent ${agent.id}`, nowIso()));
       } else {
@@ -5581,7 +5608,7 @@ export class Runtime {
           if (replaced) {
             agent = fresh;
             if (step.archiveAgents !== false) await this.archiveStepAgent(oldId);
-            await agent.send(prompt).catch(async (error: unknown) => {
+            await send(fresh, null, null).catch(async (error: unknown) => {
               await this.onStepTurnEnded(run.id, fresh.id, "lost");
               throw error;
             });
@@ -5591,7 +5618,7 @@ export class Runtime {
         }
       }
     } else {
-      await agent.send(prompt);
+      await send(agent, null, null);
     }
     this.armTimeout(this.store.get(run.id)!, stepId);
     if (!reused && previous && step.archiveAgents !== false) await this.archiveStepAgent(previous.agentId);
@@ -7121,6 +7148,12 @@ export class Runtime {
     const found = engine.findAttemptByAgent(run, agentId);
     if (!found || run.steps[found.stepId]!.status !== "running") return;
     this.clearTimeout(agentId);
+    const baseline = this.stepPromptBaselines.get(runId)?.get(found.stepId);
+    if (turnEnd === "completed" && baseline?.agentId === agentId && baseline.attempt === found.attempt.n && baseline.sessionId === null) {
+      // A fresh provider thread may not have an identifier until its first turn has run.
+      const snapshot = await this.api().agents.ref(agentId).refresh().catch(() => null);
+      baseline.sessionId = snapshot?.agent.runtimeInfo?.sessionId ?? null;
+    }
     let lastMessage: string | null = null;
     let outOfTokens = false;
     if (!found.attempt.report) {
@@ -7370,7 +7403,8 @@ export class Runtime {
     const initialStep = this.stepRunOf(agentId);
     const initialAttempt = initialStep?.run.steps[initialStep.stepId]?.attempts.at(-1)?.n;
     // First, while the agent is idle: what follows may send it a new turn.
-    await this.sessions.reloadIfStale(this.api(), agentId, { known: this.isRunAgent(agentId) });
+    const reloaded = await this.sessions.reloadIfStale(this.api(), agentId, { known: this.isRunAgent(agentId) });
+    if (reloaded && initialStep) this.stepPromptBaselines.get(initialStep.run.id)?.delete(initialStep.stepId);
     await this.recordUsage(agentId);
     if (await this.onProjectPlaybooksManagerTurnEnded(agentId, parentAgentId, outcome).catch((error) => (console.error("[playbooks] ProjectPlaybooksManager turn handling failed:", errorText(error)), false))) return;
     const decider = this.deciderOf(agentId);

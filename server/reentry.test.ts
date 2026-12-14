@@ -17,7 +17,9 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function setup({ reuse, reuseReviewer = false, gate = false }: { reuse?: boolean; reuseReviewer?: boolean; gate?: boolean } = {}) {
+async function setup({ reuse, reuseReviewer = false, gate = false, draftPrompt = "Plan the change for {{ inputs.request }}." }: {
+  reuse?: boolean; reuseReviewer?: boolean; gate?: boolean; draftPrompt?: string;
+} = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "reentry-"));
   dirs.push(dir);
   const root = path.join(dir, ".paseo/plugins/playbooks");
@@ -30,7 +32,7 @@ steps:
   - id: draft
     role:
       name: implementer
-      prompt: "Plan the change for {{ inputs.request }}."
+      prompt: ${JSON.stringify(draftPrompt)}
       ${reuse === undefined ? "" : `reentry: { reuse_agent: ${reuse} }`}
     retries: 1
     inputs: [request]
@@ -56,17 +58,23 @@ ${gate ? `    gate: { question: "Approve?", choices: { approved: { label: Approv
   type Session = {
     id: string; workspaceId: string; labels: Record<string, string>; status: string;
     provider: string; model: string | null; currentModeId: string | null; archivedAt: string | null;
+    runtimeInfo: { sessionId: string | null };
   };
   const sessions = new Map<string, Session>();
   const archived: string[] = [];
   const sent = new Map<string, string[]>();
   const refuseSend = new Set<string>();
+  const refusedPrompts: string[] = [];
   const metadata = { "kubernetes-sandbox.execution": { connectionId: "original" } };
   const ref = (id: string) => ({
     id,
     refresh: async () => ({ agent: sessions.get(id) ?? { id, status: "idle", provider: "claude", model: null } }),
     send: async (prompt: string) => {
-      if (refuseSend.has(id)) throw new Error("session could not open");
+      if (refuseSend.has(id)) {
+        refusedPrompts.push(prompt);
+        throw new Error("session could not open");
+      }
+      await runtime.sessions.noteOpened(id);
       sent.set(id, [...(sent.get(id) ?? []), prompt]);
     },
     archive: async () => {
@@ -79,7 +87,7 @@ ${gate ? `    gate: { question: "Approve?", choices: { approved: { label: Approv
   const create = async ({ config, labels }: { config: { provider: string; modeId?: string }; labels: Record<string, string> }) => {
     const id = `agent-${sessions.size + 1}`;
     const [provider, ...model] = config.provider.split("/");
-    sessions.set(id, { id, workspaceId, labels, provider: provider!, model: model.join("/"), currentModeId: config.modeId ?? null, status: "idle", archivedAt: null });
+    sessions.set(id, { id, workspaceId, labels, provider: provider!, model: model.join("/"), currentModeId: config.modeId ?? null, status: "idle", archivedAt: null, runtimeInfo: { sessionId: `thread-${id}` } });
     return ref(id);
   };
   const workspace = { id: workspaceId, projectId: "p", workspaceDirectory: dir, metadata };
@@ -106,7 +114,7 @@ ${gate ? `    gate: { question: "Approve?", choices: { approved: { label: Approv
     await runtime.onTurnEnded(agentId, "completed");
     await runtime.completeStep(managerId, runId, stepId, { outcome, ...(stepId === "draft" ? { outputs: { plan: "Saved plan" } } : {}) });
   };
-  return { runtime, store, runId, managerId, start, submit, finish, draft, getRun, sessions, sent, archived, metadata, refuseSend };
+  return { runtime, store, runId, managerId, start, submit, finish, draft, getRun, sessions, sent, archived, metadata, refuseSend, refusedPrompts };
 }
 
 describe("agent step re-entry", () => {
@@ -123,7 +131,8 @@ describe("agent step re-entry", () => {
     await run.finish("review", reviewer, "changes", "Add a rollback test");
 
     expect(await run.start("draft")).toMatchObject({ agentId: author, attempt: 2 });
-    expect(run.sent.get(author)![1]).toContain("database change");
+    expect(run.sent.get(author)![1]).not.toContain("database change");
+    expect(run.draft().prompt).toContain("Plan the change for database change.");
     expect(run.sent.get(author)![1]).toContain("Saved plan");
     expect(run.sent.get(author)![1]).toContain("Add a rollback test");
     expect(run.draft()).toMatchObject({ n: 2, endedAt: null, report: null, turnEnd: null });
@@ -190,9 +199,79 @@ describe("agent step re-entry", () => {
     expect(starter.attempt).toBe(2);
     expect(starter.agentId).not.toBe(author);
     expect(run.sent.get(author)).toHaveLength(1);
+    if (reason === "send refused") {
+      expect(run.refusedPrompts).toHaveLength(1);
+      expect(run.refusedPrompts[0]).not.toContain("Plan the change for");
+      expect(run.refusedPrompts[0]).toContain("Add tests");
+    }
+    expect(run.sent.get(starter.agentId)![0]).toContain("Plan the change for database change.");
+    expect(run.sent.get(starter.agentId)![0]).toContain(run.draft().prompt);
     expect(run.sent.get(starter.agentId)![0]).toContain("Saved plan");
     expect(run.sent.get(starter.agentId)![0]).toContain("Add tests");
     expect(run.getRun().history).toContainEqual(expect.objectContaining({ type: "step_reentry_fallback", stepId: "draft" }));
+  });
+
+  it("sends successive deltas, preserving changing bindings and naming duplicate feedback once", async () => {
+    const run = await setup({ reuseReviewer: true });
+    const author = (await run.start("draft")).agentId;
+    const feedback = "Add a rollback test";
+    await run.runtime.report(author, { outcome: "success", summary: "Drafted", outputs: { plan: feedback } });
+    await run.runtime.onTurnEnded(author, "completed");
+    await run.runtime.completeStep(run.managerId, run.runId, "draft", { outcome: "success", outputs: { plan: feedback } });
+    const reviewer = (await run.start("review")).agentId;
+    await run.finish("review", reviewer, "changes", feedback);
+    await run.store.mutate(run.runId, (current) => { current.inputs.request = feedback; });
+
+    expect(await run.start("draft")).toMatchObject({ agentId: author, attempt: 2 });
+    const second = run.sent.get(author)![1]!;
+    const secondToken = run.draft().reportToken!;
+    expect(second).toContain(secondToken);
+    expect(second).not.toContain("Plan the change for");
+    expect(second).toContain(`inputs.request: ${feedback}`);
+    expect(second).toContain("saved output plan: (same text as inputs.request)");
+    expect(second).toContain("Feedback to address (from the previous round):\n(same text as inputs.request)");
+    expect(second.split(feedback)).toHaveLength(2);
+    expect(run.draft().prompt).toContain(`Plan the change for ${feedback}.`);
+
+    await run.runtime.report(author, { outcome: "success", summary: "Revised", outputs: { plan: feedback } }, null, secondToken);
+    await run.runtime.onTurnEnded(author, "completed");
+    await run.runtime.completeStep(run.managerId, run.runId, "draft", { outcome: "success", outputs: { plan: feedback } });
+    expect((await run.start("review")).agentId).toBe(reviewer);
+    await run.finish("review", reviewer, "changes", "Confirm timing");
+    expect(await run.start("draft")).toMatchObject({ agentId: author, attempt: 3 });
+    const third = run.sent.get(author)![2]!;
+    expect(third).toContain("Confirm timing");
+    expect(third).toContain(run.draft().reportToken!);
+    expect(third).not.toContain(secondToken);
+    expect(third).not.toContain(feedback);
+    expect(third).not.toContain("Plan the change for");
+    expect(await run.submit(author, secondToken)).toMatchObject({ isError: true });
+  });
+
+  it("rerenders a changed binding inside a command", async () => {
+    const run = await setup({ draftPrompt: "Run `review {{ inputs.request }}` now." });
+    const author = (await run.start("draft")).agentId;
+    await run.finish("draft", author, "success", "Drafted", { plan: "Plan" });
+    const reviewer = (await run.start("review")).agentId;
+    await run.finish("review", reviewer, "changes", "Repeat the check");
+    await run.store.mutate(run.runId, (current) => { current.inputs.request = "new-target"; });
+
+    expect(await run.start("draft")).toMatchObject({ agentId: author, attempt: 2 });
+    expect(run.sent.get(author)![1]).toContain("Run `review new-target` now.");
+    expect(run.sent.get(author)![1]).not.toContain("review database change");
+  });
+
+  it.each(["new thread", "unknown thread"])("uses a full prompt when the same agent handle has a %s", async (reason) => {
+    const run = await setup();
+    const author = (await run.start("draft")).agentId;
+    await run.finish("draft", author, "success", "Drafted", { plan: "Plan" });
+    const reviewer = (await run.start("review")).agentId;
+    await run.finish("review", reviewer, "changes", "Add tests");
+    run.sessions.get(author)!.runtimeInfo.sessionId = reason === "new thread" ? "replacement-thread" : null;
+
+    expect(await run.start("draft")).toMatchObject({ agentId: author, attempt: 2 });
+    expect(run.sent.get(author)![1]).toContain(run.draft().prompt);
+    expect(run.sent.get(author)![1]).toContain("Plan the change for database change.");
   });
 
   it("keeps the existing archive, fresh start and report contract with the explicit opt-out", async () => {
