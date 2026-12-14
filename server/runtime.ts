@@ -3641,7 +3641,9 @@ export class Runtime {
             break;
           }
           // Started by someone else meanwhile: nothing failed.
-          if (this.store.get(run.id)?.steps[stepId]?.status !== "ready" || this.startingSteps.has(key)) continue;
+          const current = this.store.get(run.id);
+          if (!current || !isActive(current) || isPaused(current) ||
+              current.steps[stepId]?.status !== "ready" || this.startingSteps.has(key)) continue;
           if (await this.deferSandboxHandoff(run.id, stepId, error)) continue;
           this.autoStartFailed.set(key, errorText(error));
           console.error(`[playbooks] could not start "${stepId}" of ${run.id} by itself:`, errorText(error));
@@ -3736,7 +3738,9 @@ export class Runtime {
               if ((error.hold.kind === "pace" || error.hold.kind === "headroom") && run.playbook.steps.some((step) => run.steps[step.id]?.status === "ready" && this.canPaceFallback(run, step))) continue;
               break;
             }
-            if (this.store.get(runId)?.steps[stepId]?.status === "ready" &&
+            const current = this.store.get(runId);
+            if (!current || !isActive(current) || isPaused(current)) break;
+            if (current.steps[stepId]?.status === "ready" &&
                 await this.deferSandboxHandoff(runId, stepId, error)) continue;
             await this.stopRunByPlugin(runId, `step "${stepId}" could not start: ${errorText(error)}`);
           }
@@ -5495,6 +5499,31 @@ export class Runtime {
     if (this.startingSteps.has(startKey)) throw new UserError(`step "${stepId}" is being started right now (the plugin starts ready agent steps by itself)`);
     this.startingSteps.add(startKey);
     try {
+      if (isActive(run)) {
+        const workspace = await this.lookupWorkspace(run.workspaceId);
+        const execution = workspace?.metadata?.["kubernetes-sandbox.execution"];
+        if (typeof execution === "object" && execution !== null &&
+            "connectionId" in execution && typeof execution.connectionId === "string" &&
+            "profile" in execution && typeof execution.profile === "string") {
+          const assertCurrent = () => {
+            const current = this.store.get(runId);
+            if (!current || !isActive(current) || isPaused(current) || current.steps[stepId]?.status !== "ready") {
+              throw new UserError("the step is no longer waiting to start");
+            }
+          };
+          try {
+            // Terminal probes use the same sandbox route without starting a provider.
+            await this.awaitVerifiedWorkspace(run.workspaceId, undefined, assertCurrent, 5_000);
+          } catch (error) {
+            if (error instanceof WorkspaceReadinessTimeout) {
+              assertCurrent();
+              throw new SandboxHandoffPending("The sandbox is still preparing.", { cause: error });
+            }
+            throw error;
+          }
+          assertCurrent();
+        }
+      }
       const chosen = model ?? run.steps[stepId]?.nextModel ?? this.routedStepModel(run, step);
       const start: PaceStart = { stepId, pinned: chosen !== undefined };
       const held = await this.rateCheck(run, startKey, true, start);
