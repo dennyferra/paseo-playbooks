@@ -1,0 +1,10 @@
+title: After an upstream run
+hidden: true
+inputs:
+  upstream_run: { type: string, required: true }
+start:
+  after:
+    - run: { id: "{{ inputs.upstream_run }}", outcome: success }
+steps:
+  - id: review
+    role: { name: doc_reviewer }

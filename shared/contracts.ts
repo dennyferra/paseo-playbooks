@@ -1,3 +1,4 @@
+import { LaunchBlockerSchema, StartAfterSchema } from "./start-conditions";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { AnalyticsSchema } from "./analytics";
@@ -99,6 +100,7 @@ export const admissionStatusRpc = defineRpc({
 export const startRun = defineRpc({
   name: "runs.start",
   input: z.object({
+    after: StartAfterSchema.optional(),
     workspaceId: z.string(),
     /** With an empty `workspaceId`: the project with no workspace to start in; the run always gets a new workspace (`agentId` and `sameWorkspace` are ignored). */
     project: ProjectCheckoutSchema.optional(),
@@ -126,6 +128,7 @@ export const startRun = defineRpc({
       /** The agent was busy: it receives the kickoff when its current turn ends. */
       queued: z.boolean().default(false),
     }),
+    z.object({ status: z.literal("deferred"), workspaceId: z.null(), runId: z.string(), blockers: z.array(LaunchBlockerSchema) }),
     z.object({ status: z.literal("preparing"), workspaceId: z.string(), runId: z.string() }),
     z.object({ status: z.literal("duplicate"), runId: z.string(), message: z.string() }),
   ]),
@@ -306,6 +309,8 @@ export const overviewStateRpc = defineRpc({
       waiting: z.boolean(),
       error: z.string().nullable(),
       dismissible: z.boolean().default(false),
+      deferred: z.enum(["deferred", "blocked"]).optional(),
+      blockers: z.array(LaunchBlockerSchema).default([]),
     })).default([]),
   }),
 });

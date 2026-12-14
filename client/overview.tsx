@@ -437,6 +437,8 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
   const inScope = inProject.filter((run) => !scope || run.workspaceId === scope);
   const launches = (overview.launches ?? []).filter((launch) =>
     (!project || launch.projectId === project) && (!scope || launch.workspaceId === scope));
+  const deferred = launches.filter((launch) => launch.deferred);
+  const reservations = launches.filter((launch) => !launch.deferred);
   const isDone = (run: RunSummary) => run.status === "completed" && !isActive(run);
   // Done runs, opened or not, are listed with Show done; everything else (working, waiting, failed) always.
   const runs = inScope.filter((run) => showDone || !isDone(run)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -659,10 +661,12 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           </Raised>
         ) : null}
 
-        {launches.length > 0 ? (
+        {deferred.length > 0 ? <DeferredLaunchRows theme={theme} launches={deferred} /> : null}
+
+        {reservations.length > 0 ? (
           <LaunchReservations
             theme={theme}
-            launches={launches}
+            launches={reservations}
             onOpenWorkspace={onOpenWorkspace}
             onOpenAgent={onOpenAgent}
           />
@@ -725,7 +729,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           />
         ))}
 
-        {overview.runs && groups.length === 0 ? (
+        {overview.runs && groups.length === 0 && deferred.length === 0 ? (
           <View style={{ alignItems: "center", gap: 8, paddingVertical: 32 }}>
             <Icon name="Workflow" size={28} color={theme.colors.foregroundMuted} />
             {overview.runs.length === 0 ? (
@@ -1201,6 +1205,38 @@ function ProjectHeader(props: { theme: Theme; label: string; counts: ProjectCoun
         </Text>
       ))}
     </Pressable>
+  );
+}
+
+function DeferredLaunchRows({ theme, launches }: {
+  theme: Theme;
+  launches: NonNullable<ReturnType<typeof useOverview>["launches"]>;
+}) {
+  const { t } = useTranslation(messages);
+  const dismiss = useRpc(dismissLaunchRpc);
+  const refresh = useStoreRefresh();
+  const toast = useToast();
+
+  return (
+    <View style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8 }}>
+      {launches.map(({ runId, playbook, deferred, blockers }, index) => (
+        <View key={runId} style={{ flexDirection: "row", alignItems: "flex-start", gap: 12, padding: 12, borderTopWidth: index ? 1 : 0, borderColor: theme.colors.border }}>
+          <View style={{ flex: 1, gap: 4 }}>
+            <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>{playbook}</Text>
+            <Text selectable style={{ color: theme.colors.foregroundMuted }}>
+              {deferred === "blocked" ? t("cards.launch.blocked") : t("cards.launch.deferred")} · {runId}
+            </Text>
+            {blockers.map(({ ref, detail }, index) => (
+              <Text key={index} selectable style={{ color: theme.colors.foregroundMuted }}>{ref} · {detail}</Text>
+            ))}
+          </View>
+          <Button theme={theme} label={t("cards.launch.dismiss")} onPress={() => {
+            void dismiss({ runId }).then(refresh)
+              .catch((error: unknown) => toast.error(error instanceof Error ? error.message : String(error)));
+          }} />
+        </View>
+      ))}
+    </View>
   );
 }
 

@@ -1494,3 +1494,15 @@ mean duration of its last `runs` (default 10, at least 3) completed runs of the 
 - `subscribe_events` with type `step.slow` (scoped, like the other step events): one message when a running step
   first goes past the threshold (measured every 30 s; not repeated, and not announced for steps already slow when the
   daemon restarts). A slow step is often stuck: read its agent with `read_agent_conversation` before nudging it.
+
+
+### Start prerequisites
+
+Set `start: { after: [...] }` on a standalone playbook that must wait before
+creating its workspace. Conditions use launch inputs and must all pass.
+`{ run: { id: "{{ inputs.upstream_run }}", outcome: terminal } }` accepts
+any terminal result. Use `outcome: success` to require completion.
+`{ check: { name: anyshift-prs, inputs: { own: "{{ inputs.pr_urls }}" } } }`
+requires an operator-installed check on the daemon. A deferred start returns
+the reserved run ID. Use `get_run` with that ID to see blockers, and Dismiss
+in the Runs list to cancel an unclaimed reservation.

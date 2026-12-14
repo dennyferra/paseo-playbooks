@@ -100,7 +100,8 @@ export function StartForm(props: {
   const defaultPriority = playbookPriority(playbook);
   const [priority, setPriority] = useState(() => draftOf(defaultPriority));
   const [priorityHint, setPriorityHint] = useState(false);
-  const current = props.target === "current";
+  const deferred = Boolean(playbook.startAfter?.length);
+  const current = props.target === "current" && !deferred;
   /** A manager.mode: none playbook has no agent to choose: the plugin drives it, in this workspace for the "current" target. */
   const managerless = playbook.managerMode === "none";
   /** The current agent: the most recent agent of the workspace that manages no active run. */
@@ -141,7 +142,7 @@ export function StartForm(props: {
         playbook: playbook.id,
         inputs,
         force,
-        sameWorkspace: props.target === "agent" || (current && managerless),
+        sameWorkspace: !deferred && (props.target === "agent" || (current && managerless)),
         ...(props.target === "workspace" && sanitizeWorkspaceName(workspaceName) ? { workspaceName: sanitizeWorkspaceName(workspaceName)! } : {}),
         ...(canOverrideExecution && execution ? { executionId: execution.id } : {}),
         ...(agentId ? { agentId } : {}),
@@ -149,6 +150,11 @@ export function StartForm(props: {
       });
       if (result.status === "duplicate") {
         setDuplicate(result.message);
+        return;
+      }
+      if (result.status === "deferred") {
+        toast.show(t("form.waitingForPrerequisites"));
+        props.onClose();
         return;
       }
       if (result.status === "preparing") {

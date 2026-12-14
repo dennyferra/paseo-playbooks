@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { StartAfterSchema } from "./start-conditions";
 import { stepTiming } from "./slow";
 import { stepWaitedMs } from "./wait";
 
@@ -623,6 +624,7 @@ export const PlaybookSchema = z.object({
     })
     .default({}),
   /** `manager.mode`: `none` = no manager agent, the plugin drives the run. Unset on runs from before it (= always_on). */
+  startAfter: StartAfterSchema.optional(),
   managerMode: ManagerModeSchema.default(DEFAULT_MANAGER_MODE),
   /** How long an exhausted `provider/model` is skipped before it is tried again (`providers.exhausted_for`), in ms. */
   exhaustedForMs: z.number().default(DEFAULT_EXHAUSTED_FOR_MS),

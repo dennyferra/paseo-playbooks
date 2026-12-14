@@ -1,3 +1,4 @@
+import { StartAfterSchema } from "../shared/start-conditions";
 import { createHash } from "node:crypto";
 import { SlowIndex, slowEntries, slowEntry } from "./slow";
 import { elapsedMs, type SlowInfo } from "../shared/slow";
@@ -17,7 +18,7 @@ import { conversationText } from "./conversation";
 import { attentionText } from "./overseer";
 import { PROJECT_PLAYBOOKS_MANAGER_LABEL, PROJECT_PLAYBOOKS_MANAGER_PROJECT_LABEL } from "./project_manager";
 import { MANAGER_PROTOCOL, managerAddedText, worktreePreamble } from "./prompts";
-import { UserError, canonicalJson, type FollowUpLaunch, type ModelChoice, type RefreshResult, type Runtime } from "./runtime";
+import { DeferredStart, UserError, canonicalJson, type FollowUpLaunch, type ModelChoice, type RefreshResult, type Runtime } from "./runtime";
 
 function ok(text: string, structuredContent?: unknown): AgentToolResult {
   return structuredContent === undefined ? { text } : { text, structuredContent };
@@ -28,6 +29,7 @@ async function guard(fn: () => Promise<AgentToolResult>): Promise<AgentToolResul
   try {
     return await fn();
   } catch (error) {
+    if (error instanceof DeferredStart) return ok(`Reserved run ${error.launch.runId}. Waiting for start prerequisites.`, error.launch);
     if (!(error instanceof UserError) && !(error instanceof engine.EngineError)) console.error("[playbooks] tool failed:", error);
     return { isError: true, text: error instanceof Error ? error.message : String(error) };
   }
@@ -478,6 +480,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
         "Create a run of a playbook with its own Playbook Manager: you do not manage it, you follow it through your event subscription and list_runs. Where it starts depends on the playbook. A playbook with `isolation: { mode: worktree }` starts IN YOUR WORKSPACE (or in workspaceId) in the run's private worktree, so several runs share the workspace and show in its Playbook panel; pass newWorkspace: true to force a new workspace instead. Any other playbook ALWAYS starts in a NEW workspace (a new branch off the configured workspace.base, otherwise off the current branch or workspaceId's), never joining yours or an existing one; newWorkspace: false is refused for it. A Project Playbooks Manager doing a normal launch omits workspaceId and newWorkspace. The plugin resolves the verified origin default branch and provisions the single run workspace. Creating a separate base workspace is unnecessary. Supply workspaceId only when intentionally using a specific existing checkout. New-workspace manager launches wait briefly for preflight and manager startup. If startup is pending, use get_run with the reserved run id to confirm the final outcome. Other launch modes may return the workspace immediately. IDEMPOTENT: starting a playbook with the same inputs as a run that is still active (or still being created) in the project does NOT create a second run: the existing run is returned with reused: true (override: allow_duplicate: true; ended runs are never reused). Pass a request_id to reconcile the same launch after a timeout or plugin reload. The only other exception: a Playbook Manager the plugin created for a run, which creates that run in its own reserved workspace by calling this with no workspace arguments.",
       input: z.object({
         playbook: z.string().describe("Playbook id (its file name without .yaml)"),
+        after: StartAfterSchema.optional().describe("Additional prerequisites for a new-workspace launch."),
         inputs: z.record(z.string(), VarValueSchema).default({}).describe("Playbook inputs by name"),
         name: z
           .string()
@@ -549,7 +552,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           .default(true)
           .describe("Start the run's ready agent steps right away, as start_step would with no brief (default true). false: leave them ready; with workspaceId or a ProjectPlaybooksManager, the new manager then waits to be told to start them"),
       }),
-      execute: ({ playbook, inputs, name, newWorkspace: requested, workspaceId, repo, baseRef, autoStart, workspaceName, forJob, replaces, replaceReason, priority, quota, managerAgentId, attachToCaller, managerTarget, notifyOnCompletion, allow_duplicate: allowDuplicate, request_id: requestId, waitForPreflightMs }, { agent }) =>
+      execute: ({ playbook, inputs, after, name, newWorkspace: requested, workspaceId, repo, baseRef, autoStart, workspaceName, forJob, replaces, replaceReason, priority, quota, managerAgentId, attachToCaller, managerTarget, notifyOnCompletion, allow_duplicate: allowDuplicate, request_id: requestId, waitForPreflightMs }, { agent }) =>
         guard(async () => {
           const quotaExempt = quota?.exempt === true;
           const requestKeyFor = (fingerprint: string) => requestId ? {
@@ -558,6 +561,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           } : undefined;
           if (Boolean(repo) !== Boolean(baseRef)) throw new UserError("Pass repo and baseRef together.");
           const checkout = repo && baseRef ? { repo, baseRef } : undefined;
+          if (after?.length && (managerAgentId || attachToCaller || checkout || replaces || requested === false)) throw new UserError("Start prerequisites require a standalone new-workspace launch.");
           if (managerAgentId || attachToCaller || checkout) {
             if (managerAgentId && attachToCaller) throw new UserError("Choose managerAgentId or attachToCaller.");
             if (workspaceId || requested === true || workspaceName || forJob || replaces || name) {
@@ -587,7 +591,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           }
           if (managerTarget) throw new UserError("managerTarget requires attachToCaller or managerAgentId.");
           if (notifyOnCompletion) throw new UserError("notifyOnCompletion requires an attached manager.");
-          const fingerprint = canonicalJson({ playbook, inputs, workspaceId: workspaceId ?? null, newWorkspace: requested ?? null, workspaceName: workspaceName ?? null, name: name ?? null, autoStart, priority, quotaExempt, forJob, replaces, replaceReason, allowDuplicate: allowDuplicate === true });
+          const fingerprint = canonicalJson({ playbook, inputs, after, workspaceId: workspaceId ?? null, newWorkspace: requested ?? null, workspaceName: workspaceName ?? null, name: name ?? null, autoStart, priority, quotaExempt, forJob, replaces, replaceReason, allowDuplicate: allowDuplicate === true });
           const requestKey = requestKeyFor(fingerprint);
           const saved = requestKey && await runtime.readInPlaceLaunch(requestKey);
           if (requestKey) {
@@ -600,7 +604,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           // A ProjectPlaybooksManager has no workspace to start in: only an explicit workspaceId.
           const reserved = !project_manager && !workspaceId && runtime.hasReservationFor(agent.workspaceId, playbook, inputs);
           const target = workspaceId ?? (project_manager ? null : agent.workspaceId);
-          const inPlace = !reserved && requested !== true && target !== null && (await runtime.isIsolatedPlaybook(target, playbook));
+          const inPlace = !after?.length && !reserved && requested !== true && target !== null && (await runtime.isIsolatedPlaybook(target, playbook));
           if (saved && (!inPlace || saved.workspaceId !== target)) throw new UserError("The original in-place request_id must be resumed in its original workspace with worktree isolation.");
           if (requested === false && !reserved && !inPlace)
             throw new UserError(
@@ -627,6 +631,9 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
             const managerText = (started: { managerAgentId: string }) => (started.managerAgentId ? `its own Playbook Manager (${started.managerAgentId})` : "no Playbook Manager (manager.mode: none): the plugin drives it");
             const describeLaunch = async (initial: NonNullable<Awaited<ReturnType<Runtime["launchForRequest"]>>>, reused: boolean) => {
               const result = await runtime.waitForLaunch(initial, waitForPreflightMs ?? 5_000);
+              if (result.status === "deferred" || result.status === "blocked" || result.status === "dismissed") {
+                return ok(`Launch ${result.runId} is ${result.status}. See get_run for launch status.`, { ...result, reused });
+              }
               const failed = result.status === "failed" || result.status === "recovery-required";
               const message = failed
                 ? `Launch ${result.runId} is ${result.status}: ${result.error ?? "inspect the workspace for details"}`
@@ -646,6 +653,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
                 let acknowledged = false;
                 const background = newWorkspace && !replaces ? {
                   requestKey,
+                  after,
                   ...(followUp ? { followUp } : {}),
                   acknowledge: (result: Parameters<typeof describeLaunch>[0]) => {
                     acknowledged = true;
@@ -656,8 +664,8 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
                   const started = inPlace
                     ? await runtime.startPlaybookInWorkspace(agent, { playbook, inputs, workspaceId: target!, newWorkspace: false, autoStart, priority, quotaExempt, requestKey: attaches ? undefined : requestKey, ...dupOpts })
                     : workspaceId || project_manager
-                      ? await runtime.startPlaybookInWorkspace(agent, { playbook, inputs, workspaceId, newWorkspace: true, autoStart, workspaceName, priority, quotaExempt, ...dupOpts }, background)
-                      : await runtime.startPlaybookElsewhere(agent, playbook, inputs, workspaceName, priority, quotaExempt, Boolean(replaces) || allowDuplicate === true, background, autoStart);
+                      ? await runtime.startPlaybookInWorkspace(agent, { playbook, inputs, workspaceId, newWorkspace: true, autoStart, workspaceName, priority, quotaExempt, ...dupOpts }, replaces ? { forbidDeferred: true } : background)
+                      : await runtime.startPlaybookElsewhere(agent, playbook, inputs, workspaceName, priority, quotaExempt, Boolean(replaces) || allowDuplicate === true, replaces ? { forbidDeferred: true } : background, autoStart);
                   if (started.status === "duplicate") {
                     return ok(
                       `NOT started again: ${started.message} It is run ${started.runId} (status ${started.runStatus}${started.workspaceId ? `, workspace ${started.workspaceId}` : ""}): reused, no second run was created. Follow it with get_run / list_runs. Pass allow_duplicate: true only if you really want another run with the same inputs.`,

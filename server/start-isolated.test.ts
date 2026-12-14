@@ -1,4 +1,4 @@
-import { access, cp, mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { access, readFile, cp, mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -627,5 +627,84 @@ describe("start_playbook parameters", () => {
     expect(start.input.safeParse({ playbook: "x", allow_duplicate: true, request_id: "a" }).success).toBe(true);
     expect(start.input.safeParse({ playbook: "x", request_id: "" }).success).toBe(false);
     expect(start.description).toMatch(/list_runs/);
+  });
+});
+
+describe("deferred starts", () => {
+  async function queueFixture() {
+    const fixture = await setup();
+    const { dir } = fixture;
+    await git(dir, ["init", "-b", "main"]);
+    await git(dir, ["add", ".paseo"]);
+    await git(dir, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Playbooks"]);
+    return fixture;
+  }
+
+  it("preserves the reservation and its typed inputs across reload, and remembers dismissal", async () => {
+    const { call, dir, newWorkspaces, runtime, store, paseo } = await queueFixture();
+    const input = {
+      playbook: "plain", inputs: { n: "release" }, request_id: "ship-child",
+      after: [{ run: { id: "run_abcd12", outcome: "success" } }],
+    };
+    const accepted = await call("agent", "ws-user", input);
+    expect(accepted.structuredContent).toMatchObject({ status: "deferred", workspaceId: null });
+    const runId = accepted.structuredContent!.runId!;
+    await runtime.reconcileDeferredStarts();
+    expect(newWorkspaces).toHaveLength(0);
+    const journal = path.join(dir, "launch-intents", "jobs", `${runId}.json`);
+    expect(JSON.parse(await readFile(journal, "utf8"))).toMatchObject({
+      status: "deferred", runId, reservation: { playbook: { id: "plain" }, inputs: { n: "release" } },
+    });
+    await runtime.dispose();
+    const restored = new Runtime(store, { autoStartAgents: false, debounceMs: 0 });
+    runtimes.push(restored);
+    await restored.attach(paseo as never);
+    await restored.reconcileDeferredStarts();
+    expect(await restored.overviewLaunches()).toEqual([expect.objectContaining({ runId, deferred: "deferred", dismissible: true })]);
+    expect((await call("agent", "ws-user", input, restored)).structuredContent).toMatchObject({ runId, reused: true });
+    await restored.dismissLaunch(runId);
+    expect(await restored.overviewLaunches()).toEqual([]);
+    expect(JSON.parse(await readFile(journal, "utf8"))).toMatchObject({ status: "dismissed", runId });
+    expect((await call("agent", "ws-user", input, restored)).structuredContent).toMatchObject({ runId, status: "dismissed", reused: true });
+    expect(newWorkspaces).toHaveLength(0);
+  });
+
+  it("lets a dismissal win against a check that has already started", async () => {
+    const { call, dir, newWorkspaces, runtime } = await queueFixture();
+    const check = path.join(dir, "check");
+    await writeFile(check, `#!/bin/sh
+touch checking
+while [ ! -f release-check ]; do sleep 0.05; done
+printf '%s' '{"status":"ready"}'
+`, { mode: 0o700 });
+    await writeFile(path.join(dir, "start-checks.json"), JSON.stringify({ fixture: check }));
+    const launch = await call("agent", "ws-user", {
+      playbook: "plain", after: [{ check: { name: "fixture", inputs: {} } }],
+    });
+    const runId = launch.structuredContent!.runId!;
+    await vi.waitFor(() => access(path.join(dir, "checking")));
+    await runtime.dismissLaunch(runId);
+    await writeFile(path.join(dir, "release-check"), "");
+    await runtime.reconcileDeferredStarts();
+    expect(await runtime.pendingLaunch(runId)).toMatchObject({ status: "dismissed" });
+    expect(newWorkspaces).toHaveLength(0);
+  });
+
+  it("blocks success prerequisites for canceled runs and admits terminal prerequisites exactly once", async () => {
+    const { call, dir, runtime, store, newWorkspaces } = await queueFixture();
+    const playbook = (await loadPlaybooks(dir, { projectId: "p" })).entries.find(({ id }) => id === "plain")!.playbook!;
+    const upstream = engine.newRun({ id: "run_abcd12", playbook, workspaceId: "ws-user", workspaceDir: dir, projectId: "p", branch: "main", managerAgentId: "agent", inputs: {}, now: new Date().toISOString() });
+    await store.create({ ...upstream, status: "canceled" });
+    const launch = async (outcome: "success" | "terminal") =>
+      (await call("agent", "ws-user", { playbook: "plain", inputs: { n: outcome }, after: [{ run: { id: upstream.id, outcome } }] })).structuredContent!.runId!;
+    const blocked = await launch("success");
+    await runtime.reconcileDeferredStarts();
+    expect(await runtime.pendingLaunch(blocked)).toMatchObject({ status: "blocked" });
+    expect(newWorkspaces).toHaveLength(0);
+    const ready = await launch("terminal");
+    await vi.waitFor(() => expect(newWorkspaces).toHaveLength(1));
+    await expect(runtime.dismissLaunch(ready)).rejects.toThrow("Provisioning already claimed");
+    await runtime.reconcileDeferredStarts();
+    expect(newWorkspaces).toHaveLength(1);
   });
 });

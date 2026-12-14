@@ -28,6 +28,19 @@ afterEach(async () => {
 });
 
 describe("loadPlaybooks", () => {
+  it("loads deferred start conditions and validates input references", async () => {
+    const template = (field: string) => `inputs: { upstream: { type: string } }
+start: { after: [{ run: { id: "{{ inputs.${field} }}" } }] }
+steps: [{ id: draft, role: { name: implementer } }]
+`;
+    const dir = await workspace({ "good.yaml": template("upstream"), "bad.yaml": template("typo") });
+    const { entries } = await loadPlaybooks(dir);
+    expect(entries.find(({ id }) => id === "good")?.playbook?.startAfter).toEqual([
+      { run: { id: "{{ inputs.upstream }}", outcome: "success" } },
+    ]);
+    expect(entries.find(({ id }) => id === "bad")?.errors.join(" ")).toContain("inputs.typo");
+  });
+
   it.each([
     ["", true],
     [", reentry: { reuse_agent: true }", true],

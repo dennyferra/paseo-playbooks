@@ -119,6 +119,7 @@ validation rules.
 
 - [Overview](OVERVIEW.md) (also in [French](OVERVIEW.fr.md) and [Simplified Chinese](OVERVIEW.zh-CN.md))
 - [Getting started](https://playbooks.paseo.lerenn.dev/getting-started.html)
+- [Deferred start prerequisites](docs/deferred-start.md)
 - [Format reference](https://playbooks.paseo.lerenn.dev/reference.html#playbook)
 - [How it works](https://playbooks.paseo.lerenn.dev/how-it-works.html)
 - [Project Playbooks Manager reference](https://playbooks.paseo.lerenn.dev/reference.html#project_manager)

@@ -1,4 +1,6 @@
 import { constants } from "node:fs";
+import { StartAfterSchema } from "../shared/start-conditions";
+import { startConditionRefs } from "./start-checks";
 import { access, mapLimit, prefetch, readdir, readFile, stat, withReadScope } from "./fsio";
 import { displayCached, displayKey } from "./display-cache";
 import path from "node:path";
@@ -927,6 +929,8 @@ const RawPlaybookSchema = z.object({
       })
       .strict()
       .optional(),
+    /** Conditions applied before provisioning a standalone launch workspace. */
+    start: z.object({ after: StartAfterSchema }).strict().optional(),
     workspace: RawWorkspaceSchema.optional(),
     auto_archive: RawAutoArchiveSchema.optional(),
     isolation: RawIsolationSchema.optional(),
@@ -2845,6 +2849,14 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
   }
   if (pb.warden?.pr_checks !== undefined) err("`warden.pr_checks` only applies in defaults/main.yaml: it looks at the project's pull requests, not at one run");
   const warden = resolveWarden(pb.warden, defaults.wardenConfig ?? DEFAULT_WARDEN, "warden", err);
+  if (pb.start) {
+    if (pb.singleton) err("start.after applies only to standalone new-workspace launches.");
+    for (const ref of startConditionRefs(pb.start.after)) {
+      if (!ref.startsWith("inputs.") || !Object.hasOwn(pb.inputs ?? {}, ref.slice("inputs.".length))) {
+        err(`start.after references an unknown launch input: ${ref}`);
+      }
+    }
+  }
   let managerMode: ManagerMode = defaults.managerMode ?? DEFAULT_MANAGER_MODE;
   if (pb.manager?.mode !== undefined) {
     const parsedMode = parseManagerMode(pb.manager.mode);
@@ -2876,6 +2888,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     quotaLimits: defaults.quotaLimits ?? {},
     ...(pb.pacing ? { paceOnHold: pb.pacing.on_hold } : {}),
     managerMode,
+    ...(pb.start ? { startAfter: pb.start.after } : {}),
     exhaustedForMs: (defaults.providers?.exhausted_for ? parseDuration(defaults.providers.exhausted_for) : null) ?? DEFAULT_EXHAUSTED_FOR_MS,
     onExhausted: defaults.providers?.on_exhausted ?? "fail",
     maxWaitMs: (defaults.providers?.max_wait ? parseDuration(defaults.providers.max_wait) : null) ?? null,

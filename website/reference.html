@@ -412,6 +412,17 @@ role: { name: implementer, agent: { tier: worker, mode: bypassPermissions } }</c
 <p class="file">Example: defaults/main.yaml or a playbook</p>
 <pre><code>permissions: { on_request: escalate }</code></pre>
 
+<h2 id="start-prerequisites">Start prerequisites</h2>
+<p>Use <code>start.after</code> to defer a standalone run until all prerequisites are ready.
+The Runs list shows blockers and offers Dismiss before provisioning is claimed.
+A <code>run</code> condition can require success or any terminal outcome.
+A <code>check</code> condition names an operator-installed evaluator and passes launch inputs.</p>
+<pre><code>start:
+  after:
+    - run: { id: "{{ inputs.upstream_run }}", outcome: success }
+    - check: { name: anyshift-prs, inputs: { own: "{{ inputs.pr_urls }}" } }
+</code></pre>
+
 <h2 id="isolation">Isolated runs</h2>
 <p>To keep a run in the caller's workspace while creating its worktree from another local Git checkout, pass <code>repo</code> (absolute daemon path) and <code>baseRef</code> (branch, tag or commit) to <code>start_playbook</code>. Use the same arguments with <code>validate_playbooks</code> to preview the pinned commit and playbook definition. Preflight fetches an explicit <code>origin/&lt;branch&gt;</code> before pinning it.</p>
 <p>By default a run works in its workspace's checkout, so a workspace holds one active run. With <code>isolation: worktree</code> (a playbook field, or a default in <code>defaults/main.yaml</code>) the plugin creates a git worktree for each run under <code>$PASEO_HOME/plugin-data/lerenn/paseo-playbooks/worktrees/&lt;runId&gt;</code>, on a new branch <code>playbooks/&lt;playbook&gt;-&lt;id&gt;</code> off a freshly fetched <code>origin/&lt;base&gt;</code> (<code>base</code> defaults to the project's default branch). When the run ends, the worktree is removed, except when the run failed and <code>workspace.keep_failed</code> is true (the default), which keeps it for inspection for 24 hours after the failure, or until the volume is at least 85% used if that comes first. It is also kept when it has uncommitted changes or when the isolation guard fired, and a branch with commits on no remote is always kept; see Cleanup below.</p>

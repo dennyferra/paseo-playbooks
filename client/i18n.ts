@@ -52,6 +52,7 @@ export const messages = defineTranslations({
       },
       form: {
         runPlaybook: "Run Playbook",
+        waitingForPrerequisites: "Run queued. Waiting for prerequisites.",
         waitingForWorkspace: "Waiting for the workspace before starting the Playbook Manager…",
         managerPreparing: "Waiting for workspace",
         managerStarting: "Starting manager",
@@ -262,6 +263,7 @@ export const messages = defineTranslations({
       },
       form: {
         runPlaybook: "Lancer un playbook",
+        waitingForPrerequisites: "Lancement en attente des prérequis.",
         waitingForWorkspace: "En attente de l’espace de travail avant le démarrage du gestionnaire…",
         managerPreparing: "En attente de l’espace de travail",
         managerStarting: "Démarrage du gestionnaire",
@@ -471,6 +473,7 @@ export const messages = defineTranslations({
       },
       form: {
         runPlaybook: "运行 Playbook",
+        waitingForPrerequisites: "已排队，等待启动条件。",
         waitingForWorkspace: "正在等待工作区就绪，然后启动剧本管理器…",
         managerPreparing: "正在等待工作区",
         managerStarting: "正在启动管理器",
