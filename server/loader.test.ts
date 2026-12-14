@@ -75,13 +75,27 @@ describe("loadPlaybooks", () => {
 
   it.each([
     'role: { name: implementer, route: { provider: claude, model: "{{ inputs.missing }}" } }',
-    'role: { name: implementer, route: { provider: claude, model: opus, mode: auto } }',
+    'role: { name: implementer, route: { provider: claude, model: opus, mode: "{{ inputs.missing }}" } }',
+    'role: { name: implementer, route: { provider: claude, model: opus, require_mode: "true" } }',
     'gate: { question: OK?, route: { provider: claude, model: opus } }',
     'role: { name: implementer }, route: { provider: claude, model: opus }',
   ])("rejects malformed or misplaced role routing", async (step) => {
     const dir = await workspace({ "route.yaml": `steps: [{ id: route, ${step} }]\n` });
     const [entry] = (await loadPlaybooks(dir)).entries;
     expect(entry!.errors.join("\n")).toContain("route");
+  });
+
+  it("loads routed modes and explicit provider fallbacks alongside string fallbacks", async () => {
+    const dir = await workspace({
+      "defaults/main.yaml": "providers: { fallback: [claude/claude-haiku-5-5, { provider: codex, model: gpt-5.5, mode: auto }] }\n",
+      "route.yaml": "steps: [{ id: work, role: { name: implementer, route: { provider: codex, model: gpt-5.5, mode: auto, require_mode: true } } }]\n",
+    });
+    const [entry] = (await loadPlaybooks(dir)).entries;
+    expect(entry?.errors).toEqual([]);
+    expect(entry?.playbook).toMatchObject({
+      steps: [{ route: { mode: "auto", require_mode: true } }],
+      fallback: ["claude/claude-haiku-5-5", { provider: "codex", model: "gpt-5.5", mode: "auto" }],
+    });
   });
 
   it("loads the example PR playbook with wiring resolved", async () => {

@@ -15,7 +15,7 @@ type PaseoApi = PluginHandlerContext["paseo"];
 import type { AdmissionStatus, RunPriorityView, ScriptOutput, UsageReading } from "../shared/types";
 import type { DismissedFinding, GateWaitCondition } from "../shared/types";
 import { dismissRefusal, findingSignature, normalizeFindingFile, normalizeFindingText, normalizePr } from "./findings";
-import type { AgentSettings, AgentTarget, Attempt, DependencyBlocker, FanoutChild as FanoutChildState, PoolPass as PoolPassState, Gate, Job, Playbook, Run, RunDefinition, RunWorktree, Step, VarValue, WardenFinding } from "../shared/types";
+import type { AgentSettings, AgentTarget, Attempt, DependencyBlocker, FanoutChild as FanoutChildState, PoolPass as PoolPassState, Gate, Job, Playbook, ProviderFallback, Run, RunDefinition, RunWorktree, Step, VarValue, WardenFinding } from "../shared/types";
 import { addUsage, DependencyBlockerSchema, ScriptProgressSchema, type ScriptProgress, isUnavailableHold, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_PERMISSION_POLICY, runDependencyWait, workspaceKeptUntil } from "../shared/types";
 import { attemptWaitedMs, closeAttemptWait } from "../shared/wait";
 import { UsageLedger } from "./usage-ledger";
@@ -182,6 +182,7 @@ interface PaceFallback {
   provider: string;
   model: string;
   reason: string;
+  explicitMode?: boolean;
 }
 
 interface PaceStart {
@@ -193,6 +194,7 @@ interface PaceStart {
 export interface ModelChoice {
   target: string;
   thinking?: string;
+  mode?: string;
 }
 
 /** Splits `provider/model` at its first slash (model ids may contain more). */
@@ -205,6 +207,19 @@ function splitTarget(entry: string): [string, string] {
 function inheritTarget(base: AgentTarget, provider: string, model: string): AgentTarget {
   const same = base.provider === provider;
   return { provider, model, ...(same && base.mode ? { mode: base.mode } : {}), ...(same && base.thinking ? { thinking: base.thinking } : {}) };
+}
+
+function providerFallbacks(own: Array<{ target: AgentTarget; provider: string; model: string | undefined }>, fallback: readonly ProviderFallback[]) {
+  const seen = new Set(own.map(({ provider, model }) => `${provider}/${model}`));
+  const base = { ...own[0]!.target, provider: own[0]!.provider };
+  return fallback.flatMap((entry) => {
+    const [provider, model] = typeof entry === "string" ? splitTarget(entry) : [entry.provider, entry.model];
+    const key = `${provider}/${model}`;
+    if (seen.has(key)) return [];
+    seen.add(key);
+    const target = { ...inheritTarget(base, provider, model), ...(typeof entry === "string" ? {} : entry) };
+    return [{ target, provider, model, explicitMode: typeof entry !== "string" && entry.mode !== undefined }];
+  });
 }
 
 /** Provider, model and mode of `project_manager.subagents`: the archive options are not agent settings. */
@@ -2937,7 +2952,7 @@ export class Runtime {
     const context = this.planContext(config);
     const candidates = this.rateCandidates(current);
     const exhausted = engine.activeExhausted(current);
-    for (const { target, provider, model } of targets) {
+    for (const { target, provider, model, explicitMode } of targets) {
       if (!model || exhausted.includes(`${provider}/${model}`) || blocks.has(`${provider}/${model}`)) continue;
       const probe = context.probe(provider, current);
       if (probe.state !== "ok" || probe.rooms.length === 0 || probe.rooms.some((room) => roomHeadroom(room) <= context.reserved(provider, room.id))) continue;
@@ -2952,7 +2967,7 @@ export class Runtime {
       const est = plan.admitted.get(current.id);
       if (!est) continue;
       if (startKey) this.reservedQuota.set(`pace-start:${startKey}`, { runId: current.id, est, spent: {}, at: Date.now(), endedAt: null });
-      return { target, provider, model, reason: hold.reason };
+      return { target, provider, model, reason: hold.reason, explicitMode };
     }
     return null;
   }
@@ -5320,7 +5335,11 @@ export class Runtime {
     };
     const provider = render("provider", step.route.provider);
     const model = render("model", step.route.model);
-    return { target: `${provider}/${model}`, ...(step.route.thinking ? { thinking: render("thinking", step.route.thinking) } : {}) };
+    return {
+      target: `${provider}/${model}`,
+      ...(step.route.thinking ? { thinking: render("thinking", step.route.thinking) } : {}),
+      ...(step.route.mode ? { mode: render("mode", step.route.mode) } : {}),
+    };
   }
 
   async startStep(managerId: string, runId: string, stepId: string, brief: string, model?: ModelChoice): Promise<{ agentId: string; attempt: number; target: string; skipped?: string[] }> {
@@ -5358,7 +5377,7 @@ export class Runtime {
     const skips: string[] = [];
     const tools = isManagerless(run) ? MANAGERLESS_STEP_TOOL_NAMES : STEP_TOOL_NAMES;
     const config = fallback
-      ? this.configForStepTarget(step.id, fallback, tools)
+      ? await this.configForStepTarget(step, fallback, tools)
       : await this.stepAgentConfig(run, step, tools, chosen ? await this.checkModel(chosen) : undefined, skips);
     const restoredWorktree = Boolean(run.worktree && (run.worktree.state !== "active" || !existsSync(run.worktree.path)));
     if (restoredWorktree) {
@@ -5522,17 +5541,9 @@ export class Runtime {
         target.model ??
         (index === 0 && manager?.agent.provider === provider ? manager?.agent.model ?? undefined : undefined) ??
         (provider === DEFAULT_PROVIDER ? DEFAULT_MODEL : undefined);
-      return { target, provider, model };
+      return { target, provider, model, explicitMode: index > 0 && target.mode !== undefined };
     });
-    // `providers.fallback`: after the role's own chain, skipping targets already in it.
-    const seen = new Set(own.map((candidate) => `${candidate.provider}/${candidate.model}`));
-    const extra = (run.playbook.fallback ?? [])
-      .filter((entry) => !seen.has(entry) && seen.add(entry))
-      .map((entry) => {
-        const [provider, model] = splitTarget(entry);
-        return { target: inheritTarget({ ...own[0]!.target, provider: own[0]!.provider }, provider, model), provider, model: model as string | undefined };
-      });
-    return [...own, ...extra];
+    return [...own, ...providerFallbacks(own, run.playbook.fallback ?? [])];
   }
 
   /**
@@ -5557,7 +5568,8 @@ export class Runtime {
     if (choice.thinking && (requireThinkingMetadata || found.thinkingOptions) && !found.thinkingOptions?.some((option) => option.id === choice.thinking)) {
       throw new UserError(`thinking "${choice.thinking}": ${provider}/${found.id} offers ${found.thinkingOptions?.map((option) => option.id).join(", ") || "no listed thinking options"}`);
     }
-    return { target: `${provider}/${found.id}`, ...(choice.thinking ? { thinking: choice.thinking } : {}) };
+    if (choice.mode) await this.checkProviderMode(provider, choice.mode);
+    return { ...choice, target: `${provider}/${found.id}` };
   }
 
   private async checkProviderMode(provider: string, mode: string): Promise<void> {
@@ -5577,7 +5589,7 @@ export class Runtime {
     }, target.provider, MANAGER_TOOL_NAMES));
   }
 
-  private async stepAgentConfig(run: Run, step: Pick<Step, "id" | "agent">, tools = STEP_TOOL_NAMES, override?: ModelChoice, notes?: string[]) {
+  private async stepAgentConfig(run: Run, step: Pick<Step, "id" | "agent" | "route">, tools = STEP_TOOL_NAMES, override?: ModelChoice, notes?: string[]) {
     const skipped = engine.activeExhausted(run);
     // The first target not out of tokens (or whose delay has passed) and whose provider's usage is below the threshold; if none is, the primary (it fails over, waits or fails to the manager as before).
     const candidates = await this.stepCandidates(run, step);
@@ -5595,13 +5607,20 @@ export class Runtime {
       // The manager's model: the step's mode and thinking carry over only on the same provider.
       const [provider, id] = splitTarget(override.target);
       const base = inheritTarget({ ...candidates[0]!.target, provider: candidates[0]!.provider }, provider, id);
-      chosen = { target: override.thinking ? { ...base, thinking: override.thinking } : base, provider, model: id };
+      chosen = {
+        target: { ...base, ...(override.thinking ? { thinking: override.thinking } : {}), ...(override.mode ? { mode: override.mode } : {}) },
+        provider, model: id, explicitMode: false,
+      };
     }
-    return this.configForStepTarget(step.id, chosen, tools);
+    return this.configForStepTarget(step, chosen, tools);
   }
 
-  private configForStepTarget(stepId: string, { target, provider, model }: { target: AgentTarget; provider: string; model: string | undefined }, tools: string[]) {
-    if (!model) throw new UserError(`step "${stepId}": no model for provider "${provider}"; set agent.model in the playbook`);
+  private async configForStepTarget(step: Pick<Step, "id" | "route">, { target, provider, model, explicitMode }: { target: AgentTarget; provider: string; model: string | undefined; explicitMode?: boolean }, tools: string[]) {
+    if (!model) throw new UserError(`step "${step.id}": no model for provider "${provider}"; set agent.model in the playbook`);
+    if (step.route?.require_mode && !target.mode) {
+      throw new UserError(`step "${step.id}" requires an explicit mode for "${provider}/${model}" (role.route.require_mode)`);
+    }
+    if (target.mode && (explicitMode || step.route?.require_mode)) await this.checkProviderMode(provider, target.mode);
     const config: AgentConfig = { provider: `${provider}/${model}` };
     if (target.mode) config.modeId = target.mode;
     if (target.thinking) config.thinkingOptionId = target.thinking;
@@ -7086,8 +7105,11 @@ export class Runtime {
     const skips: string[] = [];
     try {
       config = await this.stepAgentConfig(probe, step, STEP_TOOL_NAMES, undefined, skips);
-    } catch {
-      config = { provider: exhausted };
+    } catch (error) {
+      const refusal = `The fallback for step "${stepId}" could not start: ${errorText(error)}`;
+      await this.store.mutate(runId, (current) => engine.markExhausted(current, stepId, exhausted, nowIso(), refusal));
+      await this.enqueue(runId, [refusal]);
+      return false;
     }
     // Every target of the chain is out: marked exhausted by a failure, or at the usage threshold.
     let chain: string[] = [];
@@ -7654,12 +7676,7 @@ export class Runtime {
       const provider = target.provider ?? DEFAULT_PROVIDER;
       return { target, provider, model: target.model ?? (provider === DEFAULT_PROVIDER ? DEFAULT_MODEL : undefined) };
     });
-    const seen = new Set(own.map((candidate) => `${candidate.provider}/${candidate.model}`));
-    const extra = (playbook.fallback ?? []).filter((entry) => !seen.has(entry) && seen.add(entry)).map((entry) => {
-      const [provider, model] = splitTarget(entry);
-      return { target: inheritTarget({ ...own[0]!.target, provider: own[0]!.provider }, provider, model), provider, model };
-    });
-    const all = [...own, ...extra];
+    const all = [...own, ...providerFallbacks(own, playbook.fallback ?? [])];
     // `manager_recovery.fallback` (opt-in): the last resort of a recovery, after the manager's own chain.
     if (recoveryFallback && !all.some((candidate) => candidate.provider === recoveryFallback.provider && candidate.model === recoveryFallback.model)) {
       all.push({ target: inheritTarget({ ...own[0]!.target, provider: own[0]!.provider }, recoveryFallback.provider, recoveryFallback.model), provider: recoveryFallback.provider, model: recoveryFallback.model });
@@ -8663,14 +8680,7 @@ export class Runtime {
       const provider = target.provider ?? DEFAULT_PROVIDER;
       return { target, provider, model: target.model ?? (provider === DEFAULT_PROVIDER ? DEFAULT_MODEL : undefined) };
     });
-    const seen = new Set(own.map((candidate) => `${candidate.provider}/${candidate.model}`));
-    const extra = (providers?.fallback ?? [])
-      .filter((entry) => !seen.has(entry) && seen.add(entry))
-      .map((entry) => {
-        const [provider, model] = splitTarget(entry);
-        return { target: inheritTarget({ ...own[0]!.target, provider: own[0]!.provider }, provider, model), provider, model: model as string | undefined };
-      });
-    const all = [...own, ...extra];
+    const all = [...own, ...providerFallbacks(own, providers?.fallback ?? [])];
     const providerNames = [...new Set(all.map((candidate) => candidate.provider))];
     const catalogs = new Map(await Promise.all(providerNames.map(async (provider) => [provider, await this.projectManagerModels(provider)] as const)));
     const selectable = all.filter(({ provider, model }) => model && catalogs.get(provider)?.some(

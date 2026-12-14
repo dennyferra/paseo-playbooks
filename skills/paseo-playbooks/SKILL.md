@@ -148,12 +148,13 @@ step > role > playbook > `defaults/main.yaml` > the manager's own provider and m
 Any mode is allowed; an unset mode uses the provider's default.
 
 To use a model chosen by an earlier step, wire its outputs as step inputs and use a
-`role.route` block. The plugin checks the resolved provider, model and optional thinking option
-when the step starts. An explicit `start_step` override takes precedence.
+`role.route` block. The plugin checks the resolved provider, model and optional thinking and mode
+when the step starts. Set `require_mode: true` to require a valid mode on the selected target.
+An explicit `start_step` override takes precedence and can include its own `mode`.
 
 ```yaml
-inputs: [provider, model]
-role: { name: implementer, route: { provider: "{{ inputs.provider }}", model: "{{ inputs.model }}" } }
+inputs: [provider, model, mode]
+role: { name: implementer, route: { provider: "{{ inputs.provider }}", model: "{{ inputs.model }}", mode: "{{ inputs.mode }}", require_mode: true } }
 ```
 
 A tier is a block of `provider`, `model`, `mode` and `thinking` (all optional) defined once under `tiers:`.
@@ -188,9 +189,9 @@ over, waits (`on_exhausted: wait`, until the earliest reset time the provider wi
 or fails as above. `providers: { usage: { check: false } }` turns it off. Because usage is per host, a new run
 also skips a full provider from the start, while `run.exhausted` (failures) stays per run.
 
-`providers.fallback` (a list of `provider/model`) is appended to every step agent's and manager's chain, after its
+`providers.fallback` (a list of `provider/model` strings or `{ provider, model, mode?, thinking? }` targets) is appended to every step agent's and manager's chain, after its
 tier's own entries (duplicates skipped), so a role with a single model still moves on when it runs out.
-A fallback keeps the role's `mode` and `thinking` only on the same provider. Out of tokens is detected
+A fallback can supply its own `mode` or `thinking`. An omitted setting carries over only on the same provider. Out of tokens is detected
 on a failed turn (its error text) and on a turn that ends on the provider's short notice as its last
 message (Claude Code's "You've hit your weekly limit · resets …"); the patterns are in `server/quota.ts`.
 

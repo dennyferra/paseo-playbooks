@@ -36,6 +36,15 @@ export const AgentTargetSchema = z.object({
 });
 export type AgentTarget = z.infer<typeof AgentTargetSchema>;
 
+/** Project fallback shorthand or an explicit provider target with its own settings. */
+export const ProviderFallbackSchema = z.union([z.string(), AgentTargetSchema.extend({
+  provider: z.string().regex(/^[^/\s]+$/),
+  model: z.string().regex(/^\S+$/),
+  mode: z.string().trim().min(1).optional(),
+  thinking: z.string().trim().min(1).optional(),
+}).strict()]);
+export type ProviderFallback = z.infer<typeof ProviderFallbackSchema>;
+
 export const AgentSettingsSchema = AgentTargetSchema.extend({
   /** Targets tried, in order, after this one when its provider is out of tokens (the rest of a multi-entry tier). */
   fallback: z.array(AgentTargetSchema).optional(),
@@ -336,6 +345,10 @@ export const StepRouteSchema = z.object({
   model: z.string().min(1),
   /** Thinking option ID or a template over declared step inputs. */
   thinking: z.string().min(1).optional(),
+  /** Mode ID or a template over declared step inputs. */
+  mode: z.string().min(1).optional(),
+  /** Refuse to start when the selected target has no explicit mode. */
+  require_mode: z.boolean().optional(),
 }).strict();
 
 export const StepSchema = z.object({
@@ -616,7 +629,7 @@ export const PlaybookSchema = z.object({
   /** How long a step waits at most for a provider to recover (`providers.max_wait`), in ms; null = no limit. */
   maxWaitMs: z.number().nullable().default(null),
   /** `provider/model` targets every step agent falls back to, after its own chain (`providers.fallback`). */
-  fallback: z.array(z.string()).default([]),
+  fallback: z.array(ProviderFallbackSchema).default([]),
   /** Whether a target whose provider's usage is at the threshold is skipped before it is used (`providers.usage.check`). */
   usageCheck: z.boolean().default(true),
   /** The percentage of a usage window at which a target is skipped (`providers.usage.threshold`). */
@@ -1007,7 +1020,7 @@ export const RunStepSchema = z.object({
   /** When the step started waiting for a free `concurrency` slot of its block (orders the queue). */
   queuedAt: z.string().nullable().default(null),
   /** The `model` restart_run gave for this step: its next attempt runs on it unless start_step passes its own. Null when none. */
-  nextModel: z.object({ target: z.string(), thinking: z.string().optional() }).nullable().default(null),
+  nextModel: z.object({ target: z.string(), thinking: z.string().optional(), mode: z.string().optional() }).nullable().default(null),
 });
 export type RunStep = z.infer<typeof RunStepSchema>;
 

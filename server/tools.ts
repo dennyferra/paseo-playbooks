@@ -129,19 +129,21 @@ function worktreeView(run: Run) {
 
 /** When the manager passes `model`, in the tool descriptions. */
 const MODEL_USE =
-  "model (optional): a provider/model (see list_providers and list_models) for this attempt only, instead of the role's model and its fallbacks; thinking: one of that model's thinking options. The step's mode and thinking carry over only on the same provider. Pass it only when the role's model cannot run (out of tokens, unavailable) or the human asks for another model; the plugin already fails over on its own when the role has fallbacks.";
+  "model (optional): a provider/model (see list_providers and list_models) for this attempt only, instead of the role's model and its fallbacks. Supply thinking and mode for the selected target as needed. The step's mode and thinking carry over only on the same provider. Pass it only when the role's model cannot run (out of tokens, unavailable) or the human asks for another model; the plugin already fails over on its own when the role has fallbacks.";
 
 const ModelArgs = {
   model: z.string().optional().describe("provider/model for this attempt only, e.g. claude/claude-opus-5-5 (list_models)"),
   thinking: z.string().optional().describe("Thinking option of that model (with model only)"),
+  mode: z.string().trim().min(1).optional().describe("Mode ID of that provider (with model only)"),
 };
 
-function modelChoice(model: string | undefined, thinking: string | undefined): ModelChoice | undefined {
+function modelChoice(model: string | undefined, thinking: string | undefined, mode?: string): ModelChoice | undefined {
   if (!model?.trim()) {
     if (thinking) throw new UserError("thinking only applies with model");
+    if (mode) throw new UserError("mode only applies with model");
     return undefined;
   }
-  return { target: model.trim(), ...(thinking ? { thinking } : {}) };
+  return { target: model.trim(), ...(thinking ? { thinking } : {}), ...(mode ? { mode } : {}) };
 }
 
 /** Per attempt, the models its agents ran on, oldest first (an attempt from before this history shows its last one). */
@@ -707,9 +709,9 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
       name: "start_step",
       description: `Start a ready agent step as a subagent. The plugin renders the step prompt and inputs; your brief adds context they lack. ${MODEL_USE}`,
       input: z.object({ runId: IdArg, stepId: z.string(), brief: z.string().default("").describe("Short brief for the step agent"), ...ModelArgs }),
-      execute: ({ runId, stepId, brief, model, thinking }, { agent }) =>
+      execute: ({ runId, stepId, brief, model, thinking, mode }, { agent }) =>
         guard(async () => {
-          const started = await runtime.startStep(agent.id, runId, stepId, brief, modelChoice(model, thinking));
+          const started = await runtime.startStep(agent.id, runId, stepId, brief, modelChoice(model, thinking, mode));
           return ok(
             `Step "${stepId}" attempt ${started.attempt} started on ${started.target} (agent ${started.agentId}).${started.skipped?.length ? ` Skipped by provider usage: ${started.skipped.join("; ")}.` : ""} End your turn; you will be woken when it finishes.`,
             started,
@@ -818,10 +820,10 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
       name: "nudge_step",
       description: `Send a follow-up message to a step's current agent (same conversation, no new attempt), e.g. when it ended without reporting. On a step that timed out, its next report replaces the timeout failure. With model: an agent cannot change model, so a new agent on that model takes over the same attempt (no retry used, the old agent is archived), started with the step's prompt, a hand-over note and your message; use it when the step stopped because its provider is out of tokens (its last message says "usage limit", "weekly limit", "rate limit"...) and no fallback took over. Refused once the attempt has reported. ${MODEL_USE}`,
       input: z.object({ runId: IdArg, stepId: z.string(), message: z.string(), ...ModelArgs }),
-      execute: ({ runId, stepId, message, model, thinking }, { agent }) =>
+      execute: ({ runId, stepId, message, model, thinking, mode }, { agent }) =>
         guard(async () => {
           runtime.ownedRun(agent.id, runId);
-          const moved = await runtime.nudgeStep(runId, stepId, message, false, modelChoice(model, thinking));
+          const moved = await runtime.nudgeStep(runId, stepId, message, false, modelChoice(model, thinking, mode));
           if (moved) return ok(`"${stepId}" moved to ${moved.target} (agent ${moved.agentId}), same attempt. End your turn; you will be woken when it finishes.`, moved);
           return ok(`Sent to "${stepId}". End your turn; you will be woken when it finishes.`);
         }),
@@ -1313,13 +1315,13 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
           .describe("Run refresh_scripts first (scripts and definition re-read from origin/<branch>, else the workspace checkout when origin's playbook is invalid): one call instead of two. If the refresh fails, nothing is restarted and the error says why"),
         ...ModelArgs,
       }),
-      execute: ({ runId, stepId, note, takeOver, workspaceId, model, thinking, refresh }, { agent }) =>
+      execute: ({ runId, stepId, note, takeOver, workspaceId, model, thinking, mode, refresh }, { agent }) =>
         guard(async () => {
           // A taker needs the manager tools, which agents get in a workspace with playbooks.
           if (takeOver && runtime.runsOfManager(agent.id).length === 0 && !(await hasPlaybooks(agent.cwd))) {
             throw new UserError("you do not have the manager tools (your workspace has no playbooks): omit takeOver and a Playbook Manager is found for the run");
           }
-          const restarted = await runtime.restartRun(runId, stepId, note?.trim() || null, agent.id, "agent", takeOver ? { id: agent.id, workspaceId: agent.workspaceId } : undefined, workspaceId, modelChoice(model, thinking), refresh ? { reason: `restart_run from "${stepId}"` } : undefined);
+          const restarted = await runtime.restartRun(runId, stepId, note?.trim() || null, agent.id, "agent", takeOver ? { id: agent.id, workspaceId: agent.workspaceId } : undefined, workspaceId, modelChoice(model, thinking, mode), refresh ? { reason: `restart_run from "${stepId}"` } : undefined);
           const { run, newManager, refreshed } = restarted;
           const isManager = run.managerAgentId === agent.id;
           const next = run.managerAgentId === ""

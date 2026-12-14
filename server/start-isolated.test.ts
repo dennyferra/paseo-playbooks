@@ -205,11 +205,13 @@ describe("start_playbook and isolation: worktree", () => {
     expect(managers.every((m) => m.workspaceId === "ws-user")).toBe(true);
   });
 
-  it.each([EXAMPLES, path.resolve(__dirname, "..")])("validates the routed playbook through MCP in %s", async (dir) => {
+  it.each([EXAMPLES, path.resolve(__dirname, "..")])("validates the playbooks through MCP in %s", async (dir) => {
     const { runtime } = await setup();
     const tool = validateTool(runtime);
-    const result = await tool.execute(tool.input.parse({ path: dir, playbookId: "route-model" }), { agent: { workspaceId: null } } as never);
-    expect(result.structuredContent).toMatchObject({ results: [{ id: "route-model", valid: true, errors: [] }] });
+    const result = await tool.execute(tool.input.parse({ path: dir }), { agent: { workspaceId: null } } as never);
+    const entries = (result.structuredContent as { results: Array<{ id: string; valid: boolean }> }).results;
+    expect(entries).toContainEqual(expect.objectContaining({ id: "route-model", valid: true }));
+    expect(entries.filter((entry) => !entry.valid)).toEqual([]);
   });
 
   it("starts a child manager under the caller and subscribes the caller before kickoff", async () => {

@@ -27,7 +27,7 @@ import type {
   VarValue,
   When,
 } from "../shared/types";
-import { AgentSettingsSchema, StepRouteSchema, type AgentTarget, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_MANAGER_COMPACT, DEFAULT_MANAGER_MODE, DEFAULT_MANAGER_NUDGE, DEFAULT_PERMISSION_POLICY, DEFAULT_WARDEN, WARDEN_ACTIONS, type WardenConfig, type WardenPrConfig, type ManagerNudge, ManagerCompactSchema, ManagerModeSchema, type ManagerMode, type Isolation, type WakeOn, ScriptWhereSchema, type ScriptWhere, VarTypeSchema, VarValueSchema } from "../shared/types";
+import { AgentSettingsSchema, ProviderFallbackSchema, StepRouteSchema, type AgentTarget, type ProviderFallback, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_MANAGER_COMPACT, DEFAULT_MANAGER_MODE, DEFAULT_MANAGER_NUDGE, DEFAULT_PERMISSION_POLICY, DEFAULT_WARDEN, WARDEN_ACTIONS, type WardenConfig, type WardenPrConfig, type ManagerNudge, ManagerCompactSchema, ManagerModeSchema, type ManagerMode, type Isolation, type WakeOn, ScriptWhereSchema, type ScriptWhere, VarTypeSchema, VarValueSchema } from "../shared/types";
 import { BusError, checkTypes, FilterValueSchema } from "./bus";
 import { JOB_TYPES } from "./job-events";
 import { OVERSIGHT_TYPES } from "./oversight-events";
@@ -1001,7 +1001,7 @@ const RawDefaultsSchema = z.object({
         /** With `on_exhausted: wait`: the longest a step waits (`12h`) before it fails to the manager. Default: no limit. */
         max_wait: z.string().optional(),
         /** `provider/model` targets every step agent of these playbooks falls back to, in order, after its own chain (`[codex/gpt-5.5, claude/claude-opus-5-5]`). Default none. */
-        fallback: z.array(z.string()).optional(),
+        fallback: z.array(ProviderFallbackSchema).optional(),
         /** Skip a target whose provider's reported usage is full, before starting on it. */
         usage: z
           .object({
@@ -1242,7 +1242,7 @@ async function loadDefaults(root: string, relDir: string): Promise<{ defaults: R
     errors.push(`${rel}: providers.exhausted_for: expected a duration such as 30m or 2h`);
   }
   for (const entry of parsed.data.providers?.fallback ?? []) {
-    if (!/^[^/\s]+\/\S+$/.test(entry)) errors.push(`${rel}: providers.fallback: "${entry}" is not a provider/model such as claude/claude-opus-5-5`);
+    if (typeof entry === "string" && !/^[^/\s]+\/\S+$/.test(entry)) errors.push(`${rel}: providers.fallback: "${entry}" is not a provider/model such as claude/claude-opus-5-5`);
   }
   const threshold = parsed.data.providers?.usage?.threshold;
   if (threshold !== undefined && !(threshold > 0 && threshold <= 100)) errors.push(`${rel}: providers.usage.threshold: expected a percentage from 1 to 100, got ${threshold}`);
@@ -1402,7 +1402,7 @@ export const DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH = ["gate.escalated", "gate.
 /** What the ProjectPlaybooksManager's start needs from the defaults of the repository that holds it: the failover settings of `providers`. */
 export interface ProjectPlaybooksManagerProviders {
   /** `providers.fallback`: `provider/model` targets after the tier's own chain. */
-  fallback: string[];
+  fallback: ProviderFallback[];
   exhaustedForMs: number;
   usageCheck: boolean;
   usageThreshold: number;
@@ -3197,6 +3197,7 @@ function wireStep(
     }
   }
   for (const [field, template] of Object.entries(step.route ?? {})) {
+    if (typeof template !== "string") continue;
     for (const ref of templateRefs(template)) {
       const match = /^inputs\.([A-Za-z_][\w-]*)$/.exec(ref);
       if (!match || !(match[1]! in declared)) err(`${where}: role.route.${field} uses "{{ ${ref} }}"; routes may only use declared step inputs`);
