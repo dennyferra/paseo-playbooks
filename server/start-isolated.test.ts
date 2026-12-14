@@ -19,7 +19,7 @@ afterEach(async () => {
 
 const STEPS = "steps:\n  - id: a\n    role: { name: implementer, agent: { provider: claude, model: claude-haiku-5-5 } }\n";
 
-async function setup(opts: { createGate?: Promise<void>; createFails?: { value: boolean }; managerWaiting?: boolean } = {}) {
+async function setup(opts: { createGate?: Promise<void>; createFails?: { value: boolean }; managerWaiting?: boolean; loseManagerReply?: boolean } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "start-iso-"));
   temps.push(dir);
   const root = path.join(dir, ".paseo/plugins/playbooks");
@@ -30,6 +30,9 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
   const store = new RunStore(path.join(dir, "runs"));
   await store.init();
   const managers: Array<{ workspaceId: string; title: string; parent?: string | undefined }> = [];
+  const managerIds = new Map<string, string>();
+  const startTool = (runtime: Runtime) => managerTools(runtime).find((tool) => tool.name === "start_playbook")!;
+  let loseManagerReply = opts.loseManagerReply;
   const newWorkspaces: string[] = [];
   const archived: string[] = [];
   const send = vi.fn(async (_text: string, _options: { activeTurnBehavior: string }) => undefined);
@@ -50,9 +53,18 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
       }),
     },
     agents: {
-      create: async (input: { title: string; parent?: string }) => {
-        managers.push({ workspaceId: id, title: input.title, parent: input.parent });
-        return { id: `mgr-${managers.length}`, send: async () => undefined };
+      create: async (input: { title: string; parent?: string; idempotencyKey?: string }) => {
+        let managerId = input.idempotencyKey ? managerIds.get(input.idempotencyKey) : undefined;
+        if (!managerId) {
+          managers.push({ workspaceId: id, title: input.title, parent: input.parent });
+          managerId = `mgr-${managers.length}`;
+          if (input.idempotencyKey) managerIds.set(input.idempotencyKey, managerId);
+        }
+        if (loseManagerReply) {
+          loseManagerReply = false;
+          throw new Error("manager creation response lost");
+        }
+        return { id: managerId, send: async () => undefined };
       },
     },
   });
@@ -77,9 +89,8 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
   runtimes.push(runtime);
   await runtime.attach(paseo as never);
   vi.spyOn(runtime, "isProjectPlaybooksManager").mockImplementation(async (id: string) => id === "project_manager");
-  const start = managerTools(runtime).find((tool) => tool.name === "start_playbook")!;
-  const call = (agentId: string, workspaceId: string | null, input: Record<string, unknown>) =>
-    (start.execute as (input: unknown, ctx: unknown) => Promise<{ isError?: boolean; text: string; structuredContent?: { workspaceId: string; runId?: string; reused?: boolean; reason?: string; status?: string } }>)(
+  const call = (agentId: string, workspaceId: string | null, input: Record<string, unknown>, reader = runtime) =>
+    (startTool(reader).execute as (input: unknown, ctx: unknown) => Promise<{ isError?: boolean; text: string; structuredContent?: { workspaceId: string; runId?: string; reused?: boolean; reason?: string; status?: string; managerAgentId?: string } }>)(
       { inputs: {}, autoStart: true, waitForPreflightMs: 0, ...input },
       { agent: { id: agentId, workspaceId, cwd: dir } },
     );
@@ -87,6 +98,57 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
 }
 
 describe("start_playbook and isolation: worktree", () => {
+  it.each([undefined, true])("recovers an in-place request after reload (lost manager reply: %s)", async (loseManagerReply) => {
+    const { call, dir, managers, paseo, runtime, store } = await setup(loseManagerReply ? { loseManagerReply } : {});
+    await git(dir, ["init", "-b", "main"]);
+    await git(dir, ["add", ".paseo"]);
+    await git(dir, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "playbooks"]);
+    const input = { playbook: "iso", inputs: { n: "durable" }, request_id: "retry", allow_duplicate: true };
+    const original = await call("agent", "ws-user", input);
+    if (loseManagerReply) expect(original).toMatchObject({ isError: true, text: expect.stringMatching(/response lost/) });
+    else expect(original.structuredContent).toMatchObject({ workspaceId: "ws-user", managerAgentId: "mgr-1" });
+    expect(managers).toHaveLength(1);
+    await runtime.dispose();
+
+    const reloaded = new RunStore(store.dir);
+    await reloaded.init();
+    const reader = new Runtime(reloaded, { autoStartAgents: false });
+    runtimes.push(reader);
+    await reader.attach(paseo as never);
+    const retry = (args: typeof input) => call("agent", "ws-user", args, reader);
+    const mismatch = await retry({ ...input, inputs: { n: "changed" } });
+    expect(mismatch).toMatchObject({ isError: true, text: expect.stringMatching(/request_id/) });
+    const results = await Promise.all([retry(input), retry(input)]);
+    const runId = results[0]!.structuredContent?.runId;
+    expect(runId).toBeTruthy();
+    for (const result of results) expect(result.structuredContent).toMatchObject({ runId, workspaceId: "ws-user", managerAgentId: "mgr-1" });
+    const reused = results.filter((result) => result.structuredContent?.reused);
+    expect(reused).toHaveLength(loseManagerReply ? 1 : 2);
+    for (const result of reused) expect(result.structuredContent?.reason).toBe("request_id");
+    if (!loseManagerReply) expect(runId).toBe(original.structuredContent!.runId);
+    expect(reloaded.list()).toHaveLength(1);
+    expect(managers).toHaveLength(1);
+  });
+
+  it("recovers an attached manager's run and completion subscription after reloading", async () => {
+    const { call, managers, paseo, runtime, store } = await setup();
+    const input = { playbook: "plain", attachToCaller: true, notifyOnCompletion: true, request_id: "attached" };
+    const original = await call("agent", "ws-user", input);
+    expect(original.structuredContent).toMatchObject({ managerAgentId: "mgr-1", subscriptionId: expect.any(String) });
+    expect(managers[0]).toMatchObject({ parent: "agent" });
+    await runtime.dispose();
+
+    const reloaded = new RunStore(store.dir);
+    await reloaded.init();
+    const reader = new Runtime(reloaded, { autoStartAgents: false });
+    runtimes.push(reader);
+    await reader.attach(paseo as never);
+    const recovered = await call("agent", "ws-user", input, reader);
+    expect(recovered.structuredContent).toMatchObject({ ...original.structuredContent, reused: true, reason: "request_id" });
+    expect(reloaded.list()).toHaveLength(1);
+    expect(managers).toHaveLength(1);
+  });
+
   it("starts an isolated playbook in the caller's workspace, newWorkspace omitted or false", async () => {
     const { call, managers, newWorkspaces } = await setup();
     for (const [n, extra] of [["1", {}], ["2", { newWorkspace: false }]] as const) {

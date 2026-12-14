@@ -530,7 +530,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           .min(1)
           .max(200)
           .optional()
-          .describe("Idempotency key you choose (e.g. \"ship-annie-brain-223\"). For a saved workspace launch, the same request_id (same caller) returns its current status even after a plugin reload. Other modes remember the outcome for 10 minutes. Use it to retry safely after a timeout. The same id with other arguments is refused"),
+          .describe("Idempotency key you choose (e.g. \"ship-annie-brain-223\"). Saved workspace launches and in-place manager starts remember the request even after a plugin reload. Other modes remember the outcome for 10 minutes. Use it to retry safely after a timeout. The same id with other arguments is refused"),
         autoStart: z
           .boolean()
           .default(true)
@@ -539,26 +539,45 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
       execute: ({ playbook, inputs, name, newWorkspace: requested, workspaceId, autoStart, workspaceName, forJob, replaces, replaceReason, priority, quota, managerAgentId, attachToCaller, notifyOnCompletion, allow_duplicate: allowDuplicate, request_id: requestId, waitForPreflightMs }, { agent }) =>
         guard(async () => {
           const quotaExempt = quota?.exempt === true;
+          const requestKeyFor = (fingerprint: string) => requestId ? {
+            key: createHash("sha256").update(canonicalJson([agent.id, requestId])).digest("hex"),
+            fingerprint: createHash("sha256").update(fingerprint).digest("hex"),
+          } : undefined;
           if (managerAgentId || attachToCaller) {
             if (managerAgentId && attachToCaller) throw new UserError("Choose managerAgentId or attachToCaller.");
             if (workspaceId || requested === true || workspaceName || forJob || replaces || name) {
               throw new UserError("Attached managers start in the caller's workspace. Omit workspaceId, newWorkspace: true, workspaceName, forJob, replaces and name.");
             }
             const attached = { playbook, inputs, managerAgentId, autoStart, priority, quotaExempt, notifyOnCompletion, allowDuplicate: allowDuplicate === true };
+            const fingerprint = canonicalJson({ attachToCaller: attachToCaller === true, ...attached });
+            const requestKey = requestKeyFor(fingerprint);
+            if (requestKey) {
+              const saved = await runtime.readInPlaceLaunch(requestKey);
+              const recovered = saved && runtime.completedInPlaceRequest(saved);
+              if (recovered) return ok(`Recovered run ${recovered.runId} from the original request_id.`, { ...recovered, reused: true, reason: "request_id" });
+              await runtime.launchForRequest(requestKey);
+            }
             const launch = async () => {
-              const result = await runtime.startAttachedPlaybook(agent, attached);
+              const result = await runtime.startAttachedPlaybook(agent, { ...attached, requestKey });
               if (result.status === "duplicate") {
                 return ok(result.message, { runId: result.runId, status: result.runStatus, workspaceId: result.workspaceId, reused: true, reason: "same_inputs" });
               }
               return ok(`Run ${result.runId} is starting with attached manager ${result.managerAgentId}.`, { ...result, reused: false });
             };
             if (!requestId) return launch();
-            const once = await runtime.startOnce(agent.id, requestId, canonicalJson({ attachToCaller: attachToCaller === true, ...attached }), launch);
+            const once = await runtime.startOnce(agent.id, requestId, fingerprint, launch);
             return once.reused
               ? ok(once.result.text ?? "", { ...(once.result.structuredContent as Record<string, unknown> | undefined), reused: true, reason: "request_id" })
               : once.result;
           }
           if (notifyOnCompletion) throw new UserError("notifyOnCompletion requires an attached manager.");
+          const fingerprint = canonicalJson({ playbook, inputs, workspaceId: workspaceId ?? null, newWorkspace: requested ?? null, workspaceName: workspaceName ?? null, name: name ?? null, autoStart, priority, quotaExempt, forJob, replaces, replaceReason, allowDuplicate: allowDuplicate === true });
+          const requestKey = requestKeyFor(fingerprint);
+          const saved = requestKey && await runtime.readInPlaceLaunch(requestKey);
+          if (requestKey) {
+            const recovered = saved && runtime.completedInPlaceRequest(saved);
+            if (recovered) return ok(`Recovered run ${recovered.runId} from the original request_id.`, { ...recovered, reused: true, reason: "request_id" });
+          }
           const project_manager = await runtime.isProjectPlaybooksManager(agent.id);
           // New workspace by default. Exceptions: a Playbook Manager the plugin created for a reserved workspace creates its run there;
           // an isolated playbook (isolation.mode: worktree) starts in the caller's workspace (workspaceId), unless newWorkspace: true.
@@ -566,6 +585,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           const reserved = !project_manager && !workspaceId && runtime.hasReservationFor(agent.workspaceId, playbook, inputs);
           const target = workspaceId ?? (project_manager ? null : agent.workspaceId);
           const inPlace = !reserved && requested !== true && target !== null && (await runtime.isIsolatedPlaybook(target, playbook));
+          if (saved && (!inPlace || saved.workspaceId !== target)) throw new UserError("The original in-place request_id must be resumed in its original workspace with worktree isolation.");
           if (requested === false && !reserved && !inPlace)
             throw new UserError(
               `newWorkspace: false is refused: only a playbook with \`isolation: { mode: worktree }\` starts in ${project_manager ? "an existing workspace (pass workspaceId)" : "your workspace"}. This run starts in a NEW workspace: omit newWorkspace (or pass true); workspaceId then only names the workspace the new one is branched off`,
@@ -589,11 +609,6 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
             const attaches = Boolean(forJob || replaces);
             const dupOpts = { allowDuplicate: allowDuplicate === true, reuseDuplicate: !attaches };
             const managerText = (started: { managerAgentId: string }) => (started.managerAgentId ? `its own Playbook Manager (${started.managerAgentId})` : "no Playbook Manager (manager.mode: none): the plugin drives it");
-            const fingerprint = canonicalJson({ playbook, inputs, workspaceId: workspaceId ?? null, newWorkspace: requested ?? null, workspaceName: workspaceName ?? null, name: name ?? null, autoStart, priority, quotaExempt, forJob, replaces, replaceReason, allowDuplicate: allowDuplicate === true });
-            const requestKey = requestId ? {
-              key: createHash("sha256").update(canonicalJson([agent.id, requestId])).digest("hex"),
-              fingerprint: createHash("sha256").update(fingerprint).digest("hex"),
-            } : undefined;
             const describeLaunch = async (initial: NonNullable<Awaited<ReturnType<Runtime["launchForRequest"]>>>, reused: boolean) => {
               const result = await runtime.waitForLaunch(initial, waitForPreflightMs ?? 5_000);
               const failed = result.status === "failed" || result.status === "recovery-required";
@@ -621,7 +636,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
               } : undefined;
               const finish = async (): Promise<AgentToolResult> => {
                 const started = inPlace
-                  ? await runtime.startPlaybookInWorkspace(agent, { playbook, inputs, workspaceId: target!, newWorkspace: false, autoStart, priority, quotaExempt, ...dupOpts })
+                  ? await runtime.startPlaybookInWorkspace(agent, { playbook, inputs, workspaceId: target!, newWorkspace: false, autoStart, priority, quotaExempt, requestKey: attaches ? undefined : requestKey, ...dupOpts })
                   : workspaceId || project_manager
                     ? await runtime.startPlaybookInWorkspace(agent, { playbook, inputs, workspaceId, newWorkspace: true, autoStart, workspaceName, priority, quotaExempt, ...dupOpts }, background)
                     : await runtime.startPlaybookElsewhere(agent, playbook, inputs, workspaceName, priority, quotaExempt, attaches || allowDuplicate === true, background, autoStart);
