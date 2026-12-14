@@ -1,7 +1,7 @@
 {
   "name": "paseo-playbooks",
   "private": true,
-  "version": "0.218.18",
+  "version": "0.218.19",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW*.md",
