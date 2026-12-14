@@ -8474,21 +8474,25 @@ export class Runtime {
     });
   }
 
+  private canDismissLaunch(job: LaunchJob): boolean {
+    if (job.dismissedAt || this.store.get(job.runId) || this.runningLaunchJobs.has(job.runId) ||
+        (job.workspaceId && (this.workspaceStarts.has(job.workspaceId) || this.recoveringLaunches.has(job.workspaceId)))) return false;
+    if (job.deferred && (job.status === "deferred" || job.status === "blocked")) return true;
+    return job.status === "failed" && !job.followUp;
+  }
+
   async dismissLaunch(runId: string): Promise<void> {
     await this.loadLaunchJobs();
     await this.changeLaunchJob(runId, async () => {
       const job = this.launchJobs.get(runId);
-      if (job?.status === "dismissed") return;
-      if (job?.deferred) {
-        if (job.status !== "deferred" && job.status !== "blocked") throw new UserError("Provisioning already claimed this launch.");
-        await this.saveLaunchJob({ ...job, status: "dismissed", dismissedAt: nowIso() });
-        return;
+      if (job?.dismissedAt || job?.status === "dismissed") return;
+      if (!job || !this.canDismissLaunch(job)) {
+        throw new UserError(job?.deferred && job.status !== "failed"
+          ? "Provisioning already claimed this launch."
+          : "Only a terminal launch reservation can be dismissed.");
       }
-      if (job?.status !== "failed" || job.followUp || this.store.get(runId) || this.runningLaunchJobs.has(runId) ||
-          (job.workspaceId && (this.workspaceStarts.has(job.workspaceId) || this.recoveringLaunches.has(job.workspaceId)))) {
-        throw new UserError("Only a terminal launch reservation can be dismissed.");
-      }
-      if (!job.dismissedAt) await this.saveLaunchJob({ ...job, dismissedAt: nowIso() });
+      const status = job.status === "failed" ? "failed" : "dismissed";
+      await this.saveLaunchJob({ ...job, status, dismissedAt: nowIso() });
     });
   }
 
@@ -8522,7 +8526,7 @@ export class Runtime {
         managerAgentId: managerAgentId ?? null,
         waiting,
         error: latest?.error ?? error ?? null,
-        dismissible: latest?.deferred ? latest.status === "deferred" || latest.status === "blocked" : latest?.status === "failed" && !latest.followUp,
+        dismissible: latest ? this.canDismissLaunch(latest) : false,
         ...(latest?.deferred ? { deferred: latest.status === "deferred" || latest.status === "blocked" ? latest.status : undefined, blockers: latest.blockers ?? [] } : {}),
       };
     }));
