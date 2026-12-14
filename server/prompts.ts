@@ -148,11 +148,14 @@ export function worktreePreamble(run: Pick<Run, "worktree" | "workspaceDir">): s
   const wt = run.worktree;
   if (!wt) return "";
   const subs = wt.linked.length > 0 ? ` Submodules linked there: ${wt.linked.join(", ")}.` : "";
+  const protectedPaths = wt.sourceRepo && wt.sourceRepo !== run.workspaceDir
+    ? `${wt.sourceRepo} or the caller workspace at ${run.workspaceDir}`
+    : run.workspaceDir;
   return `ISOLATED RUN. This run works ONLY in its own git worktree: ${wt.path} (branch ${wt.branch}, created from ${wt.base}).${subs}
-Your shell starts in ${run.workspaceDir}, the original workspace checkout: do not use it.
+Your shell starts in ${run.workspaceDir}${wt.sourceRepo ? `. The source Git checkout is ${wt.sourceRepo}.` : ", the original workspace checkout: do not use it."}
 - Run every command from the worktree: \`cd ${wt.path} && <command>\` in the same command, or \`git -C ${wt.path} ...\`; the shell resets to the workspace directory between commands, so a bare \`cd\` does not stick.
 - Use absolute paths under ${wt.path} for Read, Edit and Write. A relative path in your instructions means a path inside the worktree.
-- Never edit, create or delete files in ${run.workspaceDir}, and never commit there or switch its branch. Never run \`git checkout\`, \`git reset\` or \`git pull\` in it. The plugin checks that checkout when you finish and fails the step if it changed.
+- Never edit, create or delete files in ${protectedPaths}, and never commit there or switch its branch. Never run \`git checkout\`, \`git reset\` or \`git pull\` in it. The plugin checks ${wt.sourceRepo ? "the source Git checkout" : "that checkout"} when you finish and fails the step if it changed.
 - Never use \`git stash\`: the stash stack is shared with the original checkout and every other worktree, so you could take or bury someone else's changes. Set work aside with a temporary WIP commit on the run's branch instead.
 - ${GIT_STAGING_RULE} The plugin also fails a step whose branch deletes a submodule entry.
 - A submodule directory that is empty in the worktree is not initialised: run \`git -C ${wt.path} submodule update --init -- <path>\` for the ones you need.`;

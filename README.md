@@ -75,6 +75,8 @@ More: [the PR workflow](examples/.paseo/plugins/playbooks/pr.yaml),
 
 Set `background: true` inside a `fanout` block to hide item and refill workspaces from the sidebar. Descendant fan-outs inherit background visibility.
 
+To launch an isolated playbook from an operational workspace against a separate local Git checkout, pass `repo` and `baseRef` to `start_playbook`. Pass the same pair to `validate_playbooks` to preview the pinned commit and available definitions.
+
 More (burn rate limiting, warden, usage log, fan-out, isolation, panel languages):
 [what makes it different](docs/details.md#what-makes-it-different).
 

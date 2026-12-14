@@ -1,4 +1,4 @@
-import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +18,26 @@ afterEach(async () => {
 });
 
 const STEPS = "steps:\n  - id: a\n    role: { name: implementer, agent: { provider: claude, model: claude-haiku-5-5 } }\n";
+
+async function externalRepo(callerDir: string) {
+  const repo = await realpath(await mkdtemp(path.join(tmpdir(), "playbooks-external-")));
+  temps.push(repo);
+  const commit = (message: string) => git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", message]);
+  await git(repo, ["init", "-b", "main"]);
+  await writeFile(path.join(repo, "marker"), "main\n");
+  await git(repo, ["add", "marker"]);
+  await commit("main");
+  await git(repo, ["switch", "-c", "release"]);
+  await cp(path.join(callerDir, ".paseo"), path.join(repo, ".paseo"), { recursive: true });
+  await rm(path.join(repo, ".paseo/plugins/playbooks/plain.yaml"));
+  await writeFile(path.join(repo, ".paseo/plugins/playbooks/iso.yaml"), `title: From release\nisolation: { mode: worktree }\n${STEPS}`);
+  await writeFile(path.join(repo, "marker"), "release\n");
+  await git(repo, ["add", "."]);
+  await commit("release");
+  const sha = (await git(repo, ["rev-parse", "HEAD"])).trim();
+  await git(repo, ["switch", "main"]);
+  return { repo, sha };
+}
 
 async function setup(opts: { createGate?: Promise<void>; createFails?: { value: boolean }; managerWaiting?: boolean; loseManagerReply?: boolean; managerModeMismatch?: boolean } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "start-iso-"));
@@ -107,6 +127,97 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
 }
 
 describe("start_playbook and isolation: worktree", () => {
+  it("preflights and runs on a separate repo while retaining the caller workspace and guarding the source checkout", async () => {
+    const { call, dir, managers, newWorkspaces, archived, runtime, store } = await setup();
+    const { repo, sha } = await externalRepo(dir);
+    await rm(path.join(dir, ".paseo"), { recursive: true });
+    await expect(git(dir, ["rev-parse", "--show-toplevel"])).rejects.toThrow();
+    const target = { repo, baseRef: "release" };
+    const validator = validateTool(runtime);
+    const context = { agent: { cwd: dir, workspaceId: "ws-user" } } as never;
+    const preview = await validator.execute(validator.input.parse({ ...target, playbookId: "iso" }), context);
+    expect(preview.structuredContent).toMatchObject({
+      checkout: { repo, ref: "release", sha }, results: [{ id: "iso", source: "origin", valid: true }],
+    });
+    expect(managers).toHaveLength(0);
+
+    const result = await call("agent", "ws-user", { ...target, playbook: "iso", autoStart: false, request_id: "external" });
+    expect(result.structuredContent).toMatchObject({ workspaceId: "ws-user", managerAgentId: "mgr-1" });
+    const run = store.get(result.structuredContent!.runId!)!;
+    expect(run).toMatchObject({
+      workspaceId: "ws-user", workspaceDir: dir, workspaceCreated: false,
+      playbook: { title: "From release" },
+      definition: { source: "origin", ref: "release", sha },
+      worktree: { sourceRepo: repo, base: "release", baseSha: sha },
+    });
+    expect(managers[0]).toMatchObject({ workspaceId: "ws-user", parent: "agent" });
+    await runtime.startStep("mgr-1", run.id, "a", "");
+    expect(managers[1]).toMatchObject({ workspaceId: "ws-user", parent: "mgr-1" });
+    expect(newWorkspaces).toEqual([]);
+    expect((await git(run.worktree!.path, ["rev-parse", "HEAD"])).trim()).toBe(sha);
+    expect((await git(repo, ["branch", "--show-current"])).trim()).toBe("main");
+    const reloaded = new RunStore(store.dir);
+    await reloaded.init();
+    expect(reloaded.get(run.id)?.worktree?.sourceRepo).toBe(repo);
+
+    await writeFile(path.join(repo, "untracked"), "new source checkout change");
+    await runtime.cancelRun(run.id, "stop", null);
+    await runtime.onTurnEnded("mgr-1", "completed");
+    expect(store.get(run.id)?.worktree).toMatchObject({ state: "kept", keptFor: "violation" });
+    await rm(path.join(repo, "untracked"));
+    await runtime.onTurnEnded("mgr-1", "completed");
+    expect(store.get(run.id)?.worktree?.state).toBe("removed");
+    await expect(access(run.worktree!.path)).rejects.toThrow();
+    expect(archived).toEqual([]);
+    const restarted = await runtime.restartRun(run.id, "a", null, "agent");
+    expect(restarted.run.worktree).toMatchObject({ sourceRepo: repo, state: "active", baseSha: sha });
+    expect((await git(restarted.run.worktree!.path, ["rev-parse", "HEAD"])).trim()).toBe(sha);
+    await reloaded.close();
+  });
+
+  it.each(["missing", "HEAD~0"])("refuses invalid external base %s before creating a manager in either entry point", async (baseRef) => {
+    const { call, dir, managers, runtime } = await setup();
+    const { repo } = await externalRepo(dir);
+    const input = { repo, baseRef };
+    const validator = validateTool(runtime);
+    const preview = await validator.execute(validator.input.parse({ ...input, playbookId: "iso" }), { agent: { cwd: dir, workspaceId: "ws-user" } } as never);
+    const started = await call("agent", "ws-user", { ...input, playbook: "iso" });
+    for (const result of [preview, started]) expect(result).toMatchObject({ isError: true, text: expect.stringContaining(`baseRef "${baseRef}"`) });
+    expect(managers).toHaveLength(0);
+  });
+
+  it("uses the caller's isolated playbook when the selected commit has no definition for it", async () => {
+    const { call, dir, store } = await setup();
+    const { repo } = await externalRepo(dir);
+    const result = await call("agent", "ws-user", { repo, baseRef: "main", playbook: "iso" });
+    expect(store.get(result.structuredContent!.runId!)).toMatchObject({
+      playbook: { title: "Iso" },
+      definition: { source: "workspace" },
+      worktree: { sourceRepo: repo, base: "main" },
+    });
+  });
+
+  it("resumes a cross-repository request on the original commit if the ref moves", async () => {
+    const { call, dir, managers, paseo, runtime, store } = await setup({ loseManagerReply: true });
+    const { repo, sha } = await externalRepo(dir);
+    const input = { playbook: "iso", repo, baseRef: "release", request_id: "pinned" };
+    expect(await call("agent", "ws-user", input)).toMatchObject({ isError: true, text: expect.stringMatching(/response lost/) });
+    await runtime.dispose();
+    await git(repo, ["update-ref", "refs/heads/release", "refs/heads/main"]);
+
+    const reloaded = new RunStore(store.dir);
+    await reloaded.init();
+    const reader = new Runtime(reloaded, { autoStartAgents: false });
+    runtimes.push(reader);
+    await reader.attach(paseo as never);
+    const resumed = await call("agent", "ws-user", input, reader);
+    expect(resumed.structuredContent).toMatchObject({ workspaceId: "ws-user", managerAgentId: "mgr-1" });
+    expect(reloaded.get(resumed.structuredContent!.runId!)).toMatchObject({
+      playbook: { title: "From release" },
+      worktree: { sourceRepo: repo, base: "release", baseSha: sha },
+    });
+    expect(managers).toHaveLength(1);
+  });
   const exactTarget = { provider: "claude", model: "claude-haiku-5-5", mode: "requested", thinking: "high" };
 
   it("verifies the chosen child manager before sending kickoff", async () => {

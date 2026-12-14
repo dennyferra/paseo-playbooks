@@ -119,8 +119,10 @@ function managerView(run: Run) {
 
 /** An isolated run's worktree (`isolation: worktree`); nothing for a run in the workspace checkout. */
 function worktreeView(run: Run) {
+  const wt = run.worktree;
   return {
-    ...(run.worktree ? { worktree: { path: run.worktree.path, branch: run.worktree.branch, state: run.worktree.state } } : {}),
+    ...(wt ? { worktree: { path: wt.path, branch: wt.branch, state: wt.state,
+      ...(wt.sourceRepo ? { sourceRepo: wt.sourceRepo, base: wt.base, baseSha: wt.baseSha } : {}) } } : {}),
     ...(run.definition ? { definition: run.definition } : {}),
     // Visible at a glance: the definition came from the workspace checkout, which may be behind origin.
     ...(run.definition?.warning ? { warnings: [run.definition.warning] } : {}),
@@ -488,6 +490,8 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           .string()
           .optional()
           .describe("An existing workspace of this project to use as an explicit base (or to host an isolated run). A Project Playbooks Manager should omit this for a normal launch: the plugin verifies the project's origin default branch and creates one run workspace."),
+        repo: z.string().trim().min(1).optional().describe("With baseRef, an absolute path to the Git checkout on the daemon that will own the isolated worktree. The caller's workspace still hosts the manager and steps."),
+        baseRef: z.string().trim().min(1).optional().describe("With repo, the branch, tag or commit to pin before launching. An origin/<branch> is fetched first."),
         managerAgentId: z.string().min(1).optional().describe("Use the caller or one of its direct subagents as manager in the caller's workspace. Pass the agent ID."),
         attachToCaller: z.boolean().optional().describe("Create a Playbook Manager as a direct subagent of the caller in the caller's workspace."),
         managerTarget: z.strictObject({
@@ -544,19 +548,21 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           .default(true)
           .describe("Start the run's ready agent steps right away, as start_step would with no brief (default true). false: leave them ready; with workspaceId or a ProjectPlaybooksManager, the new manager then waits to be told to start them"),
       }),
-      execute: ({ playbook, inputs, name, newWorkspace: requested, workspaceId, autoStart, workspaceName, forJob, replaces, replaceReason, priority, quota, managerAgentId, attachToCaller, managerTarget, notifyOnCompletion, allow_duplicate: allowDuplicate, request_id: requestId, waitForPreflightMs }, { agent }) =>
+      execute: ({ playbook, inputs, name, newWorkspace: requested, workspaceId, repo, baseRef, autoStart, workspaceName, forJob, replaces, replaceReason, priority, quota, managerAgentId, attachToCaller, managerTarget, notifyOnCompletion, allow_duplicate: allowDuplicate, request_id: requestId, waitForPreflightMs }, { agent }) =>
         guard(async () => {
           const quotaExempt = quota?.exempt === true;
           const requestKeyFor = (fingerprint: string) => requestId ? {
             key: createHash("sha256").update(canonicalJson([agent.id, requestId])).digest("hex"),
             fingerprint: createHash("sha256").update(fingerprint).digest("hex"),
           } : undefined;
-          if (managerAgentId || attachToCaller) {
+          if (Boolean(repo) !== Boolean(baseRef)) throw new UserError("Pass repo and baseRef together.");
+          const checkout = repo && baseRef ? { repo, baseRef } : undefined;
+          if (managerAgentId || attachToCaller || checkout) {
             if (managerAgentId && attachToCaller) throw new UserError("Choose managerAgentId or attachToCaller.");
             if (workspaceId || requested === true || workspaceName || forJob || replaces || name) {
               throw new UserError("Attached managers start in the caller's workspace. Omit workspaceId, newWorkspace: true, workspaceName, forJob, replaces and name.");
             }
-            const attached = { playbook, inputs, managerAgentId, managerTarget, autoStart, priority, quotaExempt, notifyOnCompletion, allowDuplicate: allowDuplicate === true };
+            const attached = { playbook, inputs, managerAgentId, managerTarget, checkout, autoStart, priority, quotaExempt, notifyOnCompletion, allowDuplicate: allowDuplicate === true };
             const fingerprint = canonicalJson({ attachToCaller: attachToCaller === true, ...attached });
             const requestKey = requestKeyFor(fingerprint);
             if (requestKey) {
@@ -1395,15 +1401,28 @@ export function validateTool(runtime: Runtime): AgentToolDefinition {
   return defineAgentTool({
     name: "validate_playbooks",
     description:
-      'Validate the playbooks in <workspace>/.paseo/plugins/playbooks/ and <workspace>/.paseo/playbooks/ (or in the given workspace folder) with the same checks as the Playbooks panel. Writes nothing. Compact by default (results[]: id, valid, errors); view "full" returns every playbook in detail (can exceed the tool-result limit: use playbookId with it).',
+      'Validate playbooks without creating a run or worktree. Pass repo and baseRef to preview the exact Git checkout and playbook definitions for an external isolated run. Compact by default (results[]: id, valid, errors); view "full" returns playbooks in detail (use playbookId for large results).',
     input: z.object({
       path: z.string().optional().describe("Workspace folder to check; defaults to yours. Changes only the root; active profiles still come from your workspace project"),
       view: PlaybookViewSchema,
       playbookId: z.string().optional().describe("Only this playbook"),
+      repo: z.string().trim().min(1).optional().describe("Absolute local Git checkout path on the daemon (requires baseRef)"),
+      baseRef: z.string().trim().min(1).optional().describe("Branch, tag or commit to validate (requires repo)"),
     }),
-    execute: ({ path, view, playbookId }, { agent }) =>
+    execute: ({ path, view, playbookId, repo, baseRef }, { agent }) =>
       guard(async () => {
         const dir = path ?? agent.cwd;
+        if (Boolean(repo) !== Boolean(baseRef)) throw new UserError("Pass repo and baseRef together.");
+        if (repo && baseRef) {
+          const { checkout, entries } = await runtime.preflightExternalPlaybooks(agent, { repo, baseRef }, path);
+          const described = describeEntries(entries.map(({ entry }) => entry), view, playbookId) as Array<{ id: string; valid: boolean }>;
+          const results = described.map((result) => {
+            const definition = entries.find(({ entry }) => entry.id === result.id)!;
+            return { ...result, source: definition.source, ...(definition.ref ? { ref: definition.ref } : {}) };
+          });
+          if (playbookId && results.length === 0) throw new UserError(`no playbook "${playbookId}" at ${checkout.ref} or in the caller's workspace`);
+          return ok(`Validated ${results.length} playbook(s) for "${checkout.repo}" at ${checkout.ref} (${checkout.sha}).`, { checkout, results });
+        }
         const projectId = await runtime.projectIdOf(agent.workspaceId);
         const loaded = await loadPlaybooks(dir, projectId ? { projectId } : {});
         if (!loaded.exists) return ok(`No playbooks folder: create .paseo/plugins/playbooks/ or .paseo/playbooks/ in ${dir}.`, { exists: false, project_manager: { configured: false, errors: [] } });

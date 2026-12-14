@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { GLOBAL_REPO, isGlobalPlaybook } from "../shared/repos";
 import type { Playbook, PlaybookEntry, RunDefinition } from "../shared/types";
-import { defaultBranch, exportPaths, freshRefInfo, resolveCommit } from "./git";
+import { assertBranchName } from "./branch-name";
+import { checkoutSnapshot, defaultBranch, exportPaths, freshRefInfo, git, resolveCommit } from "./git";
 import { loadPlaybooks, PLAYBOOKS_DIRS, type LoadOptions, type LoadResult } from "./loader";
 
 const exec = promisify(execFile);
@@ -80,6 +81,36 @@ export interface ResolvedEntry {
   source: "origin" | "workspace" | "global";
   ref?: string;
   note?: string;
+}
+
+export type CheckoutRequest = { repo: string; baseRef: string };
+export type PinnedCheckout = { repo: string; ref: string; sha: string };
+
+/** Git preflight for an isolated run hosted outside the repository. */
+export async function resolveExternalCheckout(request: CheckoutRequest): Promise<PinnedCheckout> {
+  if (!path.isAbsolute(request.repo)) throw new Error("repo must be an absolute path to a local Git checkout on the daemon.");
+  assertBranchName(request.baseRef, "baseRef");
+  const root = await git(request.repo, ["rev-parse", "--show-toplevel"]).catch(() => null);
+  if (!root?.trim()) throw new Error(`repo "${request.repo}" is not a readable Git checkout on the daemon.`);
+  const repo = await realpath(root.trim());
+  const ref = request.baseRef;
+  if (ref.startsWith("origin/")) {
+    const fresh = await freshRefInfo(repo, ref.slice("origin/".length));
+    if (fresh.fetchError || fresh.ref !== ref) throw new Error(`Could not fetch "${ref}" in "${repo}"${fresh.fetchError ? `: ${fresh.fetchError}` : ""}.`);
+  }
+  const sha = await resolveCommit(repo, ref).catch(() => null);
+  if (!sha) throw new Error(`baseRef "${ref}" does not name a commit in "${repo}".`);
+  if (await checkoutSnapshot(repo) === null) throw new Error(`Could not read the Git checkout "${repo}" for the isolation guard.`);
+  return { repo, ref, sha };
+}
+
+export async function externalPlaybooks(workspace: string, checkout: PinnedCheckout, options: LoadOptions): Promise<ResolvedEntry[]> {
+  const [caller, pinned] = await Promise.all([loadPlaybooks(workspace, options), readAtRef(checkout.repo, checkout.sha, options)]);
+  if ("error" in pinned) throw new Error(pinned.error);
+  const entries = new Map<string, ResolvedEntry>();
+  for (const entry of caller.entries) entries.set(entry.id, { entry, source: isGlobalPlaybook(entry.id) ? "global" : "workspace" });
+  for (const entry of pinned.loaded.entries) entries.set(entry.id, { entry, source: "origin", ref: checkout.ref });
+  return [...entries.values()];
 }
 
 /** The playbooks of `ref` (a ref already fetched), read without a checkout; or why not. */

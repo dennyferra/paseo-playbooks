@@ -535,6 +535,8 @@ export const DEFAULT_ISOLATION: Isolation = { mode: "none", submodules: "none", 
 export const RunWorktreeSchema = z.object({
   path: z.string(),
   branch: z.string(),
+  /** Git checkout that supplied the worktree when it differs from the agent's workspace. */
+  sourceRepo: z.string().optional(),
   /** The ref it was created from (e.g. origin/main) and that ref's commit. */
   base: z.string(),
   baseSha: z.string(),

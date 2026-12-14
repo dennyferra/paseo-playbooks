@@ -631,6 +631,12 @@ workspace** with its own Playbook Manager, keeps at most `max_active` going, and
   kickoff. Remove the subscription with `unsubscribe_events` and the returned `subscriptionId`.
   Pass `managerTarget: { provider, model, mode?, thinking? }` to require specific settings. The
   plugin checks the provider catalog and verifies the manager's actual settings before kickoff.
+- For a worktree-isolated run in a separate repository, pass `repo` (absolute checkout path on the
+  daemon) and `baseRef` (branch, tag or commit) together to `start_playbook`. The plugin pins that
+  commit and attaches the manager to the caller's workspace. The pinned checkout supplies the
+  definition when it contains that playbook ID. If the ID is absent there, it can come from the
+  caller's workspace. `validate_playbooks` accepts the same pair for preflight, such as
+  `{ playbookId: "release", repo: "/work/service", baseRef: "origin/main" }`.
 - `start_playbook` reuses a still-active or still-starting run with the same playbook and resolved inputs. Set `allow_duplicate: true` to opt out of that matching. To retry a timed-out launch, pass the same caller-scoped `request_id` and arguments again. Saved workspace launches and in-place manager starts remember the request across plugin reloads. Other launches cache the outcome for 10 minutes.
 - `start_playbook` takes `priority` (quota queue order) and a `quota` block: `quota: { exempt: true }` starts a run that is not subject
 - `reset_burn_rate { playbook?, step?, all? }` is a HARD reset of the learned burn rate: it deletes learned data, and the runs are not paced by cost until it is measured again (held runs are released at once). Give exactly one of `playbook` (all its learned rows and step durations), `playbook` + `step` (only that step's duration) or `all: true` (every playbook). Idempotent; emits `quota.burn_rate_reset` per playbook with who did it. Use it when a playbook or step changed so much that the history misleads the pacing, not as a routine.

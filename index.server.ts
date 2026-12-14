@@ -118,9 +118,10 @@ export default function contribute(server: PluginServerContext) {
     });
 
   // Tools: report_step_result and read-only validate_playbooks for step agents; manager tools for agents whose workspace has
-  // playbooks (or that already manage a run); validate_playbooks, list_runs, cancel_run, start_after_task and
-  // restart_run and recover_manager for every other agent, so a human can stop, wrap up or restart a run from any chat.
+  // playbooks (or that already manage a run); common tools for other agents and start_playbook for any
+  // workspace agent so it can launch against an explicit checkout even without local playbooks.
   const tools = { manager: managerTools(runtime), common: [getProjectPlaybooksManagerTool(), validateTool(runtime), ...runTools(runtime), resumeGateTool(runtime), deferGateTool(runtime), returnGateTool(runtime)], step: (managerless: boolean) => stepTools(runtime, managerless), projectManager: projectManagerTool(runtime), projectManagerStart: projectManagerStartTools(runtime), gate: gateTool(runtime) };
+  const workspaceStart = tools.manager.filter((tool) => tool.name === "start_playbook");
   server.before("agent.session_open", async ({ request }, context) => {
     if (request.purpose === "history") return;
     runtime.noteAgentLabels(request.agentId, request.labels);
@@ -135,7 +136,7 @@ export default function contribute(server: PluginServerContext) {
     // The ProjectPlaybooksManager sits on its project's root, which has playbooks: it gets the common tools and list_playbooks / start_playbook, never the rest of a manager's.
     if (request.labels[PROJECT_PLAYBOOKS_MANAGER_LABEL]) return { ...request, tools: [...request.tools, ...tools.common, ...tools.projectManagerStart, tools.projectManager] };
     const manages = runtime.runsOfManager(request.agentId).length > 0 || request.labels["playbooks/manager"] === "true";
-    const extra = manages || runtime.hasReservation(request.workspaceId) || (await hasPlaybooks(request.cwd)) ? tools.manager : [];
+    const extra = manages || runtime.hasReservation(request.workspaceId) || (await hasPlaybooks(request.cwd)) ? tools.manager : request.workspaceId ? workspaceStart : [];
     return { ...request, tools: [...request.tools, ...tools.common, ...extra] };
   });
 

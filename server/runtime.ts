@@ -49,7 +49,7 @@ import { assertBranchName } from "./branch-name";
 import { UNREADABLE_CHECKOUT, checkoutSnapshot, currentRef, defaultBranch, exportPaths, fastForward, freshWorktreeBase, freshRef, freshRefInfo, git as gitOutput, resolveCommit, removedGitlinks, snapshotDiff, checkoutViolationSince, unsavedWork } from "./git";
 import { workspaceTitle } from "../shared/workspace-name";
 import { createWorktree, diskUsedFraction, dirtyPaths, purgeScratch, linkedSubmodules, listWorktreeDirs, pruneWorktrees, unpushedCommits, removeWorktree, repoOfWorktree, worktreeBranch, worktreePath } from "./worktree";
-import { chooseDefinition, definitionMismatch, isAdoptable, readAtRef, resolveForNewRun, shortReason, workspaceWarning } from "./fresh";
+import { chooseDefinition, definitionMismatch, externalPlaybooks, isAdoptable, readAtRef, resolveExternalCheckout, resolveForNewRun, shortReason, workspaceWarning, type CheckoutRequest, type PinnedCheckout } from "./fresh";
 import { runWorktreeTeardown } from "./teardown";
 import { invalidateDisplayCache } from "./display-cache";
 import { DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH, gatesOnBehalfSetting, wardenPrSetting, loadPlaybooks, loadPlaybooksForDisplay, loadProjectPlaybooksManager, loadProjectPlaybooksManagerForDisplay, type ProjectPlaybooksManagerConfig, type ProjectPlaybooksManagerProviders } from "./loader";
@@ -269,6 +269,11 @@ export function runName(name: string | undefined): string | null {
 interface Violation {
   kind: "readonly" | "isolation" | "gitlink" | "infra";
   detail: string;
+  sourceRepo?: string;
+}
+
+function sourceCheckoutLabel(repo?: string): string {
+  return repo ? `the source Git checkout at ${repo}` : "the original workspace checkout";
 }
 
 const ISOLATION_BASELINE_ERROR = "Infrastructure error (infra_unreadable_checkout): the isolation guard could not read the workspace checkout after retries. Restore access to the checkout, then restart the run.";
@@ -282,7 +287,7 @@ function violationLine(violation: Violation): string {
   }
   return violation.kind === "readonly"
     ? `Readonly check failed (${violation.detail}); complete it with "failure".`
-    : `Isolation guard failed: the original workspace checkout changed (${violation.detail}) although the run works in its worktree; complete the step with "failure" and nudge or restart it so it works only in the worktree.`;
+    : `Isolation guard failed: ${sourceCheckoutLabel(violation.sourceRepo)} changed (${violation.detail}) although the run works in its worktree; complete the step with "failure" and nudge or restart it so it works only in the worktree.`;
 }
 
 function errorText(error: unknown): string {
@@ -339,7 +344,9 @@ type InPlaceLaunch = Partial<LaunchRequestKey> & {
   subscriptionId?: string;
   queued?: boolean;
   committed?: boolean;
+  checkout?: PinnedCheckout;
 };
+type ExternalRunCheckout = { checkout: PinnedCheckout; definition: RunDefinition };
 const COMPLETION_EVENTS = ["run.completed", "run.failed", "run.canceled", "run.manager_lost"];
 type BackgroundLaunch = { acknowledge: (result: LaunchAcknowledgment) => void; requestKey?: LaunchRequestKey };
 type LaunchJob = LaunchAcknowledgment & {
@@ -2202,7 +2209,7 @@ export class Runtime {
     manager: { id: string; workspaceId: string | null; cwd: string },
     playbookId: string,
     inputs: Record<string, unknown>,
-    options: { playbook?: Playbook; name?: string; hold?: boolean; priority?: number; quotaExempt?: boolean; recoveredLaunchId?: string; verifiedLaunchId?: string; inPlaceLaunchId?: string; pauseForKickoffRecovery?: boolean; beforeCreate?: (runId: string) => Promise<void> } = {},
+    options: { playbook?: Playbook; name?: string; hold?: boolean; priority?: number; quotaExempt?: boolean; recoveredLaunchId?: string; verifiedLaunchId?: string; inPlaceLaunchId?: string; external?: ExternalRunCheckout; pauseForKickoffRecovery?: boolean; beforeCreate?: (runId: string) => Promise<void> } = {},
   ): Promise<Run> {
     if (!manager.workspaceId) throw new UserError("this agent has no workspace");
     const workspaceId = manager.workspaceId;
@@ -2227,10 +2234,11 @@ export class Runtime {
     const workspace = await this.lookupWorkspace(manager.workspaceId);
     if (!workspace) throw new UserError("workspace not found");
     const workspaceDir = workspace.workspaceDirectory ?? manager.cwd;
+    const repo = options.external?.checkout.repo ?? workspaceDir;
     let reservation = options.inPlaceLaunchId ? undefined : this.reservationFor(workspace.id, playbookId, inputs);
     const fingerprint = createHash("sha256").update(this.inFlightKey(workspace.projectId, playbookId, inputs)).digest("hex");
     const kickoff = kickoffMetadata(workspace.metadata);
-    const stored = kickoff
+    const stored = options.external ? null : kickoff
       ? await this.pendingKickoff(kickoff.fingerprint, kickoff.runId)
       : await this.matchingKickoff(fingerprint, workspace.id);
     const pending = stored?.workspaceId === workspace.id ? stored : null;
@@ -2268,11 +2276,11 @@ export class Runtime {
     }
     const runId = options.inPlaceLaunchId ?? reservation?.runId ?? `run_${shortId()}`;
     const pinned = options.verifiedLaunchId ? reservation?.verifiedLaunch : undefined;
-    const verifiedBase = pinned ? { sha: pinned.sha, ref: pinned.ref ?? pinned.sha } : undefined;
-    const created = playbook.isolation.mode === "worktree" ? await this.createRunWorktree(runId, playbook, workspaceDir, reservation?.branch ?? null, verifiedBase) : undefined;
-    const worktree = created?.worktree;
+    const verifiedBase = options.external?.checkout ?? (pinned ? { sha: pinned.sha, ref: pinned.ref ?? pinned.sha } : undefined);
+    const created = playbook.isolation.mode === "worktree" ? await this.createRunWorktree(runId, playbook, repo, reservation?.branch ?? null, verifiedBase) : undefined;
+    const worktree = created && (options.external ? { ...created.worktree, sourceRepo: repo } : created.worktree);
     // The run's rules are the base branch's as of now, read from its own worktree: no need to fast-forward the workspace.
-    const chosen = verifiedBase
+    const chosen = options.external ? { playbook, definition: options.external.definition } : verifiedBase
       ? { playbook, definition: isGlobalPlaybook(playbook.id)
         ? { source: "global" as const, ref: null, sha: null, note: null, warning: null }
         : { source: "origin" as const, ...verifiedBase, note: null, warning: null } }
@@ -2317,7 +2325,7 @@ export class Runtime {
       await options.beforeCreate?.(run.id);
       await this.store.create(run);
     } catch (error) {
-      if (worktree) await this.dropWorktree(runId, worktree, workspaceDir, true).catch(() => undefined);
+      if (worktree) await this.dropWorktree(runId, worktree, repo, true).catch(() => undefined);
       throw error;
     } finally {
       this.creatingWorktrees.delete(runId);
@@ -2385,7 +2393,8 @@ export class Runtime {
   private async ensureWorktree(run: Run, workspaceDir: string): Promise<RunWorktree | null> {
     const wt = run.worktree;
     if (!wt) return null;
-    const workspaceSnapshot = await checkoutSnapshot(workspaceDir);
+    const repo = wt.sourceRepo ?? workspaceDir;
+    const workspaceSnapshot = await checkoutSnapshot(repo);
     if (workspaceSnapshot === null) {
       await this.store.mutate(run.id, (current) => engine.noteEvent(current, "guard_not_armed", null, ISOLATION_BASELINE_ERROR, nowIso()));
       throw new UserError(ISOLATION_BASELINE_ERROR);
@@ -2393,9 +2402,10 @@ export class Runtime {
     if (wt.state !== "removed" && existsSync(wt.path)) return { ...wt, state: "active", keptFor: null, workspaceSnapshot };
     this.creatingWorktrees.add(run.id);
     try {
-      const created = await createWorktree({ workspaceDir, worktreesDir: this.worktreesDir, runId: run.id, branch: wt.branch, isolation: run.playbook.isolation, reuseBranch: true, workspaceSnapshot });
+      const created = await createWorktree({ workspaceDir: repo, worktreesDir: this.worktreesDir, runId: run.id, branch: wt.branch, isolation: run.playbook.isolation, reuseBranch: true, workspaceSnapshot,
+        ...(wt.sourceRepo ? { verifiedBase: { ref: wt.base, sha: wt.baseSha } } : {}) });
       const { fetchError: _fetchError, ...recreated } = created;
-      return { ...recreated, base: wt.base, baseSha: wt.baseSha, state: "active", keptFor: null };
+      return { ...wt, ...recreated, base: wt.base, baseSha: wt.baseSha, state: "active", keptFor: null };
     } catch (error) {
       throw new UserError(`could not recreate the run's worktree: ${errorText(error)}`);
     } finally {
@@ -2405,7 +2415,7 @@ export class Runtime {
 
   /** The repository a run's worktree belongs to: read from the worktree itself, else the workspace. */
   private async repoOf(run: Run, worktree: RunWorktree): Promise<string> {
-    return (await repoOfWorktree(worktree.path))?.repo ?? run.workspaceDir;
+    return worktree.sourceRepo ?? (await repoOfWorktree(worktree.path))?.repo ?? run.workspaceDir;
   }
 
   /**
@@ -2444,11 +2454,11 @@ export class Runtime {
           });
           if (keep.violation && isManagerless(candidate)) {
             // Nobody to tell (manager.mode: none): the ended run is marked failed, so the panel and the ProjectPlaybooksManager's run.failed event show it.
-            await this.store.mutate(candidate.id, (run) => engine.failCompletedRun(run, `Isolation violated: the original workspace checkout changed (${keep.violation}) although the run works in its worktree; the worktree ${wt.path} is kept`, nowIso()));
+            await this.store.mutate(candidate.id, (run) => engine.failCompletedRun(run, `Isolation violated: ${sourceCheckoutLabel(wt.sourceRepo)} changed (${keep.violation}) although the run works in its worktree; the worktree ${wt.path} is kept`, nowIso()));
             continue;
           }
           if (keep.violation) {
-            await this.enqueue(candidate.id, [`Isolation guard: the run ended but the original workspace checkout changed (${keep.violation}) although the run works in its worktree. Tell the human; the worktree ${wt.path} is kept.`]);
+            await this.enqueue(candidate.id, [`Isolation guard: the run ended but ${sourceCheckoutLabel(wt.sourceRepo)} changed (${keep.violation}) although the run works in its worktree. Tell the human; the worktree ${wt.path} is kept.`]);
             await this.deliver(candidate.id);
           }
           continue;
@@ -2493,18 +2503,19 @@ export class Runtime {
   }
 
   private async worktreeKeepReason(run: Run, wt: RunWorktree, expired = false, skipViolation = false): Promise<{ reason: string; violation?: string; keptFor?: "failed" | "violation" } | null> {
+    const checkoutChanged = `${sourceCheckoutLabel(wt.sourceRepo)} changed during the run (checked again at every sweep; the worktree goes once it is repaired or the disk is under pressure)`;
     // A worktree already kept for a violation is checked first, so a repaired checkout releases it even when the run is also a retained failure.
     if (wt.keptFor === "violation" && !skipViolation && wt.workspaceSnapshot) {
-      const violation = await checkoutViolationSince(run.workspaceDir, wt.workspaceSnapshot);
+      const violation = await checkoutViolationSince(wt.sourceRepo ?? run.workspaceDir, wt.workspaceSnapshot);
       // Unreadable now: unknown, so the keep stays as it is (no new event) until a sweep can read the checkout.
-      if (violation === UNREADABLE_CHECKOUT) return { reason: "the original workspace checkout changed during the run (checked again at every sweep; the worktree goes once it is repaired or the disk is under pressure)", keptFor: "violation" };
-      if (violation) return { reason: "the original workspace checkout changed during the run (checked again at every sweep; the worktree goes once it is repaired or the disk is under pressure)", violation, keptFor: "violation" };
+      if (violation === UNREADABLE_CHECKOUT) return { reason: checkoutChanged, keptFor: "violation" };
+      if (violation) return { reason: checkoutChanged, violation, keptFor: "violation" };
     }
     if (run.status === "failed" && run.playbook.workspace.keepFailed && !expired) return { reason: `the run failed and workspace.keep_failed is true (removed ${Math.round((this.options.failedRetentionMs ?? FAILED_RETENTION_MS) / 3_600_000)}h after the failure, or earlier when the disk is under pressure)`, keptFor: "failed" };
     if (wt.workspaceSnapshot && !skipViolation && wt.keptFor !== "violation") {
-      const violation = await checkoutViolationSince(run.workspaceDir, wt.workspaceSnapshot);
+      const violation = await checkoutViolationSince(wt.sourceRepo ?? run.workspaceDir, wt.workspaceSnapshot);
       // Unreadable (after retries) is infrastructure, not a violation: no violation keep is recorded for it.
-      if (violation && violation !== UNREADABLE_CHECKOUT) return { reason: "the original workspace checkout changed during the run (checked again at every sweep; the worktree goes once it is repaired or the disk is under pressure)", violation, keptFor: "violation" };
+      if (violation && violation !== UNREADABLE_CHECKOUT) return { reason: checkoutChanged, violation, keptFor: "violation" };
     }
     if (existsSync(wt.path)) {
       const dirty = await dirtyPaths(wt.path, wt.linked);
@@ -2550,7 +2561,7 @@ export class Runtime {
       if (record?.worktree && record.worktree.state !== "removed") continue;
       await this.dropRunScripts(name);
     }
-    for (const repo of new Set(this.store.list().map((run) => run.workspaceDir))) {
+    for (const repo of new Set(this.store.list().map((run) => run.worktree?.sourceRepo ?? run.workspaceDir))) {
       await pruneWorktrees(repo);
     }
     return removed;
@@ -3911,10 +3922,13 @@ export class Runtime {
    * (canonical JSON: keys in any order), a start whose run record does not exist yet (reservation), or one whose
    * workspace is still being created. None for an ended run.
    */
-  private duplicateOf(projectId: string | null, playbookId: string, inputs: Record<string, VarValue>): DuplicateStart | undefined {
+  private duplicateOf(projectId: string | null, playbookId: string, inputs: Record<string, VarValue>, checkout?: PinnedCheckout): DuplicateStart | undefined {
     const canon = canonicalJson(inputs);
-    const same = this.store.list().find((run) => run.projectId === projectId && run.playbook.id === playbookId && !isTerminal(run.status) && canonicalJson(run.inputs) === canon);
+    const same = this.store.list().find((run) => run.projectId === projectId && run.playbook.id === playbookId &&
+      run.worktree?.sourceRepo === checkout?.repo && (!checkout || run.worktree?.base === checkout.ref) &&
+      !isTerminal(run.status) && canonicalJson(run.inputs) === canon);
     if (same) return { status: "duplicate", runId: same.id, runStatus: same.status, workspaceId: same.workspaceId ?? null, message: `Run ${same.id} of "${playbookId}" is already active with the same inputs.` };
+    if (checkout) return undefined;
     const reserved = projectId ? this.reservedSame(projectId, playbookId, inputs) : undefined;
     if (reserved) return { status: "duplicate", runId: reserved.runId, runStatus: "starting", workspaceId: [...this.reservations.entries()].find(([, list]) => list.includes(reserved))?.[0] ?? null, message: reserved.verifiedLaunch
       ? `Run ${reserved.runId} of "${playbookId}" already has a workspace reservation. If manager creation failed, inspect the workspace before using recover_launch.`
@@ -6947,9 +6961,9 @@ export class Runtime {
     }
     const baseline = run.worktree?.workspaceSnapshot;
     if (baseline) {
-      const detail = await checkoutViolationSince(run.workspaceDir, baseline);
+      const detail = await checkoutViolationSince(run.worktree?.sourceRepo ?? run.workspaceDir, baseline);
       if (detail === UNREADABLE_CHECKOUT) infra ??= { kind: "infra", detail };
-      else if (detail) return { kind: "isolation", detail };
+      else if (detail) return { kind: "isolation", detail, ...(run.worktree?.sourceRepo ? { sourceRepo: run.worktree.sourceRepo } : {}) };
     }
     const wt = run.worktree;
     if (wt && !run.playbook.isolation.allowGitlinkRemoval) {
@@ -7739,6 +7753,7 @@ export class Runtime {
     notifyOnCompletion?: boolean | undefined;
     requestKey?: LaunchRequestKey | undefined;
     managerTarget?: ExactManagerTarget | undefined;
+    checkout?: CheckoutRequest | undefined;
   }) {
     if (!caller.workspaceId) throw new UserError("An attached manager needs the caller's workspace.");
     if (await this.isProjectPlaybooksManager(caller.id)) throw new UserError("A Project Playbooks Manager launches runs outside its hidden workspace.");
@@ -7773,6 +7788,7 @@ export class Runtime {
         subscribeToCompletion,
         requestKey: input.requestKey,
         managerTarget: input.managerTarget,
+        checkout: input.checkout,
       });
       return { ...result, ...(subscriptionId ? { subscriptionId } : {}) };
     } catch (error) {
@@ -7812,6 +7828,26 @@ export class Runtime {
     return Promise.race([this.startFromPanel(input, reportWorkspace), preparing]);
   }
 
+  async preflightExternalPlaybooks(agent: { workspaceId: string | null; cwd: string }, request: CheckoutRequest, dir?: string) {
+    const workspace = agent.workspaceId ? await this.lookupWorkspace(agent.workspaceId) : null;
+    return this.prepareExternalLaunch(dir ?? workspace?.workspaceDirectory ?? workspace?.projectRootPath ?? agent.cwd, request, workspace?.projectId ?? undefined);
+  }
+
+  private async prepareExternalLaunch(workspaceDir: string, request: CheckoutRequest, projectId?: string, pinned?: PinnedCheckout) {
+    try {
+      const checkout = pinned ?? await resolveExternalCheckout(request);
+      const entries = (await externalPlaybooks(workspaceDir, checkout, projectId ? { projectId } : {})).map(({ entry, ...source }) => {
+        if (entry.playbook && (!isAdoptable(entry) || entry.playbook.managerMode === "none")) {
+          return { ...source, entry: { ...entry, playbook: null, errors: [...entry.errors, "External checkout launches require a standalone worktree-isolated playbook with a manager."] } };
+        }
+        return { ...source, entry };
+      });
+      return { checkout, entries };
+    } catch (error) {
+      throw new UserError(errorText(error), { cause: error });
+    }
+  }
+
   async startFromPanel(input: {
     workspaceId: string;
     playbook: string;
@@ -7823,6 +7859,7 @@ export class Runtime {
     sameWorkspace?: boolean | undefined;
     requestKey?: LaunchRequestKey | undefined;
     managerTarget?: ExactManagerTarget | undefined;
+    checkout?: CheckoutRequest | undefined;
     /** false: the new manager creates the run and leaves its ready steps unstarted (default true). */
     autoStart?: boolean | undefined;
     /** Title of the new workspace (only when one is created); empty: the default title. */
@@ -7846,10 +7883,20 @@ export class Runtime {
     const workspace = input.workspaceId ? await this.lookupWorkspace(input.workspaceId) : input.project ? await this.projectCheckout(input.project) : null;
     if (!workspace) throw new UserError(input.workspaceId ? "workspace not found" : "project not found");
     const workspaceDir = workspace.workspaceDirectory ?? workspace.projectRootPath;
-    const loaded = await loadPlaybooks(workspaceDir, { projectId: workspace.projectId });
-    const entry = lookup(loaded.entries, input.playbook);
+    const prior = input.requestKey && await this.readInPlaceLaunch(input.requestKey);
+    if (prior && prior.workspaceId !== workspace.id) throw new UserError("This request_id belongs to another workspace.");
+    const prepared = input.checkout ? await this.prepareExternalLaunch(workspaceDir, input.checkout, workspace.projectId, prior?.checkout) : undefined;
+    const checkout = prepared?.checkout;
+    const entries = prepared?.entries.map(({ entry }) => entry) ?? (await loadPlaybooks(workspaceDir, { projectId: workspace.projectId })).entries;
+    const entry = lookup(entries, input.playbook);
     if (!entry?.playbook) throw new UserError(entry ? `playbook "${input.playbook}" is invalid:\n${entry.errors.join("\n")}` : `no playbook "${input.playbook}"`);
     const playbook = entry.playbook;
+    if (checkout && !input.sameWorkspace) throw new UserError("repo and baseRef start a run in the caller's workspace.");
+    const source = prepared?.entries.find((candidate) => candidate.entry === entry)?.source;
+    const external: ExternalRunCheckout | undefined = checkout && source ? {
+      checkout,
+      definition: { source, ref: source === "origin" ? checkout.ref : null, sha: source === "origin" ? checkout.sha : null, note: null, warning: null },
+    } : undefined;
     if (input.executionId && (input.agentId || input.sameWorkspace || input.child || playbook.singleton)) {
       throw new UserError("Execution isolation can only be overridden when starting a standalone playbook in a new workspace.");
     }
@@ -7862,10 +7909,8 @@ export class Runtime {
     }
     const resolved = engine.resolveRunInputs(playbook, input.inputs);
     if (!resolved.ok) throw new UserError(resolved.errors.join("; "));
-    const prior = input.requestKey && await this.readInPlaceLaunch(input.requestKey);
-    if (prior && prior.workspaceId !== workspace.id) throw new UserError("This request_id belongs to another workspace.");
     if (!input.force && !prior) {
-      const duplicate = this.duplicateOf(workspace.projectId, playbook.id, resolved.inputs);
+      const duplicate = this.duplicateOf(workspace.projectId, playbook.id, resolved.inputs, checkout);
       if (duplicate) {
         if (input.managerTarget) throw new UserError(`Run "${duplicate.runId}" already has these inputs. Use its original request_id to recover it, or allow_duplicate to launch with an exact manager target.`);
         return duplicate;
@@ -7874,9 +7919,9 @@ export class Runtime {
     this.checkConcurrency(playbook, workspace.projectId);
     if ((input.agentId || input.sameWorkspace) && this.recoveringLaunches.has(workspace.id)) throw new UserError("a launch recovery is in progress in this workspace");
     if (input.agentId && playbook.managerMode === "none") throw new UserError(`"${playbook.id}" has no Playbook Manager (manager.mode: none): no agent manages it; start it without choosing one`);
-    if (input.sameWorkspace && (input.requestKey || input.managerTarget)) {
+    if (input.sameWorkspace && (input.requestKey || input.managerTarget || external)) {
       const exactConfig = input.managerTarget ? await this.exactManagerConfig(input.managerTarget) : undefined;
-      return this.startInPlaceRequest(input.requestKey, prior, workspace, playbook, resolved.inputs, input, exactConfig);
+      return this.startInPlaceRequest(input.requestKey, prior, workspace, playbook, resolved.inputs, input, exactConfig, external);
     }
     if (input.agentId) return this.startWithAgent(workspace.id, input.agentId, playbook, resolved.inputs, input);
     if (input.sameWorkspace && playbook.managerMode === "none") {
@@ -7983,8 +8028,9 @@ export class Runtime {
     inputs: Record<string, VarValue>,
     options: Parameters<Runtime["startFromPanel"]>[0],
     exactConfig?: AgentConfig,
+    external?: ExternalRunCheckout,
   ) {
-    const launch = previous ?? { ...request, runId: `run_${shortId()}`, workspaceId: workspace.id };
+    const launch = previous ?? { ...request, runId: `run_${shortId()}`, workspaceId: workspace.id, ...(external ? { checkout: external.checkout } : {}) };
     const file = request && this.inPlaceLaunchFile(request.key);
     const cwd = workspace.workspaceDirectory ?? workspace.projectRootPath;
     this.checkWorkspaceFree(workspace.id, playbook.isolation.mode === "worktree");
@@ -8056,6 +8102,7 @@ export class Runtime {
       }
       const run = await this.startPlaybook({ id: launch.managerAgentId, workspaceId: workspace.id, cwd }, playbook.id, inputs, {
         playbook, inPlaceLaunchId: launch.runId, hold: options.autoStart === false,
+        ...(external ? { external } : {}),
         ...(options.priority !== undefined ? { priority: options.priority } : {}),
         ...(options.quotaExempt ? { quotaExempt: true } : {}),
       });
