@@ -45,7 +45,11 @@ A verified deferred child can outlive its launcher workspace.
 Place `start-checks.json` in the Playbooks plugin data directory. It maps check
 names to absolute paths of executables installed by the daemon operator. The
 plugin calls the executable directly with that directory as its working
-directory, without a shell or agent environment. The executable receives one
+directory, without a shell or agent environment. The default interval after an evaluation finishes is 10 minutes and the
+next evaluation time survives a reload. Use
+`{"anyshift-prs":{"executable":"/absolute/path","intervalMs":600000}}`
+to override the interval for a check. A check can run for up to 90 seconds.
+The executable receives one
 JSON object on standard input and writes one JSON result to standard output.
 
 ```json

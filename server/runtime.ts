@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { scriptLaunch, stopScriptProcess } from "./script-launch";
 import type { LaunchBlocker, StartCondition } from "../shared/start-conditions";
-import { resolveStartConditions, runStartCheck, type CheckResult } from "./start-checks";
+import { DEFAULT_START_CHECK_INTERVAL_MS, resolveStartConditions, runStartCheck, type CheckResult } from "./start-checks";
 import { runInWorkspace, workspaceScriptFile } from "./workspace-exec";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import path from "node:path";
@@ -734,7 +734,7 @@ export class Runtime {
   private readonly launchJobs = new Map<string, LaunchJob>();
   private loadingLaunchJobs?: Promise<void>;
   private deferredTimer: ReturnType<typeof setInterval> | null = null;
-  private checkingDeferred: Promise<void> | null = null;
+  private readonly checkingDeferred = new Map<"run" | "check", Promise<void>>();
   private readonly launchJobChanges = new Map<string, Promise<unknown>>();
   private readonly runningLaunchJobs = new Map<string, Promise<StartedWorkspace>>();
   private readonly recoveringLaunches = new Map<string, string>();
@@ -1070,7 +1070,7 @@ export class Runtime {
     this.subagentArchiveTimers.clear();
     for (const id of [...this.scripts.keys()]) this.stopScript(id);
     if (this.limitKick) clearTimeout(this.limitKick);
-    return Promise.all([this.checkingDeferred?.catch(() => undefined), this.archiveLoop.then(() => this.store.close()), this.bus.close(), this.sessions.flush(), this.usageLedger.flush(), this.usageLog.flush()]).then(() => undefined);
+    return Promise.all([Promise.allSettled(this.checkingDeferred.values()), this.archiveLoop.then(() => this.store.close()), this.bus.close(), this.sessions.flush(), this.usageLedger.flush(), this.usageLog.flush()]).then(() => undefined);
   }
 
   /**
@@ -8363,16 +8363,23 @@ export class Runtime {
       console.error("[playbooks] deferred launch reconciliation:", errorText(error)));
   }
 
-  reconcileDeferredStarts(): Promise<void> {
-    this.checkingDeferred ??= this.checkDeferredStarts().finally(() => { this.checkingDeferred = null; });
-    return this.checkingDeferred;
+  async reconcileDeferredStarts(): Promise<void> {
+    await Promise.all((["run", "check"] as const).map((kind) => {
+      const current = this.checkingDeferred.get(kind);
+      if (current) return current;
+      const sweep = this.checkDeferredStarts(kind).finally(() => this.checkingDeferred.delete(kind));
+      this.checkingDeferred.set(kind, sweep);
+      return sweep;
+    }));
   }
 
-  private async checkDeferredStarts(): Promise<void> {
+  private async checkDeferredStarts(kind: "run" | "check"): Promise<void> {
     await this.loadLaunchJobs();
     for (const job of this.launchJobs.values()) {
       if (this.launchShutdown.signal.aborted) return;
       if (job.status !== "deferred" || !job.deferred) continue;
+      const hasCheck = job.deferred.conditions.some((condition) => "check" in condition);
+      if (hasCheck !== (kind === "check")) continue;
       await this.checkDeferredStart(job, job.deferred).catch((error: unknown) =>
         console.error(`[playbooks] could not check launch ${job.runId}:`, errorText(error)));
     }
@@ -8384,6 +8391,7 @@ export class Runtime {
     const states = [...deferred.states];
     const now = Date.now();
     const checksDue = deferred.nextCheckAt <= now;
+    let nextIntervalMs = 0;
     for (const [index, condition] of deferred.conditions.entries()) {
       if (this.launchShutdown.signal.aborted || this.launchJobs.get(job.runId) !== job) return;
       if ("run" in condition) {
@@ -8407,13 +8415,15 @@ export class Runtime {
       if (impossible || !checksDue) continue;
       const { name, inputs } = condition.check;
       try {
-        const result = await runStartCheck(path.dirname(this.worktreesDir), name, {
+        const { result, intervalMs } = await runStartCheck(path.dirname(this.worktreesDir), name, {
           requestId: job.runId, projectId: job.reservation.projectId, inputs, state: states[index],
         }, this.launchShutdown.signal);
-        states[index] = result.state ?? states[index];
+        nextIntervalMs = Math.max(nextIntervalMs, intervalMs);
+        states[index] = result.state === undefined ? states[index] : result.state;
         if (result.status !== "ready") blockers.push(...result.blockers);
         if (result.status === "blocked") impossible = true;
       } catch {
+        nextIntervalMs = Math.max(nextIntervalMs, DEFAULT_START_CHECK_INTERVAL_MS);
         blockers.push({ ref: name, detail: "The approved pre-launch check is unavailable or did not return a valid result. It will be retried." });
       }
     }
@@ -8431,7 +8441,7 @@ export class Runtime {
       const status = impossible ? "blocked" : blockers.length > 0 ? "deferred" : "preparing";
       const next = {
         ...job, status, blockers: blockers.slice(0, 20),
-        deferred: { ...deferred, states, nextCheckAt: checksDue ? now + 60_000 : deferred.nextCheckAt },
+        deferred: { ...deferred, states, nextCheckAt: nextIntervalMs > 0 ? Date.now() + nextIntervalMs : deferred.nextCheckAt },
       } satisfies LaunchJob;
       // This journal write is the provisioning claim and shares the lock with dismissal.
       await this.saveLaunchJob(next);

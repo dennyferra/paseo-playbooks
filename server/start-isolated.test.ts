@@ -690,6 +690,37 @@ printf '%s' '{"status":"ready"}'
     expect(newWorkspaces).toHaveLength(0);
   });
 
+  it("persists the next external check time and retains evaluator state through reload", async () => {
+    const { call, dir, runtime, store, paseo } = await queueFixture();
+    const check = path.join(dir, "check");
+    await writeFile(check, `#!/bin/sh
+echo checked >> checks
+printf '%s' '{"status":"waiting","blockers":[{"ref":"pr","detail":"open"}],"state":{"dependency":"pr"}}'
+`, { mode: 0o700 });
+    await writeFile(path.join(dir, "start-checks.json"), JSON.stringify({
+      fixture: { executable: check, intervalMs: 120_000 },
+    }));
+    const launch = await call("agent", "ws-user", {
+      playbook: "plain", after: [{ check: { name: "fixture", inputs: {} } }],
+    });
+    const runId = launch.structuredContent!.runId!;
+    await runtime.reconcileDeferredStarts();
+    const journal = path.join(dir, "launch-intents", "jobs", `${runId}.json`);
+    const { deferred } = JSON.parse(await readFile(journal, "utf8"));
+    expect(deferred.states).toEqual([{ dependency: "pr" }]);
+    expect(deferred.nextCheckAt - Date.now()).toBeGreaterThan(115_000);
+    await runtime.dispose();
+
+    const restored = new Runtime(store, { autoStartAgents: false, debounceMs: 0 });
+    runtimes.push(restored);
+    await restored.attach(paseo as never);
+    await restored.reconcileDeferredStarts();
+    expect(await readFile(path.join(dir, "checks"), "utf8")).toBe("checked\n");
+    expect(await restored.pendingLaunch(runId)).toMatchObject({
+      status: "deferred", blockers: [{ ref: "pr", detail: "open" }],
+    });
+  });
+
   it("blocks success prerequisites for canceled runs and admits terminal prerequisites exactly once", async () => {
     const { call, dir, runtime, store, newWorkspaces } = await queueFixture();
     const playbook = (await loadPlaybooks(dir, { projectId: "p" })).entries.find(({ id }) => id === "plain")!.playbook!;
