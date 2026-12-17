@@ -8,19 +8,51 @@
 
 **Contents:** [What it is](#what-it-is) · [Example](#example) · [Core concepts](#core-concepts) · [Get started](#get-started) · [Documentation](#documentation) · [Development](#development) · [Status](#status)
 
-> **Stop supervising every agent. Start shipping a repeatable engineering system.**
+> **A workflow engine for autonomous agents**
 
 ## What it is
 
-Paseo Playbooks turns "what happens next?" into versioned YAML. Investigate, implement,
-review, test, ask for approval, wait, retry, and recover, with specialist agents for
-judgment, scripts for facts, and explicit human gates for consequential decisions.
-The workflow lives in your repository, reviewed and validated like other code, not hidden
-in a chat or one long prompt.
+Paseo Playbooks lets agents decide how to complete each step. You define when work
+needs an independent review, a passing test or human approval in a YAML file you
+version alongside your code. If a step fails, restart it without repeating completed work.
 
 The Playbooks panel makes the entire process visible across every workspace:
 
 ![The Playbooks panel showing a running Docs check playbook as a graph](assets/panel.png)
+
+For a playbook that creates a new run workspace, use `workspace: { base: origin/main }` to fetch and branch from that origin branch. Verified launches use their pinned commit. `start_playbook` waits up to five seconds for background preflight by default. A pending launch includes its run ID for `get_run`.
+
+### Choosing a manager
+
+By default, the conversation calling `start_playbook` manages the run, even in a new workspace. One conversation can manage multiple runs. Each wake-up identifies the run and workspace. Include `runId` on every manager command.
+
+The launch option `managerMode` overrides `manager.mode` in YAML, then `manager.lifecycle` in repository defaults. Omit all three for `caller`. A launch without a calling agent uses a dedicated manager. Inline blocks share the containing run. Fan-out children inherit its manager unless configured otherwise. Use `dedicated` (legacy `always_on`) for a separate agent or `none` for plugin-driven execution.
+
+```yaml
+manager: { mode: dedicated }
+```
+
+## Managing runs from another conversation
+
+Use the same local `projectId` for `list_playbooks`, `validate_playbooks` and `start_playbook`. They read the target's verified origin default branch. The caller stays in its own conversation. Omit workspace and checkout arguments when specifying a project. A project coordinator can only target its own project.
+
+For example, launch or claim a release pipeline from a conversation on the same daemon.
+
+```json
+{"playbook":"release_trains","projectId":"my-project","managerMode":"caller"}
+```
+
+A first claim creates the singleton only if absent. Repeating it keeps the workspace, queue, decisions and batches. To transfer a live pipeline, pass `takeOver: true`. Supply `expectedManagerId` to guard against a concurrent change. Automatic handoffs never change ownership. New batches inherit the pipeline conversation. Existing batches retain their managers. Unowned pipelines use separate batch managers.
+
+Use `list_runs` with `managedByMe: true` or `orphaned: true` to find work. For a live owner, `adopt_run` requires both takeover and the manager ID observed with `get_run`. An orphan only needs the run ID.
+
+```json
+{"runId":"run_abcdef","takeOver":true,"expectedManagerId":"previous-agent-id"}
+```
+
+Adoption preserves paused state, pending gates, steps and outputs. Read `get_run` for the current batches, approvals and pending follow-ups. Gate requests, failures, escalations and outstanding follow-ups carry run and job IDs. Enqueueing alone does not wake the owner.
+
+Jobs expose `fromRunId`, `fromStepId`, `fromPlaybook` and `fromManagerAgentId`. For older jobs the plugin uses the source record when available. The pipeline or responsible batch manager may call `notify_origin({jobId, message})`. The result reports `delivered`, `archived` or `unavailable`. The release manager remains responsible for recording follow-up via `forJob` or `record_followup`.
 
 ## Example
 
@@ -63,12 +95,17 @@ More: [the PR workflow](examples/.paseo/plugins/playbooks/pr.yaml),
 - **Playbook:** the versioned workflow graph.
 - **Role:** reusable instructions and agent settings.
 - **Step:** a role agent, a script, a gate, or a nested playbook.
+- Use `role.route` to select a step's provider, model, and optional mode and thinking setting from its declared inputs, including outputs wired from a prior step. Set `require_mode: true` in the route to require a valid mode for the selected target.
+- Wire `steps.<id>.attempt.number` and `steps.<id>.attempt.outcome` as explicit inputs to bind downstream evidence to a settled role or script dependency.
 - **Outcome:** a declared result that routes to a permitted step. Loops are bounded.
+- Each agent step resumes its own idle session on subsequent attempts within a run. Set `role.reentry: { reuse_agent: false }` to start a fresh agent each time. Each visit has a new attempt. If the session is unavailable or its execution context changed, the step starts a fresh agent with its saved outputs and the new feedback.
 - **Gate:** an explicit decision point; a person decides it in the panel or in chat.
 - **Run:** durable state, history, outputs, workspaces and recovery data; a failed step can be restarted without replaying the rest.
 - **Project Playbooks Manager** opens a project’s coordinator conversation from the Playbooks screen. It watches runs and proposes workflow changes in pull requests. Configure it with `project_playbooks_manager:` in `project_manager/project_manager.yaml`. Existing `project_manager:` blocks still work.
 
 Set `background: true` inside a `fanout` block to hide item and refill workspaces from the sidebar. Descendant fan-outs inherit background visibility.
+
+To launch an isolated playbook from an operational workspace against a separate local Git checkout, pass `repo` and `baseRef` to `start_playbook`. Pass the same pair to `validate_playbooks` to preview the pinned commit and available definitions.
 
 More (burn rate limiting, warden, usage log, fan-out, isolation, panel languages):
 [what makes it different](docs/details.md#what-makes-it-different).
@@ -108,10 +145,17 @@ cp -R examples/.paseo/plugins/playbooks .paseo/plugins/
 The [playbook-writing skill](skills/paseo-playbooks/SKILL.md) teaches agents the format and
 validation rules.
 
+### Playbooks agents across hosts
+
+With multiple hosts configured, open **Runs → Agents across hosts**. The current host starts selected. Choose additional hosts to see their unarchived Playbooks agents together, most recently updated first. The list refreshes every minute. Select an agent to open its chat on the host shown, where navigation is available.
+
+The status belongs to the agent. Use **Back to runs** and the host selector to check run outcomes or handle approvals. Leaving the view clears its host selection.
+
 ## Documentation
 
 - [Overview](OVERVIEW.md) (also in [French](OVERVIEW.fr.md) and [Simplified Chinese](OVERVIEW.zh-CN.md))
 - [Getting started](https://playbooks.paseo.lerenn.dev/getting-started.html)
+- [Deferred start prerequisites](docs/deferred-start.md)
 - [Format reference](https://playbooks.paseo.lerenn.dev/reference.html#playbook)
 - [How it works](https://playbooks.paseo.lerenn.dev/how-it-works.html)
 - [Project Playbooks Manager reference](https://playbooks.paseo.lerenn.dev/reference.html#project_manager)
@@ -145,3 +189,7 @@ want AI-assisted engineering workflows to be explicit, inspectable, and repeatab
 Try one small workflow. Then tell us what the factory should learn next.
 
 This README opening is based on the README proposal in [#316](https://github.com/lerenn/paseo-playbooks/issues/316) by @noor-latif (thank you).
+
+## Role skills
+
+Set `skills: { inherit: false, allow: [] }` in defaults/main.yaml to tell step and gate agents to ignore ambient skills. Add `skills: { allow: [qa] }` in role.yaml to extend the default list. A role can override inherit. Omission preserves provider behavior. This is system prompt guidance. The provider may still list skills and files remain accessible.

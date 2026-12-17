@@ -36,7 +36,18 @@ function fakePaseo(dir: string) {
   const paseo = {
     agents: { ref },
     workspaces: {
-      ref: (id: string) => ({ refresh: async () => workspace(id), agents: { create: createAgent }, archive: async () => undefined }),
+      ref: (id: string) => ({
+        refresh: async () => workspace(id),
+        agents: { create: createAgent },
+        archive: async () => undefined,
+        setMetadata: async () => undefined,
+        terminals: {
+          create: async ({ args }: { args: string[] }) => ({
+            capture: async () => ({ lines: [args.at(-1)!] }),
+            kill: async () => undefined,
+          }),
+        },
+      }),
       create: async (input: { title: string; source: unknown }) => {
         created.push(input);
         return { id: `wt${created.length}`, agents: { create: createAgent } };
@@ -52,6 +63,7 @@ echo '{"summary": "planned", "outputs": {"ready": ["a", "b"], "base": "main"}}'
 
 const CHILD = `
 title: Child
+manager: { mode: dedicated }
 inputs:
   item: { type: string, required: true }
   base: { type: string }
@@ -134,6 +146,7 @@ const end = (ctx: Ctx, runId: string, status: "completed" | "failed", outputs: R
 
 const REFILL = `
 title: Refill
+manager: { mode: dedicated }
 inputs:
   done: { type: string }
 outputs:
@@ -699,8 +712,16 @@ describe("a pool that waits on blockers accepts items (ADR 2026-11-18-pool-wait-
     await until(() => kids(ctx, run.id).every((child) => child.status === "running"));
     await end(ctx, a.id, "completed", { result: "ra" });
     await end(ctx, b.id, "completed", { result: "rb" });
-    await until(() => refillWs(ctx, 1) > 0);
-    await waitingPass(ctx, (await createPass(ctx, refillWs(ctx, 1), '["a","b"]')).id);
+    // The first refill can start before the second child finishes. In that case
+    // the pool needs a second pass to see both results before it can drain.
+    for (const n of [1, 2]) {
+      await until(() => refillWs(ctx, n) > 0);
+      const keys = pool(ctx, run.id).passes[n - 1]!.keys;
+      const pass = await createPass(ctx, refillWs(ctx, n), JSON.stringify(keys));
+      await until(() => pool(ctx, run.id).passes[n - 1]!.status === "running");
+      await waitingPass(ctx, pass.id);
+      if (keys.length === 2) break;
+    }
     await until(() => stepOf(ctx, run.id).status === "completed");
   });
 });

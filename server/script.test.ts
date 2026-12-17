@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadPlaybooks } from "./loader";
 import { Runtime } from "./runtime";
+import { AttemptSchema, isActive, summarizeRun } from "../shared/types";
 import { RunStore } from "./store";
 
 const EXAMPLES = path.resolve(__dirname, "..", "examples");
@@ -26,13 +27,14 @@ function fakePaseo() {
   return { paseo: { agents: { ref }, workspaces: { ref: () => ({ refresh: async () => workspace }) } }, sent, workspace };
 }
 
-async function setup(playbook: string, scripts: Record<string, string>) {
+async function setup(playbook: string, scripts: Record<string, string>, otherPlaybooks: Record<string, string> = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "script-"));
   temps.push(dir);
   const root = path.join(dir, ".paseo/plugins/playbooks");
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await cp(path.join(EXAMPLES, ".paseo/plugins/playbooks/roles"), path.join(root, "roles"), { recursive: true });
   await writeFile(path.join(root, "wait.yaml"), playbook);
+  for (const [name, body] of Object.entries(otherPlaybooks)) await writeFile(path.join(root, name), body);
   for (const [name, body] of Object.entries(scripts)) {
     await writeFile(path.join(root, "scripts", name), body);
     await chmod(path.join(root, "scripts", name), 0o755);
@@ -81,6 +83,126 @@ echo '{"summary": "merged", "outputs": {"merged_sha": "abc123"}}'
 `;
 
 describe("script steps", () => {
+  it("settles a restarted run's after-task when its successful script leaves only a skipped successor", async () => {
+    const { loaded, store, runtime } = await setup(`
+title: Restart
+concurrency: 1
+steps:
+  - id: first
+    script: { run: success.sh }
+  - id: middle
+    needs: [first]
+    script: { run: success.sh }
+after:
+  - id: audit
+    trigger: auto
+    playbook: { name: audit }
+`, { "success.sh": "#!/bin/sh\nexit 0\n" }, { "audit.yaml": `
+title: Audit
+steps:
+  - id: check
+    script: { run: success.sh }
+  - id: extra
+    needs: [check]
+    when: { loop: ">=1" }
+    script: { run: success.sh }
+` });
+    expect(loaded.errors).toEqual([]);
+    const caller = { id: "m", workspaceId: "ws", cwd: "/" };
+    const run = await runtime.startPlaybook(caller, "wait", {}, { playbook: loaded.playbook! });
+    await until(() => store.get(run.id)!.steps["audit.extra"]!.status === "skipped");
+    expect(store.get(run.id)!.after.audit!.status).toBe("completed");
+
+    await runtime.restartRun(run.id, "middle", null, caller.id);
+    await until(() => store.get(run.id)!.steps["audit.check"]!.attempts.at(-1)?.n === 2 &&
+      store.get(run.id)!.steps["audit.extra"]!.status === "skipped");
+    const restarted = store.get(run.id)!;
+    expect(restarted.after.audit!.status).toBe("completed");
+    expect(isActive(restarted)).toBe(false);
+    const next = await runtime.startPlaybook(caller, "wait", {}, { playbook: loaded.playbook! });
+    expect(next.id).not.toBe(run.id);
+  });
+
+  it("passes the settled upstream retry attempt to a dependent script", async () => {
+    const playbook = `
+title: Evidence
+steps:
+  - id: produce
+    script: { run: produce.sh }
+    retries: 1
+  - id: consume
+    needs: [produce]
+    script: { run: consume.sh }
+    inputs:
+      source_number: "{{ steps.produce.attempt.number }}"
+      source_outcome: "{{ steps.produce.attempt.outcome }}"
+`;
+    const { loaded, store, runtime } = await setup(playbook, {
+      "produce.sh": '#!/bin/sh\n[ "$PLAYBOOK_ATTEMPT" -eq 2 ]\n',
+      "consume.sh": '#!/bin/sh\n[ "$PLAYBOOK_INPUT_SOURCE_NUMBER/$PLAYBOOK_INPUT_SOURCE_OUTCOME/$PLAYBOOK_ATTEMPT" = "2/success/1" ]\n',
+    });
+    expect(loaded.errors).toEqual([]);
+    const run = await runtime.startPlaybook({ id: "m", workspaceId: "ws", cwd: "/" }, "wait", {}, { playbook: loaded.playbook! });
+    await until(() => store.get(run.id)!.steps.consume!.status === "completed");
+  });
+
+  const RESULT_PLAYBOOK = `
+title: Result
+steps:
+  - id: check
+    script: { run: result.sh }
+    outputs: { snapshot: {} }
+`;
+
+  it("parses a result longer than the 4,000-character display tail", async () => {
+    const snapshot = "x".repeat(7400);
+    const line = JSON.stringify({ summary: "captured", outputs: { snapshot } });
+    const { loaded, store, runtime } = await setup(RESULT_PLAYBOOK, {
+      "result.sh": `#!/bin/sh
+printf '%s\n\n' '${line}'
+`,
+    });
+    const run = await runtime.startPlaybook({ id: "m", workspaceId: "ws", cwd: "/" }, "wait", {}, { playbook: loaded.playbook! });
+    await until(() => store.get(run.id)!.steps.check!.status === "completed");
+    const state = store.get(run.id)!.steps.check!;
+    expect(state.outputs).toEqual({ snapshot });
+    expect(state.attempts[0]!.report!.summary).toBe("captured");
+    expect(state.attempts[0]!.lastMessage).toBe(`${line}\n\n`.slice(-4000).trimEnd());
+  });
+
+  it("assembles a result line across stdout chunks", async () => {
+    const { loaded, store, runtime, dir } = await setup(RESULT_PLAYBOOK, {
+      "result.sh": `#!/bin/sh
+printf '%s' '{"outputs":{"snapshot":"first'
+while [ ! -f "$PWD/go" ]; do sleep 0.05; done
+printf '%s' ' second"}}'
+`,
+    });
+    const run = await runtime.startPlaybook({ id: "m", workspaceId: "ws", cwd: "/" }, "wait", {}, { playbook: loaded.playbook! });
+    await until(() => runtime.scriptOutput(run.id, "check").tail.endsWith('"first'));
+    await writeFile(path.join(dir, "go"), "");
+    await until(() => store.get(run.id)!.steps.check!.status === "completed");
+    expect(store.get(run.id)!.steps.check!.outputs).toEqual({ snapshot: "first second" });
+  });
+
+  it("reports a size failure when the result exceeds 64 KiB in UTF-8", async () => {
+    const line = JSON.stringify({ outputs: { snapshot: "é".repeat(32 * 1024) } });
+    const { loaded, store, runtime } = await setup(RESULT_PLAYBOOK, {
+      "result.sh": `#!/bin/sh
+printf '%s\n' '${line}'
+`,
+    });
+    const run = await runtime.startPlaybook({ id: "m", workspaceId: "ws", cwd: "/" }, "wait", {}, { playbook: loaded.playbook! });
+    await until(() => store.get(run.id)!.status === "failed");
+    const attempt = store.get(run.id)!.steps.check!.attempts[0]!;
+    expect(attempt.report).toMatchObject({
+      outcome: "failure",
+      summary: expect.stringMatching(/stdout result line exceeds the 64 KiB limit$/),
+      outputs: {},
+    });
+    expect(attempt.lastMessage).toBe(`${line}\n`.slice(-4000).trimEnd());
+  });
+
   it("load with their path and poll interval", async () => {
     const { loaded } = await setup(POLLING, { "wait.sh": WAIT_SH });
     expect(loaded.errors).toEqual([]);
@@ -130,6 +252,9 @@ steps:
     expect(state.outputs).toEqual({ merged_sha: "abc123" });
     expect(state.attempts).toHaveLength(1);
     expect(state.attempts[0]!.checks).toBe(2);
+    expect(state.attempts[0]!.progress).toBeNull();
+    const { progress: _progress, ...legacyAttempt } = state.attempts[0]!;
+    expect(AttemptSchema.parse(legacyAttempt).progress).toBeNull();
     expect(state.attempts[0]!.lastMessage).toMatch(/checking https:\/\/x\/pull\/7 \(check 2\)/);
     expect(store.get(run.id)!.steps.deploy!.status).toBe("ready");
     await until(() => sent.some((entry) => entry.agentId === "m"));
@@ -138,6 +263,51 @@ steps:
     expect(wake).toMatch(/do not call complete_step/);
     expect(wake).toMatch(/Ready: deploy/);
     expect(wake).not.toMatch(/starts by itself/);
+  });
+
+  it("persists poll progress across a restart, keeps the latest valid value, and retains it after completion", async () => {
+    const firstLine = JSON.stringify({ progress: { done: 1, total: 4, label: "Starting" }, padding: "x".repeat(7400) });
+    const script = `#!/bin/sh
+case "$PLAYBOOK_CHECK" in
+  1) printf '%s\\n' '${firstLine}' ;;
+  2) echo '{"progress":{"done":3,"total":4,"label":"Deploying"}}' ;;
+  3) echo '{"progress":{"done":-1,"total":4}}' ;;
+  4) echo 'plain polling output' ;;
+  *) echo '{"summary":"merged","outputs":{"merged_sha":"abc123"}}'; exit 0 ;;
+esac
+exit 75
+`;
+    const { loaded, store, runtime } = await setup(POLLING, { "wait.sh": script });
+    const run = await runtime.startPlaybook({ id: "m", workspaceId: "ws", cwd: "/" }, "wait", { pr: "synthetic" }, { playbook: loaded.playbook! });
+    await until(() => store.get(run.id)!.steps.wait_merge!.attempts[0]!.checks === 1);
+    const first = store.get(run.id)!.steps.wait_merge!.attempts[0]!;
+    expect(first.progress).toEqual({ done: 1, total: 4, label: "Starting" });
+    expect(first.report).toBeNull();
+    expect(first.lastMessage).toBe(firstLine.slice(-3999));
+    await runtime.dispose();
+
+    const restored = new RunStore(store.dir);
+    await restored.init();
+    expect(restored.get(run.id)!.steps.wait_merge!.attempts[0]!.progress).toEqual(first.progress);
+    const resumed = new Runtime(restored, { autoStartAgents: false });
+    runtimes.push(resumed);
+    const fake = fakePaseo();
+    fake.workspace.workspaceDirectory = run.workspaceDir;
+    await resumed.attach(fake.paseo as never);
+    await until(() => restored.get(run.id)!.steps.wait_merge!.attempts[0]!.checks === 2);
+    const latest = { done: 3, total: 4, label: "Deploying" };
+    expect(restored.get(run.id)!.steps.wait_merge!.attempts[0]!.progress).toEqual(latest);
+    expect(summarizeRun(restored.get(run.id)!).steps.wait_merge!.progress).toEqual(latest);
+    await until(() => restored.get(run.id)!.steps.wait_merge!.attempts[0]!.checks === 4);
+    expect(restored.get(run.id)!.steps.wait_merge!.attempts[0]!.progress).toEqual(latest);
+    expect(restored.get(run.id)!.steps.wait_merge!.attempts[0]!.lastMessage).toBe("plain polling output");
+    await until(() => restored.get(run.id)!.steps.wait_merge!.status === "completed");
+    expect(restored.get(run.id)!.steps.wait_merge!.attempts[0]!.progress).toEqual(latest);
+    expect(restored.get(run.id)!.steps.wait_merge!.outputs).toEqual({ merged_sha: "abc123" });
+    await resumed.dispose();
+    const completed = new RunStore(store.dir);
+    await completed.init();
+    expect(completed.get(run.id)!.steps.wait_merge!.attempts[0]!.progress).toEqual(latest);
   });
 
   it("fail fast, naming the missing path and the workspace head, when the script file is not in the checkout", async () => {

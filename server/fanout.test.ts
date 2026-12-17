@@ -28,22 +28,33 @@ function fakePaseo(dir: string) {
     reload: async () => undefined,
     archive: async () => undefined,
   });
-  const createAgent = async () => {
+  const createAgent = vi.fn(async () => {
     const id = `mgr${++agents}`;
     return { id, send: async (text: string) => void sent.push({ agentId: id, text }) };
-  };
+  });
   const workspace = (id: string) => ({ id, projectId: "p", workspaceDirectory: dir, background: created[Number(id.slice(2)) - 1]?.background });
   const paseo = {
     agents: { ref },
     workspaces: {
-      ref: (id: string) => ({ refresh: async () => workspace(id), agents: { create: createAgent }, archive: async () => undefined }),
+      ref: (id: string) => ({
+        refresh: async () => workspace(id),
+        agents: { create: createAgent },
+        archive: async () => undefined,
+        setMetadata: async () => undefined,
+        terminals: {
+          create: async ({ args }: { args: string[] }) => ({
+            capture: async () => ({ lines: [args.at(-1)!] }),
+            kill: async () => undefined,
+          }),
+        },
+      }),
       create: async (input: { title: string; source: unknown; background?: boolean }) => {
         created.push(input);
         return { id: `wt${created.length}`, agents: { create: createAgent } };
       },
     },
   };
-  return { paseo, sent, created };
+  return { paseo, sent, created, createAgent };
 }
 
 const PLAN_SH = `#!/bin/sh
@@ -52,6 +63,7 @@ echo '{"summary": "planned", "outputs": {"ready": ["a", "b", "c"], "base": "main
 
 const CHILD = `
 title: Child
+manager: { mode: dedicated }
 inputs:
   item: { type: string, required: true }
   base: { type: string }
@@ -141,6 +153,36 @@ const end = (ctx: Ctx, runId: string, status: "completed" | "failed", outputs: R
   });
 const stepOf = (ctx: Ctx, runId: string, stepId = "spawn") => ctx.store.get(runId)!.steps[stepId]!;
 
+it("keeps two slow sandboxes in the same fan-out while their sibling starts", async () => {
+  const ctx = await setup({ "parent.yaml": parent(SPAWN.replace("max_active: 2", "max_active: 3")), "child.yaml": CHILD });
+  const ref = ctx.paseo.workspaces.ref;
+  let ready = false;
+  const createProbe = vi.fn(async ({ args }: { args: string[] }) => {
+    if (!ready) {
+      const failures = [
+        "Kubernetes Sandbox could not start the sandbox: Could not reach the Gateway (timeout).",
+        "Plugin RPC timed out: kubernetes-sandbox.hook",
+      ];
+      throw new Error(`Plugin kubernetes-sandbox terminal.create.before failed: ${failures[(createProbe.mock.calls.length - 1) % failures.length]}`);
+    }
+    return { capture: async () => ({ lines: [args.at(-1)!] }), kill: async () => undefined };
+  });
+  vi.spyOn(ctx.paseo.workspaces, "ref").mockImplementation((id) =>
+    id === "wt1" || id === "wt2" ? { ...ref(id), terminals: { create: createProbe } } : ref(id),
+  );
+  const run = await startParent(ctx);
+  await until(() => createProbe.mock.calls.length >= 2 && ctx.createAgent.mock.calls.length === 1);
+  const items = () => stepOf(ctx, run.id).fanout!.children.slice(0, 2);
+  const original = items().map(({ runId, workspaceId }) => ({ status: "starting", runId, workspaceId }));
+  expect(original.map(({ workspaceId }) => workspaceId)).toEqual(["wt1", "wt2"]);
+  expect(items()).toMatchObject(original);
+  ready = true;
+  await until(() => ctx.createAgent.mock.calls.length === 3);
+  expect(ctx.created).toHaveLength(3);
+  expect(createProbe.mock.calls.length).toBeGreaterThanOrEqual(4);
+  expect(items()).toMatchObject(original);
+});
+
 describe("list values", () => {
   it("parse a JSON array of scalars and flat objects, within bounds", () => {
     expect(parseList('["a", 2, true, {"id": "x", "n": 1}]')).toMatchObject({ ok: true, text: '["a",2,true,{"id":"x","n":1}]' });
@@ -213,7 +255,7 @@ describe("fan-out runs", () => {
   it.each([true, false])("propagates background workspace creation through descendants when configured as %s", async (background) => {
     const outer = SPAWN.replace("max_active: 2", `max_active: 1\n      background: ${background}`);
     const inner = parent(SPAWN.replace("playbook: child", "playbook: leaf").replace("max_active: 2", "max_active: 1\n      background: false"))
-      .replace("title: Parent", "title: Child\ninputs: { item: {}, base: {} }");
+      .replace("title: Parent", "title: Child\nmanager: { mode: dedicated }\ninputs: { item: {}, base: {} }");
     const ctx = await setup({ "parent.yaml": parent(outer), "child.yaml": inner, "leaf.yaml": CHILD });
     await startParent(ctx);
     await until(() => ctx.created.length === 1);
@@ -456,6 +498,20 @@ workspace: { metadata: { "${key}": child-profile } }`),
     expect(summarizeRun(ctx.store.get(child.id)!).parent).toEqual({ runId: run.id, stepId: "spawn", key: "a" });
   });
 
+  it("reports a starting child as retryable until its run can be canceled", async () => {
+    const ctx = await setup();
+    const parent = await startParent(ctx);
+    await until(() => ctx.created.length === 2);
+    const childId = stepOf(ctx, parent.id).fanout!.children[0]!.runId!;
+    expect(() => ctx.runtime.runToCancel(childId)).toThrow(/still starting.*Retry cancel_run/);
+    expect(() => ctx.runtime.runToCancel("run_unknown")).toThrow(/unknown run/);
+
+    await createChild(ctx, 1, "a");
+    const target = ctx.runtime.runToCancel(childId);
+    const canceled = await ctx.runtime.cancelRun(target.id, "stop", null);
+    expect(canceled.status).toBe("canceled");
+  });
+
   it("refuses start_step and nudge_step for a fan-out step", async () => {
     const ctx = await setup();
     const run = await startParent(ctx);
@@ -597,4 +653,17 @@ describe("replaced fan-out children", () => {
     const saved = { key: "a", index: 0, item: "1", status: "completed", runId: "run_x" };
     expect(FanoutChildSchema.parse(saved).previous).toEqual([]);
   });
+});
+
+it("inherits the active parent manager for fan-out items without a mode", async () => {
+  const ctx = await setup({ "parent.yaml": parent(SPAWN), "child.yaml": CHILD.replace("manager: { mode: dedicated }", "") });
+  const run = await startParent(ctx);
+  await until(() => ctx.store.list().length === 3);
+  const children = ctx.store.list().filter(child => child.parent?.runId === run.id);
+  expect(children).toHaveLength(2);
+  for (const child of children) {
+    expect(child.managerAgentId).toBe(run.managerAgentId);
+    expect(child.workspaceId).not.toBe(run.workspaceId);
+  }
+  expect(ctx.createAgent).not.toHaveBeenCalled();
 });

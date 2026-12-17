@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { StartAfterSchema } from "./start-conditions";
 import { stepTiming } from "./slow";
 import { stepWaitedMs } from "./wait";
 
@@ -40,6 +41,15 @@ export const AgentTargetSchema = z.object({
 });
 export type AgentTarget = z.infer<typeof AgentTargetSchema>;
 
+/** Project fallback shorthand or an explicit provider target with its own settings. */
+export const ProviderFallbackSchema = z.union([z.string(), AgentTargetSchema.extend({
+  provider: z.string().regex(/^[^/\s]+$/),
+  model: z.string().regex(/^\S+$/),
+  mode: z.string().trim().min(1).optional(),
+  thinking: z.string().trim().min(1).optional(),
+}).strict()]);
+export type ProviderFallback = z.infer<typeof ProviderFallbackSchema>;
+
 export const AgentSettingsSchema = AgentTargetSchema.extend({
   /** Targets tried, in order, after this one when its provider is out of tokens (the rest of a multi-entry tier). */
   fallback: z.array(AgentTargetSchema).optional(),
@@ -59,13 +69,13 @@ export const ManagerCompactSchema = z.union([
 ]);
 export type ManagerCompact = z.infer<typeof ManagerCompactSchema>;
 /**
- * Whether a run has a Playbook Manager: `always_on` (default) is one agent that drives the run from start to end;
+ * Whether a run has a Playbook Manager: `caller` (default) reuses the caller, `dedicated` (legacy `always_on`) is one agent that drives the run from start to end;
  * `none` has no manager agent: the plugin starts steps, applies reports, opens gates and stops the run on failure.
  */
-export const ManagerModeSchema = z.enum(["always_on", "none"]);
+export const ManagerModeSchema = z.enum(["caller", "dedicated", "always_on", "none"]);
 export type ManagerMode = z.infer<typeof ManagerModeSchema>;
 /** Used when neither the playbook nor `defaults/main.yaml` sets `manager.mode`. */
-export const DEFAULT_MANAGER_MODE: ManagerMode = "always_on";
+export const DEFAULT_MANAGER_MODE: ManagerMode = "caller";
 
 /**
  * The watchdog for a reported step the manager has not acted on (`manager.nudge`): after `afterMs` of waiting, with the
@@ -280,6 +290,8 @@ export const InputWiringSchema = z.object({
 export type InputWiring = z.infer<typeof InputWiringSchema>;
 
 export const RoleSchema = z.object({
+  /** Effective skill names. Undefined leaves provider behavior unchanged. */
+  allowedSkills: z.array(z.string()).optional(),
   id: z.string(),
   title: z.string(),
   readonly: z.boolean(),
@@ -333,6 +345,19 @@ export const DependencyWaitSchema = z.object({
 });
 export type DependencyWait = z.infer<typeof DependencyWaitSchema>;
 
+export const StepRouteSchema = z.object({
+  /** Provider ID or a template over declared step inputs. */
+  provider: z.string().min(1),
+  /** Model ID or a template over declared step inputs. */
+  model: z.string().min(1),
+  /** Thinking option ID or a template over declared step inputs. */
+  thinking: z.string().min(1).optional(),
+  /** Mode ID or a template over declared step inputs. */
+  mode: z.string().min(1).optional(),
+  /** Refuse to start when the selected target has no explicit mode. */
+  require_mode: z.boolean().optional(),
+}).strict();
+
 export const StepSchema = z.object({
   paceOnHold: z.enum(["wait", "fallback"]).optional(),
   id: z.string(),
@@ -344,6 +369,7 @@ export const StepSchema = z.object({
   description: z.string().optional(),
   kind: z.enum(["agent", "gate", "script", "handoff", "branch", "fanout"]),
   role: z.string().optional(),
+  route: StepRouteSchema.optional(),
   gate: z.string().optional(),
   /** Script steps: the executable, relative to the workspace (`<playbooks folder>/scripts/<name>`). */
   script: z.string().optional(),
@@ -424,6 +450,7 @@ export const StepSchema = z.object({
   silenceMs: z.number().int().min(0).optional(),
   /** Agent steps: archive the step's agents once it completes, and each attempt's once the next starts. Unset = true. */
   archiveAgents: z.boolean().optional(),
+  reuseAgentOnReentry: z.boolean().optional(),
   /** Agent steps: `false` (`manage.auto_start: false`) keeps the step `ready` until the manager starts it with a brief. Unset = the plugin starts it. */
   autoStart: z.boolean().optional(),
   /** `true` (`manage.notify`): the step's normal completion wakes the manager. Unset = only failures, gates and judgment calls do. */
@@ -517,6 +544,8 @@ export const DEFAULT_ISOLATION: Isolation = { mode: "none", submodules: "none", 
 export const RunWorktreeSchema = z.object({
   path: z.string(),
   branch: z.string(),
+  /** Git checkout that supplied the worktree when it differs from the agent's workspace. */
+  sourceRepo: z.string().optional(),
   /** The ref it was created from (e.g. origin/main) and that ref's commit. */
   base: z.string(),
   baseSha: z.string(),
@@ -603,7 +632,8 @@ export const PlaybookSchema = z.object({
     })
     .default({}),
   /** `manager.mode`: `none` = no manager agent, the plugin drives the run. Unset on runs from before it (= always_on). */
-  managerMode: ManagerModeSchema.default(DEFAULT_MANAGER_MODE),
+  startAfter: StartAfterSchema.optional(),
+  managerMode: ManagerModeSchema.default("always_on"),
   /** How long an exhausted `provider/model` is skipped before it is tried again (`providers.exhausted_for`), in ms. */
   exhaustedForMs: z.number().default(DEFAULT_EXHAUSTED_FOR_MS),
   /** What a step does when every provider of its role is out of tokens (`providers.on_exhausted`). */
@@ -611,7 +641,7 @@ export const PlaybookSchema = z.object({
   /** How long a step waits at most for a provider to recover (`providers.max_wait`), in ms; null = no limit. */
   maxWaitMs: z.number().nullable().default(null),
   /** `provider/model` targets every step agent falls back to, after its own chain (`providers.fallback`). */
-  fallback: z.array(z.string()).default([]),
+  fallback: z.array(ProviderFallbackSchema).default([]),
   /** Whether a target whose provider's usage is at the threshold is skipped before it is used (`providers.usage.check`). */
   usageCheck: z.boolean().default(true),
   /** The percentage of a usage window at which a target is skipped (`providers.usage.threshold`). */
@@ -620,7 +650,7 @@ export const PlaybookSchema = z.object({
   permissions: z.object({ onRequest: PermissionPolicySchema }).default({ onRequest: "authorize" }),
   /** Whether the plugin archives the workspace it created for a run once the run ends; `title` is the template of its title (`workspace.title`), null for the default. */
   workspace: z
-    .object({ archive: z.enum(["never", "on_end"]), keepFailed: z.boolean(), archiveWithRun: z.boolean().default(false), archiveAfterMs: z.number().nullable().default(null), title: z.string().nullable().default(null), metadata: z.record(z.string(), z.json()).default({}) })
+    .object({ archive: z.enum(["never", "on_end"]), keepFailed: z.boolean(), archiveWithRun: z.boolean().default(false), archiveAfterMs: z.number().nullable().default(null), title: z.string().nullable().default(null), base: z.string().optional(), metadata: z.record(z.string(), z.json()).default({}) })
     .default({ archive: "never", keepFailed: true, archiveWithRun: false, archiveAfterMs: null, title: null, metadata: {} }),
   /** `auto_archive`: the plugin archives a finished run (and its idle manager) `afterMs` after it ended. Off unless `enabled`. Unset on runs from before it (= off). */
   autoArchive: z
@@ -793,17 +823,33 @@ export const AttemptAgentSchema = z.object({
   agentId: z.string(),
   target: z.string(),
   at: z.string(),
-  why: z.enum(["chain", "model", "failover", "resumed", "pace_fallback"]),
+  why: z.enum(["chain", "model", "failover", "resumed", "pace_fallback", "reentry"]),
 });
+
+/** Structured script progress, separate from the step's completion report. */
+export const ScriptProgressSchema = z.object({
+  done: z.number().min(0),
+  total: z.number().positive(),
+  label: z.string().optional(),
+});
+export type ScriptProgress = z.infer<typeof ScriptProgressSchema>;
 
 export const AttemptSchema = z.object({
   n: z.number().int().positive(),
+  /** The step's loop counter when the attempt started. Older attempts have no recorded pass. */
+  loop: z.number().int().nonnegative().optional(),
   agentId: z.string(),
   startedAt: z.string(),
   endedAt: z.string().nullable(),
   brief: z.string(),
   inputs: z.record(z.string(), z.object({ value: z.string(), source: z.string() })),
   report: ReportSchema.nullable(),
+  /** Accepted outputs, including overrides supplied by the manager or a gate. */
+  savedOutputs: z.record(z.string(), VarValueSchema).optional(),
+  /** Reports from a reused session must identify the attempt that requested them. */
+  reportToken: z.string().optional(),
+  /** Workspace and launch configuration of the session eligible for re-entry. */
+  reentryContext: z.string().optional(),
   /** Last assistant text when the agent ended without reporting. */
   lastMessage: z.string().nullable(),
   outcome: z.string().nullable(),
@@ -826,6 +872,8 @@ export const AttemptSchema = z.object({
   checks: z.number().int().min(0).default(0),
   /** Script steps: when the next check runs, while the script says "not yet". */
   nextCheckAt: z.string().nullable().default(null),
+  /** Script steps: the last valid progress report in this attempt, retained after completion. */
+  progress: ScriptProgressSchema.nullable().default(null),
   /** Script steps with `script.wait`: set while the last check said "not yet" (the blockers it reported); null otherwise. */
   dependencyWait: DependencyWaitSchema.nullable().default(null),
   /** Script steps with `script.wait`: ms this attempt spent in dependency waits that are over (the open one is `dependencyWait.since` to now). Timers and durations leave it out. */
@@ -984,7 +1032,7 @@ export const RunStepSchema = z.object({
   /** When the step started waiting for a free `concurrency` slot of its block (orders the queue). */
   queuedAt: z.string().nullable().default(null),
   /** The `model` restart_run gave for this step: its next attempt runs on it unless start_step passes its own. Null when none. */
-  nextModel: z.object({ target: z.string(), thinking: z.string().optional() }).nullable().default(null),
+  nextModel: z.object({ target: z.string(), thinking: z.string().optional(), mode: z.string().optional() }).nullable().default(null),
 });
 export type RunStep = z.infer<typeof RunStepSchema>;
 
@@ -1091,6 +1139,9 @@ export const JobSchema = z.object({
   id: z.string(),
   /** The handing-off run and step, and the attempt that handed it off. */
   fromRunId: z.string(),
+  /** Snapshot at handoff. Absent for jobs written before provenance was recorded. */
+  fromPlaybook: z.string().optional(),
+  fromManagerAgentId: z.string().nullable().optional(),
   fromStepId: z.string(),
   attempt: z.number().int().positive(),
   /** A short label for the panel, e.g. the handing-off run's playbook title. */
@@ -1266,6 +1317,8 @@ export const RunSchema = z.object({
   projectId: z.string(),
   branch: z.string().nullable(),
   managerAgentId: z.string(),
+  /** Original caller binding. A replaced manager is a separate agent. */
+  callerManagerId: z.string().optional(),
   /** Durable manager-only handoffs; no step or gate is restarted. */
   managerRecoveries: z.array(z.object({
     from: z.string(), to: z.string(), target: z.string(), thinking: z.string().nullable(),
@@ -1305,8 +1358,10 @@ export const RunSchema = z.object({
   archivedAt: z.string().nullable().default(null),
   /** Set when a human first opens the finished run from the Playbooks screen: done runs turn from green to grey. */
   seenAt: z.string().nullable().default(null),
-  /** Set while a human has paused the run: no step starts and the manager is not woken until resume. */
+  /** Set while the run is paused: no step starts and the manager is not woken until resume. */
   pausedAt: z.string().nullable().default(null),
+  /** The agent whose provider stopped work, retained while an operator reviews the pause. */
+  providerSafetyStop: z.object({ agentId: z.string(), stepId: z.string().nullable() }).nullable().default(null),
   /** Set while rate limiting holds the run's new steps (limits or quota pacing); null otherwise. */
   rateHold: RateHoldSchema.nullable().default(null),
   /** Ms the run spent in dependency waits that are over (see `runDependencyWait`); its duration leaves them out. Kept by the store (shared/wait.ts). */
@@ -1480,7 +1535,7 @@ export const RunSummarySchema = z.object({
   /** Pacing warning (a used provider reports no usage), when there is one. */
   rateNote: z.string().nullable().default(null),
   /** Each step's status, and when its work started and ended (for the slow-step warning). */
-  steps: z.record(z.string(), z.object({ status: StepStatusSchema, startedAt: z.string().nullable().default(null), endedAt: z.string().nullable().default(null), dependencyWait: z.boolean().default(false), waitedMs: z.number().min(0).default(0) })),
+  steps: z.record(z.string(), z.object({ status: StepStatusSchema, startedAt: z.string().nullable().default(null), endedAt: z.string().nullable().default(null), dependencyWait: z.boolean().default(false), waitedMs: z.number().min(0).default(0), progress: ScriptProgressSchema.nullable().optional() })),
   /** Set while the run only waits on other PRs or runs (see `runDependencyWait`); null otherwise. */
   dependencyWait: RunDependencyWaitSchema.nullable().default(null),
   /** Open gates only (the decided ones are in the full run). */
@@ -1488,7 +1543,7 @@ export const RunSummarySchema = z.object({
   /** After-tasks' statuses. */
   after: z.record(z.string(), z.object({ status: AfterTaskStatusSchema })),
   /** Jobs without their inputs and outputs: what the stages and the job counts show. */
-  jobs: z.array(JobSchema.pick({ id: true, label: true, status: true, waiting: true, requeued: true, detached: true, outcome: true, followUps: true, reopens: true })),
+  jobs: z.array(JobSchema.pick({ id: true, label: true, status: true, waiting: true, requeued: true, detached: true, outcome: true, followUps: true, reopens: true }).extend({ followUpPending: z.boolean().optional() })),
   batch: RunSchema.shape.batch,
   /** Set on a run a fan-out step started: its parent run, step and the item's key. */
   parent: RunSchema.shape.parent.default(null),
@@ -1544,7 +1599,16 @@ export function summarizeRun(run: Run, quotaPriority: RunPriorityView | null = n
     pausedAt: run.pausedAt,
     rateHold: run.rateHold,
     rateNote: run.rateNote,
-    steps: Object.fromEntries(Object.entries(run.steps).map(([stepId, step]) => [stepId, { status: step.status, ...stepTiming(step), dependencyWait: step.attempts?.at(-1)?.dependencyWait != null && step.status === "running", waitedMs: stepWaitedMs(step) }])),
+    steps: Object.fromEntries(Object.entries(run.steps).map(([stepId, step]) => {
+      const progress = step.status === "running" ? step.attempts.at(-1)?.progress : null;
+      return [stepId, {
+        status: step.status,
+        ...stepTiming(step),
+        dependencyWait: step.attempts.at(-1)?.dependencyWait != null && step.status === "running",
+        waitedMs: stepWaitedMs(step),
+        ...(progress ? { progress } : {}),
+      }];
+    })),
     dependencyWait: runDependencyWait(run),
     gates: run.gates.filter((gate) => gate.status === "pending"),
     after: Object.fromEntries(Object.entries(run.after).map(([taskId, task]) => [taskId, { status: task.status }])),

@@ -28,6 +28,60 @@ afterEach(async () => {
 });
 
 describe("loadPlaybooks", () => {
+  it("resolves role skill names and rejects typos and misplaced policies", async () => {
+    const dir = await workspace({
+      "defaults/main.yaml": "skills: { inherit: false, allow: [common] }",
+      "roles/implementer/role.yaml": "skills: { allow: [qa, common] }",
+      "roles/bad/role.yaml": "skills: { alow: [oops] }",
+      "roles/bad/instructions.md": "Test",
+      "good.yaml": "steps: [{ id: draft, role: { name: implementer } }]",
+      "bad.yaml": "steps: [{ id: draft, role: { name: bad } }]",
+      "wrong.yaml": "steps: [{ id: draft, skills: {}, role: { name: implementer } }]",
+    });
+    const { entries } = await loadPlaybooks(dir);
+    expect(entries.find(e => e.id === "good")?.playbook?.roles.implementer?.allowedSkills).toEqual(["common", "qa"]);
+    expect(entries.find(e => e.id === "bad")?.errors.join()).toContain("alow");
+    expect(entries.find(e => e.id === "wrong")?.errors.join()).toContain("skills");
+  });
+  it("loads deferred start conditions and validates input references", async () => {
+    const template = (field: string) => `inputs: { upstream: { type: string } }
+start: { after: [{ run: { id: "{{ inputs.${field} }}" } }] }
+steps: [{ id: draft, role: { name: implementer } }]
+`;
+    const dir = await workspace({ "good.yaml": template("upstream"), "bad.yaml": template("typo") });
+    const { entries } = await loadPlaybooks(dir);
+    expect(entries.find(({ id }) => id === "good")?.playbook?.startAfter).toEqual([
+      { run: { id: "{{ inputs.upstream }}", outcome: "success" } },
+    ]);
+    expect(entries.find(({ id }) => id === "bad")?.errors.join(" ")).toContain("inputs.typo");
+  });
+
+  it.each([
+    ["", true],
+    [", reentry: { reuse_agent: true }", true],
+    [", reentry: { reuse_agent: false }", false],
+  ])("loads agent reuse with role suffix %j", async (reentry, expected) => {
+    const dir = await workspace({
+      "reentry.yaml": `steps: [{ id: draft, role: { name: implementer${reentry} } }]\n`,
+    });
+    const [entry] = (await loadPlaybooks(dir)).entries;
+    expect(entry!.errors).toEqual([]);
+    expect(entry!.playbook?.steps[0]?.reuseAgentOnReentry).toBe(expected);
+  });
+
+  it.each([
+    "role: { name: implementer, reentry: { reuse_agent: true, typo: true } }",
+    "role: { name: implementer, reentry: { reuse_agent: 'true' } }",
+    "role: { name: implementer }, reentry: { reuse_agent: true }",
+    "role: { name: implementer }, reuse_agent: true",
+    "gate: { question: OK?, reentry: { reuse_agent: true } }",
+  ])("rejects malformed or misplaced agent re-entry settings", async (step) => {
+    const dir = await workspace({ "reentry.yaml": `steps: [{ id: draft, ${step} }]\n` });
+    const [entry] = (await loadPlaybooks(dir)).entries;
+    expect(entry!.playbook).toBeNull();
+    expect(entry!.errors.join("\n")).toMatch(/reentry|reuse_agent/);
+  });
+
   it("loads playbook pacing with an explicit role step override", async () => {
     const dir = await workspace({
       "pacing.yaml": "pacing: { on_hold: fallback }\nsteps: [{ id: a, role: { name: implementer, pacing: { on_hold: wait } } }]\n",
@@ -45,6 +99,31 @@ describe("loadPlaybooks", () => {
     const dir = await workspace({ "pacing.yaml": yaml });
     const [entry] = (await loadPlaybooks(dir)).entries;
     expect(entry!.errors.join("\n")).toContain("pacing");
+  });
+
+  it.each([
+    'role: { name: implementer, route: { provider: claude, model: "{{ inputs.missing }}" } }',
+    'role: { name: implementer, route: { provider: claude, model: opus, mode: "{{ inputs.missing }}" } }',
+    'role: { name: implementer, route: { provider: claude, model: opus, require_mode: "true" } }',
+    'gate: { question: OK?, route: { provider: claude, model: opus } }',
+    'role: { name: implementer }, route: { provider: claude, model: opus }',
+  ])("rejects malformed or misplaced role routing", async (step) => {
+    const dir = await workspace({ "route.yaml": `steps: [{ id: route, ${step} }]\n` });
+    const [entry] = (await loadPlaybooks(dir)).entries;
+    expect(entry!.errors.join("\n")).toContain("route");
+  });
+
+  it("loads routed modes and explicit provider fallbacks alongside string fallbacks", async () => {
+    const dir = await workspace({
+      "defaults/main.yaml": "providers: { fallback: [claude/claude-haiku-5-5, { provider: codex, model: gpt-5.5, mode: auto }] }\n",
+      "route.yaml": "steps: [{ id: work, role: { name: implementer, route: { provider: codex, model: gpt-5.5, mode: auto, require_mode: true } } }]\n",
+    });
+    const [entry] = (await loadPlaybooks(dir)).entries;
+    expect(entry?.errors).toEqual([]);
+    expect(entry?.playbook).toMatchObject({
+      steps: [{ route: { mode: "auto", require_mode: true } }],
+      fallback: ["claude/claude-haiku-5-5", { provider: "codex", model: "gpt-5.5", mode: "auto" }],
+    });
   });
 
   it("loads the example PR playbook with wiring resolved", async () => {
@@ -99,6 +178,23 @@ describe("loadPlaybooks", () => {
     expect(entries.find((entry) => entry.id === "own")?.playbook?.workspace.title).toBe("Ship {ticket}");
     expect(entries.find((entry) => entry.id === "plain")?.playbook?.workspace.title).toBe("Run {ticket}");
     expect(entries.find((entry) => entry.id === "bad")?.errors.join("\n")).toMatch(/workspace\.title uses "\{tickt\}" but the playbook declares no such input/);
+  });
+
+  it("loads a per-playbook workspace base and validates origin branch syntax", async () => {
+    const step = "steps: [{ id: a, role: { name: investigator, prompt: go } }]\n";
+    const dir = await workspace({
+      "defaults/main.yaml": "workspace: { base: origin/main }\n",
+      "inherited.yaml": step,
+      "override.yaml": `workspace: { base: origin/release/stable }\n${step}`,
+      "unsafe.yaml": `workspace: { base: origin/--upload-pack=bad }\n${step}`,
+      "local.yaml": `workspace: { base: main }\n${step}`,
+    });
+    const { entries } = await loadPlaybooks(dir);
+    expect(entries.find(({ id }) => id === "inherited")?.playbook?.workspace.base).toBe("origin/main");
+    expect(entries.find(({ id }) => id === "override")?.playbook?.workspace.base).toBe("origin/release/stable");
+    for (const id of ["unsafe", "local"]) {
+      expect(entries.find((entry) => entry.id === id)?.errors.join("\n")).toContain("workspace.base must be an origin branch");
+    }
   });
 
   it("reads workspace.metadata (defaults merged under the playbook's keys) and refuses a non-JSON, a non-string key or an oversized one", async () => {
@@ -959,6 +1055,9 @@ after:
     const step = "steps:\n  - { id: a, role: { name: reviewer } }\n";
     const plain = await workspace({ "pr.yaml": step });
     expect((await loadPlaybooks(plain)).entries[0]!.playbook!.managerInstructions).toEqual([]);
+    expect((await loadPlaybooks(plain)).entries[0]!.playbook!.managerMode).toBe("caller");
+    const dedicated = await workspace({ "pr.yaml": `manager: { mode: dedicated }\n${step}` });
+    expect((await loadPlaybooks(dedicated)).entries[0]!.playbook!.managerMode).toBe("dedicated");
     const empty = await workspace({ "pr.yaml": step, "defaults/manager.md": "\n" });
     expect((await loadPlaybooks(empty)).entries[0]!.errors.join("\n")).toMatch(/defaults\/manager\.md: empty/);
     const unknown = await workspace({ "pr.yaml": `manager: { mode: default }\n${step}` });

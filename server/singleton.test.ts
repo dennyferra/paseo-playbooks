@@ -9,7 +9,8 @@ import { EVENT_AREAS, RunStore } from "./store";
 import * as engine from "./engine";
 import { verifyLog } from "./event-core";
 import { checkTypes, matchesFilter } from "./bus";
-import { JOB_TYPES } from "./job-events";
+import { JOB_TYPES, publicJobEvents } from "./job-events";
+import { managerTools, runTools } from "./tools";
 
 const EXAMPLES = path.resolve(__dirname, "..", "examples");
 const temps: string[] = [];
@@ -43,7 +44,7 @@ function fakePaseo(dir: string, pipelineDir = dir) {
   };
   const workspace = (id: string) => ({ id, projectId: "p", workspaceDirectory: id.startsWith("wt") ? pipelineDir : dir });
   const paseo = {
-    agents: { ref, list: async () => ({ entries: listedAgents, pageInfo: { nextCursor: null } }) },
+    agents: { ref, list: async () => ({ entries: listedAgents, pageInfo: { nextCursor: null as string | null } }) },
     workspaces: {
       ref: (id: string) => ({
         refresh: async () => ({ ...workspace(id), workspaceKind: "worktree" }),
@@ -315,7 +316,7 @@ describe("standalone launch recovery", () => {
     return setup({ "recover.yaml": body });
   }
 
-  it.each(["ready", "empty probe", "closed terminal", "unavailable", "deadline"] as const)(
+  it.each(["ready", "empty probe", "closed terminal", "repository pending", "repository deadline", "unavailable", "deadline"] as const)(
     "waits for the workspace before creating a dialog manager (%s)", async (outcome) => {
       const { runtime, paseo } = await recoveryFixture();
       const launch = { workspaceId: "ws1", playbook: input.playbook, inputs: input.inputs, force: false };
@@ -329,6 +330,11 @@ describe("standalone launch recovery", () => {
       const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + elapsed);
       const createProbe = vi.fn(async ({ args }: { args: string[] }) => {
         const first = createProbe.mock.calls.length === 1;
+        if (outcome === "repository deadline" || (first && outcome === "repository pending")) {
+          await wait;
+          if (outcome === "repository deadline") elapsed = 600_001;
+          throw new Error("Plugin kubernetes-sandbox terminal.create.before failed: Kubernetes Sandbox is still checking the workspace repository. Retry the original launch shortly.");
+        }
         return {
           capture: async () => {
             await wait;
@@ -355,12 +361,15 @@ describe("standalone launch recovery", () => {
         expect(dispatch).not.toHaveBeenCalled();
         await expect(runtime.startFromDialog(launch)).resolves.toMatchObject({ status: "duplicate" });
         release();
-        const ready = outcome !== "unavailable" && outcome !== "deadline";
-        const finalState = ready ? null : outcome === "deadline" ? "preflight-timeout" : "preflight-failed";
+        const timedOut = outcome === "deadline" || outcome === "repository deadline";
+        const ready = outcome !== "unavailable" && !timedOut;
+        const finalState = ready ? null : timedOut ? "preflight-timeout" : "preflight-failed";
         await vi.waitFor(() => expect(setMetadata).toHaveBeenCalledWith({ "playbooks.manager-startup": finalState }), { timeout: 3000 });
         expect(createWorkspace).toHaveBeenCalledOnce();
-        expect(createProbe).toHaveBeenCalledTimes(outcome === "closed terminal" || outcome === "empty probe" ? 2 : 1);
-        expect(kill).toHaveBeenCalledTimes(createProbe.mock.calls.length);
+        const retried = outcome === "closed terminal" || outcome === "empty probe" || outcome === "repository pending";
+        expect(createProbe).toHaveBeenCalledTimes(retried ? 2 : 1);
+        const refusedProbes = outcome === "repository pending" || outcome === "repository deadline" ? 1 : 0;
+        expect(kill).toHaveBeenCalledTimes(createProbe.mock.calls.length - refusedProbes);
         expect(dispatch).toHaveBeenCalledTimes(ready ? 1 : 0);
       } finally {
         release();
@@ -433,6 +442,53 @@ describe("standalone launch recovery", () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(sent).toHaveLength(0);
   });
+
+  it.each(["orphaned", "manager present", "workspace lookup failed", "manager lookup failed"])(
+    "reconciles an unconfirmed kickoff after reload when %s", async (state) => {
+      const { dir, runtime, store, paseo } = await recoveryFixture();
+      initializeBranch(dir);
+      const launch = { workspaceId: "ws1", playbook: input.playbook, inputs: input.inputs, force: false };
+      const create = vi.spyOn(paseo.workspaces, "create");
+      create.mockResolvedValueOnce({
+        id: "wt1",
+        agents: { create: async () => { throw new Error("provider acknowledgement timed out"); } },
+      });
+      await expect(runtime.startFromPanel(launch)).rejects.toThrow(/kickoff could not be confirmed/);
+      expect(store.list()).toHaveLength(0);
+
+      const ref = paseo.workspaces.ref;
+      vi.spyOn(paseo.workspaces, "ref").mockImplementation((id) => id !== "wt1" ? ref(id) : {
+        ...ref(id),
+        refresh: async () => {
+          if (state === "workspace lookup failed") throw new Error("workspace lookup timed out");
+          return null as never;
+        },
+      });
+      const list = paseo.agents.list;
+      const listManagers = vi.fn(async (options?: { includeBackground?: boolean; page?: { cursor?: string } }) => {
+        if (!options?.includeBackground) return list();
+        if (!options.page?.cursor) return { entries: [], pageInfo: { nextCursor: "second" } };
+        if (state === "manager lookup failed") throw new Error("manager lookup timed out");
+        return {
+          entries: state === "manager present" ? [{ agent: { id: "old-manager", workspaceId: "wt1" } }] : [],
+          pageInfo: { nextCursor: null },
+        };
+      });
+      vi.spyOn(paseo.agents, "list").mockImplementation(listManagers);
+
+      const reloaded = new Runtime(store, { autoStartAgents: false });
+      runtimes.push(reloaded);
+      await reloaded.attach(paseo as never);
+      if (state === "orphaned") {
+        create.mockResolvedValueOnce({ id: "wt2", agents: { create: async () => ({ id: "new-manager", send: async () => undefined }) } });
+        await expect(reloaded.startFromPanel(launch)).resolves.toMatchObject({ status: "started", workspaceId: "wt2" });
+        expect(create).toHaveBeenCalledTimes(2);
+      } else {
+        await expect(reloaded.startFromPanel(launch)).rejects.toThrow(/saved manager kickoff/);
+        expect(create).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
 
   it("adopts the original branch after reload and persists exactly one manager", async () => {
     const { dir, runtime, store, sent, created, listedAgents } = await recoveryFixture();
@@ -1012,7 +1068,8 @@ steps:
     handoff: { name: train }
     inputs: { pr_url: ~ }
 `;
-  const FILES = { "rel.yaml": SUB, "train.yaml": TRAIN, "hand.yaml": HAND };
+  const REWORK = "title: Rework\ninputs:\n  pr_url: { type: string, required: true }\nsteps:\n  - id: work\n    gate: { question: Ready? }\n";
+  const FILES = { "rel.yaml": SUB, "train.yaml": TRAIN, "hand.yaml": HAND, "rework.yaml": REWORK };
 
   async function ejected(setupResult: Awaited<ReturnType<typeof setup>>) {
     const { store, runtime } = setupResult;
@@ -1048,18 +1105,144 @@ steps:
     // Nothing to record for a job that is not detached-and-ended; an unknown job is refused.
     await expect(s.runtime.recordFollowUp("job_nope", { runId: null, note: "x", by: null })).rejects.toThrow(/no pipeline has a job/);
     await expect(s.runtime.recordFollowUp(jobId, { runId: null, note: " ", by: null })).rejects.toThrow(/give a note/);
-    s.runtime.checkFollowUp(jobId);
-    const recorded = await s.runtime.recordFollowUp(jobId, { runId: "run_rework", note: null, by: batch.managerAgentId }, batch.id);
-    expect(recorded.job.followUps).toMatchObject([{ runId: "run_rework", by: batch.managerAgentId }]);
+    await expect(s.runtime.recordFollowUp(jobId, { runId: "run_missing", note: null, by: batch.managerAgentId }, batch.id)).rejects.toThrow(/no saved start/);
+    const rework = await s.runtime.startPlaybook({ id: "rework", workspaceId: "ws2", cwd: s.dir }, "rework", { pr_url: "2" }, { hold: true });
+    const recorded = await s.runtime.recordFollowUp(jobId, { runId: rework.id, note: null, by: batch.managerAgentId }, batch.id);
+    expect(recorded.job.followUps).toMatchObject([{ runId: rework.id, by: batch.managerAgentId }]);
     expect(engine.pendingFollowUps(pipelineOf(s.store), s.store.get(batch.id)!)).toEqual([]);
     // The batch's own copy shows it too; the query is the job's followUps.
     expect(s.store.get(batch.id)!.jobs[0]!.followUps).toHaveLength(1);
     await new Promise((resolve) => setTimeout(resolve, 50));
     const events = (await s.runtime.bus.recent({ types: ["job.followup", "job.followup_pending"] })).events;
     expect(events.map((event) => event.type)).toEqual(["job.followup_pending", "job.followup"]);
-    expect(events[1]!.payload).toMatchObject({ jobId, followUpRunId: "run_rework", outcome: "ejected" });
+    expect(events[1]!.payload).toMatchObject({ jobId, followUpRunId: rework.id, outcome: "ejected" });
     const pipeline = pipelineOf(s.store);
     expect(verifyLog(EVENT_AREAS, pipeline, (await s.store.log.read(pipeline.id)).events)).toEqual([]);
+  });
+
+  it("keeps a failed follow-up pending across reload and confirms the same job only after recovery saves its run", async () => {
+    const s = await setup(FILES);
+    const { batch, jobId } = await ejected(s);
+    const { dir, paseo, runtime, store } = s;
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base", "--allow-empty"], { cwd: dir });
+    let metadata: Record<string, unknown> = {};
+    let release!: () => void;
+    const creating = new Promise<void>((resolve) => { release = resolve; });
+    const create = vi.spyOn(paseo.workspaces, "create").mockImplementation(async (request) => {
+      await creating;
+      const options = request as unknown as { metadata: Record<string, unknown>; source: { branchName: string } };
+      metadata = options.metadata;
+      execFileSync("git", ["branch", "-m", options.source.branchName], { cwd: dir });
+      return { id: "wt2", agents: { create: async () => { throw new Error("unexpected direct kickoff"); } } };
+    });
+    let fail = true;
+    const ref = paseo.workspaces.ref;
+    const createManager = vi.fn(async (options?: { labels?: Record<string, string> }) => ref("wt2").agents.create(options));
+    vi.spyOn(paseo.workspaces, "ref").mockImplementation((id) => id !== "wt2" ? ref(id) : {
+      ...ref(id),
+      refresh: async () => ({ ...await ref(id).refresh(), projectRootPath: dir, metadata }),
+      setMetadata: async (patch: Record<string, unknown>) => { metadata = { ...metadata, ...patch }; },
+      terminals: {
+        create: async ({ args }: { args: string[] }) => {
+          if (fail) throw new Error("repository check failed");
+          return { capture: async () => ({ lines: [args.at(-1)] }), kill: async () => undefined };
+        },
+      },
+      agents: { create: createManager },
+    });
+    const invoke = async (target: Runtime, name: string, input: unknown) => {
+      const tool = [...managerTools(target), ...runTools(target)].find((tool) => tool.name === name)!;
+      return tool.execute(tool.input.parse(input), { agent: { id: batch.managerAgentId, workspaceId: batch.workspaceId, cwd: dir } } as never);
+    };
+    const inputs = { pr_url: "replacement inputs" };
+    const request = { playbook: "rework", inputs, forJob: jobId, newWorkspace: true, waitForPreflightMs: 0, autoStart: false };
+    const result = await invoke(runtime, "start_playbook", request);
+    expect(result.structuredContent).toMatchObject({ status: "preparing" });
+    const runId = (result.structuredContent as { runId: string }).runId;
+    expect((await invoke(runtime, "start_playbook", request)).text).toContain(runId);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(pipelineOf(store).jobs[0]!.followUps).toEqual([]);
+    release();
+    await vi.waitFor(async () => expect(await runtime.pendingLaunch(runId)).toMatchObject({ status: "failed", error: "repository check failed" }));
+    expect(createManager).not.toHaveBeenCalled();
+
+    const reloaded = new Runtime(store, { autoStartAgents: false });
+    runtimes.push(reloaded);
+    await reloaded.attach(paseo as never);
+    const job = pipelineOf(store).jobs[0]!;
+    expect(reloaded.followUpPending(pipelineOf(store), job)).toBe(true);
+    expect(await reloaded.followUpLaunchStates(job)).toMatchObject([{ runId, status: "failed", workspaceId: "wt2" }]);
+    expect((await invoke(reloaded, "start_playbook", request)).text).toContain(runId);
+    fail = false;
+    const recover = { runId, workspaceId: "wt2", playbook: "rework", inputs };
+    expect((await invoke(reloaded, "recover_launch", { ...recover, inputs: { pr_url: "different" } })).isError).toBe(true);
+    expect(createManager).not.toHaveBeenCalled();
+    const recovered = await invoke(reloaded, "recover_launch", recover);
+    expect(recovered.structuredContent).toMatchObject({ runId, workspaceId: "wt2", reused: false });
+    expect(store.get(runId)).toMatchObject({ inputs, held: ["work"] });
+    expect(createManager).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ idempotencyKey: `playbooks:recover-launch:wt2:${runId}` }));
+    expect(pipelineOf(store).jobs[0]!.followUps).toMatchObject([{ runId }]);
+    expect(store.get(batch.id)!.jobs[0]!.followUps).toMatchObject([{ runId }]);
+    expect(reloaded.followUpPending(pipelineOf(store), pipelineOf(store).jobs[0]!)).toBe(false);
+    expect((await invoke(reloaded, "recover_launch", recover)).structuredContent).toMatchObject({ runId, reused: true });
+    expect(createManager).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a legacy phantom follow-up pending and requires a failed dispatch receipt before replacing its missing manager", async () => {
+    const s = await setup(FILES);
+    const { batch, jobId } = await ejected(s);
+    const { dir, paseo, runtime, store, listedAgents } = s;
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base", "--allow-empty"], { cwd: dir });
+    let metadata: Record<string, unknown> = {};
+    vi.spyOn(paseo.workspaces, "create").mockImplementation(async (request) => {
+      const options = request as unknown as { metadata: Record<string, unknown>; source: { branchName: string } };
+      metadata = options.metadata;
+      execFileSync("git", ["branch", "-m", options.source.branchName], { cwd: dir });
+      return { id: "wt2", agents: { create: async () => { throw new Error("legacy provider call failed"); } } };
+    });
+    const ref = paseo.workspaces.ref;
+    const createManager = vi.fn(async (options?: { labels?: Record<string, string> }) => ref("wt2").agents.create(options));
+    vi.spyOn(paseo.workspaces, "ref").mockImplementation((id) => id !== "wt2" ? ref(id) : {
+      ...ref(id),
+      refresh: async () => ({ ...await ref(id).refresh(), projectRootPath: dir, metadata }),
+      terminals: {
+        create: async ({ args }: { args: string[] }) => ({
+          capture: async () => ({ lines: [args.at(-1)] }), kill: async () => undefined,
+        }),
+      },
+      agents: { create: createManager },
+    });
+    const agentRef = paseo.agents.ref;
+    vi.spyOn(paseo.agents, "ref").mockImplementation((id) => id !== "failed" ? agentRef(id) : {
+      ...agentRef(id), refresh: async () => null as never,
+    });
+    const inputs = { pr_url: "both changes" };
+    await expect(runtime.startPlaybookElsewhere({ workspaceId: batch.workspaceId, cwd: dir }, "rework", inputs))
+      .rejects.toThrow(/kickoff could not be confirmed/);
+    const runId = (metadata["playbooks.manager-kickoff"] as { runId: string }).runId;
+    const pipeline = pipelineOf(store);
+    await store.mutate(pipeline.id, (current) => engine.recordFollowUp(current, jobId, {
+      runId, note: "Original recovery evidence", by: batch.managerAgentId, now: now(),
+    }));
+    const reloaded = new Runtime(store, { autoStartAgents: false });
+    runtimes.push(reloaded);
+    await reloaded.attach(paseo as never);
+    expect(reloaded.followUpPending(pipeline, store.get(pipeline.id)!.jobs[0]!)).toBe(true);
+    const recovery = { runId, workspaceId: "wt2", playbook: "rework", inputs };
+    await expect(reloaded.recoverLaunch("ws1", recovery)).rejects.toThrow(/original kickoff may have been accepted/);
+    listedAgents.push({ agent: { workspaceId: "wt2", id: "still-live", status: "running" } });
+    await expect(reloaded.recoverLaunch("ws1", { ...recovery, failedManagerId: "failed" })).rejects.toThrow(/cannot be reused/);
+    listedAgents.pop();
+    expect(createManager).not.toHaveBeenCalled();
+    await expect(reloaded.recoverLaunch("ws1", { ...recovery, failedManagerId: "failed" })).resolves.toMatchObject({ runId, reused: false });
+    await expect(reloaded.recoverLaunch("ws1", { ...recovery, failedManagerId: "failed" })).resolves.toMatchObject({ runId, reused: true });
+    expect(createManager).toHaveBeenCalledTimes(1);
+    expect(store.get(runId)).toMatchObject({ inputs, held: ["work"] });
+    const job = store.get(pipeline.id)!.jobs[0]!;
+    expect(job.followUps).toMatchObject([{ runId, note: "Original recovery evidence" }]);
+    expect(reloaded.followUpPending(pipeline, job)).toBe(false);
   });
 
   it("holds the retirement of a batch's manager while a follow-up is pending, and retires it once recorded", async () => {
@@ -1137,4 +1320,131 @@ describe("requeue_job: a settled job goes back on the pipeline", () => {
     await expect(runtime.requeueJob(pipelineOf(store).id, id, "x")).rejects.toThrow(/normal finish/);
     expect(pipelineOf(store).jobs[0]).toMatchObject({ status: "settled", outcome: "done", reopens: [] });
   });
+});
+
+describe("conversation-owned pipelines", () => {
+  function invoke(runtime: Runtime, id: string, name: string, input: unknown) {
+    const tool = [...managerTools(runtime), ...runTools(runtime)].find(t => t.name === name)!;
+    return tool.execute(tool.input.parse(input), { agent: { id, workspaceId: "ws-hub", cwd: "/" } } as never);
+  }
+  const start = (runtime: Runtime, id: string, takeOver = false) =>
+    invoke(runtime, id, "start_playbook", { playbook: "apply", managerMode: "caller", takeOver });
+
+  it("serializes concurrent claims and handoffs, keeps the queue, and never resets an ended pipeline", async () => {
+    const { runtime, store, created } = await setup();
+    const [a, b] = await Promise.all([start(runtime, "a"), start(runtime, "b"),
+      runtime.startPlaybook({ id: "origin", workspaceId: "ws1", cwd: "/" }, "pr", { pr_url: "1" })]);
+    expect([a, b].filter(r => r.isError)).toHaveLength(1);
+    await until(() => pipelineOf(store).jobs.length === 1);
+    const pipeline = pipelineOf(store);
+    expect(["a", "b"]).toContain(pipeline.managerAgentId);
+    expect(created).toHaveLength(1);
+    expect((await start(runtime, pipeline.managerAgentId)).isError).toBeFalsy();
+    expect(pipelineOf(store).id).toBe(pipeline.id);
+    expect((await start(runtime, "replacement", true)).structuredContent).toMatchObject({ runId: pipeline.id, managerAgentId: "replacement" });
+    await runtime.cancelRun(pipeline.id, "stop", null);
+    expect((await start(runtime, "other")).isError).toBe(true);
+    expect(created).toHaveLength(1);
+  });
+
+  it("adopts without disturbing a gate, keeps ownership on disk and inherits only in future batches", async () => {
+    const { runtime, store, sent, dir, paseo, archived } = await setup();
+    const source = await runtime.startPlaybook({ id: "origin", workspaceId: "ws1", cwd: "/" }, "pr", { pr_url: "1" });
+    await until(() => Boolean(batchAt(store, "dev")));
+    const dev = batchAt(store, "dev")!;
+    await runtime.requestGate(dev.managerAgentId, dev.id, "dev", "ready?", "");
+    const before = pipelineOf(store);
+    const job = before.jobs[0]!;
+    expect(job).toMatchObject({ fromRunId: source.id, fromStepId: "apply", fromPlaybook: "pr", fromManagerAgentId: "origin" });
+    const adopt = await start(runtime, "release");
+    expect(adopt.structuredContent).toMatchObject({ runId: before.id, batches: [{ runId: dev.id, managerAgentId: dev.managerAgentId, gates: [{ stepId: "dev" }] }] });
+    expect(pipelineOf(store).jobs).toEqual(before.jobs);
+    expect(sent.some(item => item.agentId === "release")).toBe(false);
+    await runtime.dispose();
+    const disk = new RunStore(path.join(dir, "runs"));
+    await disk.init();
+    const next = new Runtime(disk, { autoStartAgents: false });
+    runtimes.push(next);
+    await next.attach(paseo as never);
+    expect(pipelineOf(disk).managerAgentId).toBe("release");
+    await next.decideGate(dev.id, "dev", { decision: "approved", comment: null, by: null, via: "panel", now: now() });
+    await until(() => Boolean(batchAt(disk, "prd")));
+    const prd = batchAt(disk, "prd")!;
+    expect(prd.managerAgentId).toBe("release");
+    expect(prd.workspaceId).toBe(before.workspaceId);
+    expect(archived).not.toContain("release");
+    await expect(next.notifyOrigin("stranger", job.id, "info")).rejects.toThrow(/responsible/);
+    await expect(next.notifyOrigin("release", job.id, "update")).resolves.toMatchObject({ status: "delivered", fromRunId: source.id });
+    expect(sent.at(-1)).toMatchObject({ agentId: "origin", text: expect.stringContaining(job.id) });
+    expect(pipelineOf(disk).jobs[0]!.followUps).toEqual([]);
+    const current = await invoke(next, "release", "get_run", { runId: before.id });
+    expect(current.structuredContent).toMatchObject({ jobs: [{ fromManagerAgentId: "origin" }], batches: [{ runId: prd.id }] });
+  });
+
+  it("allows explicit ownership changes only for the expected live manager, including races", async () => {
+    const { runtime, store } = await setup();
+    await start(runtime, "owner");
+    const runId = pipelineOf(store).id;
+    const claim = (id: string, expectedManagerId?: string) => invoke(runtime, id, "adopt_run", { runId, takeOver: true, expectedManagerId });
+    expect((await claim("other")).isError).toBe(true);
+    const race = await Promise.all([claim("b", "owner"), claim("c", "owner")]);
+    expect(race.filter(r => !r.isError)).toHaveLength(1);
+    const current = pipelineOf(store).managerAgentId;
+    expect((await claim(current)).isError).toBeFalsy();
+    await runtime.onAgentArchived(current);
+    expect((await invoke(runtime, "d", "list_runs", { orphaned: true })).structuredContent).toMatchObject({ runs: [{ runId }] });
+    expect((await invoke(runtime, "d", "adopt_run", { runId })).isError).toBeFalsy();
+    expect((await invoke(runtime, "d", "list_runs", { managedByMe: true })).structuredContent).toMatchObject({ runs: [{ runId }] });
+  });
+});
+
+it("transfers one paused batch without losing gate, worker state, queued messages or sibling ownership", async () => {
+  const { runtime, store, sent } = await setup();
+  const origin = await runtime.startPlaybook({ id: "m", workspaceId: "ws1", cwd: "/" }, "pr", { pr_url: "1" });
+  await until(() => Boolean(batchAt(store, "dev")));
+  const batch = batchAt(store, "dev")!;
+  const old = batch.managerAgentId;
+  await runtime.requestGate(old, batch.id, "dev", "ready?", "details");
+  await runtime.pauseRun(batch.id);
+  await store.mutate(batch.id, run => { run.inbox.push("queued update"); });
+  const before = store.get(batch.id)!;
+  const agent = { id: "replacement", workspaceId: "hub" };
+  await expect(runtime.adoptRun(agent, batch.id, true, "stale")).rejects.toThrow(/changed/);
+  const adopted = await runtime.adoptRun(agent, batch.id, true, old);
+  expect(adopted).toMatchObject({
+    workspaceId: before.workspaceId, pausedAt: before.pausedAt, steps: before.steps,
+    outputs: before.outputs, gates: before.gates, inbox: before.inbox, jobs: before.jobs,
+  });
+  expect(store.get(origin.id)!.managerAgentId).toBe("m");
+  expect(() => runtime.ownedRun(old, batch.id)).toThrow(/another manager/);
+  await runtime.resumeRun(batch.id);
+  await runtime.deliver(batch.id);
+  expect(sent.some(m => m.agentId === "replacement" && m.text.includes("queued update"))).toBe(true);
+});
+
+it("retains origin through settlement and reports unavailable delivery without consuming follow-ups", async () => {
+  const { runtime, store, unavailable, paseo } = await setup();
+  const queued: unknown[] = [];
+  store.onEvents((run, events) => queued.push(...publicJobEvents(run, events)));
+  const from = await runtime.startPlaybook({ id: "origin", workspaceId: "ws1", cwd: "/" }, "pr", { pr_url: "1" });
+  await until(() => Boolean(batchAt(store, "dev")));
+  const batch = batchAt(store, "dev")!;
+  const job = batch.jobs[0]!;
+  expect(queued).toContainEqual(expect.objectContaining({ type: "job.queued", payload: expect.objectContaining({ fromRunId: from.id, fromManagerAgentId: "origin", fromPlaybook: "pr", fromStepId: "apply" }) }));
+  const legacy = { ...job };
+  delete legacy.fromManagerAgentId;
+  delete legacy.fromPlaybook;
+  expect(runtime.jobOrigin(legacy)).toMatchObject({ fromManagerAgentId: "origin", fromPlaybook: "pr" });
+  await runtime.settleJob(batch.managerAgentId, batch.id, job.id, { outcome: "rejected", outputs: {}, summary: "rework needed" });
+  const send = () => runtime.notifyOrigin(batch.managerAgentId, job.id, "please investigate");
+  unavailable.add("origin");
+  await expect(send()).resolves.toMatchObject({ status: "unavailable" });
+  const ref = paseo.agents.ref;
+  vi.spyOn(paseo.agents, "ref").mockImplementation(id => id === "origin" ? {
+    ...ref(id), refresh: async () => ({ agent: { ...(await ref(id).refresh()).agent, archivedAt: now() as never } }),
+  } : ref(id));
+  await expect(send()).resolves.toMatchObject({ status: "archived" });
+  const pipeline = pipelineOf(store);
+  expect(runtime.followUpPending(pipeline, pipeline.jobs[0]!)).toBe(true);
+  expect(pipeline.jobs[0]!.followUps).toEqual([]);
 });

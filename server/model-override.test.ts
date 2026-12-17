@@ -2,7 +2,7 @@ import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { newRun, restartRun as engineRestart, startAttempt } from "./engine";
+import { completeStep, newRun, restartRun as engineRestart, startAttempt } from "./engine";
 import { loadPlaybooks } from "./loader";
 import { Runtime } from "./runtime";
 import { RunStore } from "./store";
@@ -47,6 +47,7 @@ function fakePaseo(lastText: string) {
     },
   };
   const providers = {
+    listModes: async (provider: string) => ({ modes: [{ id: provider === "codex" ? "codex-mode" : "bypassPermissions" }] }),
     listModels: async (provider: string) =>
       provider === "claude"
         ? { provider, models: [{ id: "claude-opus-5-5", thinkingOptions: [{ id: "medium" }, { id: "high" }] }, { id: "claude-haiku-5-5" }] }
@@ -57,14 +58,14 @@ function fakePaseo(lastText: string) {
   return { paseo: { agents: { ref }, workspaces: { ref: () => workspace }, providers }, sent, created, archived };
 }
 
-async function setup(options: { agent?: string; defaults?: string; lastText?: string; started?: boolean } = {}) {
+async function setup(options: { source?: string; agent?: string; defaults?: string; lastText?: string; started?: boolean } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "model-override-"));
   temps.push(dir);
   const root = path.join(dir, ".paseo/playbooks");
   await mkdir(path.join(root, "defaults"), { recursive: true });
   await cp(path.join(EXAMPLES, ".paseo/plugins/playbooks/roles"), path.join(root, "roles"), { recursive: true });
   await writeFile(path.join(root, "defaults/main.yaml"), options.defaults ?? "");
-  await writeFile(path.join(root, "release.yaml"), playbook(options.agent ?? "{ provider: claude, model: claude-haiku-5-5, mode: bypassPermissions }"));
+  await writeFile(path.join(root, "release.yaml"), options.source ?? playbook(options.agent ?? "{ provider: claude, model: claude-haiku-5-5, mode: bypassPermissions }"));
   const entry = (await loadPlaybooks(dir)).entries.find((candidate) => candidate.id === "release")!;
   expect(entry.errors).toEqual([]);
   const store = new RunStore(path.join(dir, "runs"));
@@ -85,7 +86,71 @@ async function setup(options: { agent?: string; defaults?: string; lastText?: st
   return { store, runtime, ...fake };
 }
 
+describe("role routing", () => {
+  it.each([
+    ["mode: codex-mode, require_mode: true", "codex-mode", undefined],
+    ["mode: missing", undefined, /mode "missing" is not listed for provider "codex"/],
+    ["require_mode: true", undefined, /requires an explicit mode for "codex\/gpt-5.5"/],
+    ["", undefined, undefined],
+  ] as const)("applies the destination provider's mode with route options %j", async (options, mode, error) => {
+    const { runtime, created } = await setup({
+      started: false,
+      source: `steps:
+  - id: release
+    role:
+      name: implementer
+      agent: { provider: claude, model: claude-haiku-5-5, mode: bypassPermissions }
+      route: { provider: codex, model: gpt-5.5${options ? `, ${options}` : ""} }
+`,
+    });
+    const start = runtime.startStep("m", "run_x", "release", "");
+    if (error) {
+      await expect(start).rejects.toThrow(error);
+      expect(created).toHaveLength(0);
+    } else {
+      await start;
+      expect(created[0]?.config.provider).toBe("codex/gpt-5.5");
+      expect(created[0]?.config.modeId).toBe(mode);
+    }
+  });
+
+  it("selects the provider, model and thinking option reported by an earlier step", async () => {
+    const { store, runtime, created } = await setup({
+      started: false,
+      source: `steps:
+  - id: select
+    role: { name: implementer }
+    outputs: { provider: {}, model: {}, thinking: {}, mode: {} }
+  - id: release
+    needs: [select]
+    inputs: [provider, model, thinking, mode]
+    role: { name: implementer, route: { provider: "{{ inputs.provider }}", model: "{{ inputs.model }}", thinking: "{{ inputs.thinking }}", mode: "{{ inputs.mode }}" } }
+`,
+    });
+    await store.mutate("run_x", (run) => {
+      const now = new Date().toISOString();
+      startAttempt(run, "select", { agentId: "router", brief: "", now, readonlySnapshot: null });
+      completeStep(run, "select", { outcome: "success", summary: "", outputs: { provider: "claude", model: "claude-opus-5-5", thinking: "high", mode: "bypassPermissions" }, now });
+    });
+    await runtime.startStep("m", "run_x", "release", "");
+    expect(created[0]?.config).toMatchObject({ provider: "claude/claude-opus-5-5", thinkingOptionId: "high", modeId: "bypassPermissions" });
+  });
+});
+
 describe("out of tokens on a completed turn", () => {
+  it("uses the configured destination mode on a provider fallback", async () => {
+    const { runtime, created } = await setup({ defaults: "providers: { fallback: [{ provider: codex, model: gpt-5.5, mode: codex-mode }] }\n" });
+    await runtime.onTurnEnded("step-1", "completed");
+    expect(created[0]?.config).toMatchObject({ provider: "codex/gpt-5.5", modeId: "codex-mode" });
+  });
+
+  it("reports an invalid fallback mode without creating an agent", async () => {
+    const { runtime, created, sent } = await setup({ defaults: "providers: { fallback: [{ provider: codex, model: gpt-5.5, mode: missing }] }\n" });
+    await runtime.onTurnEnded("step-1", "completed");
+    await runtime.onManagerTurnEnded("m");
+    expect(created).toHaveLength(0);
+    expect(sent.find(({ text }) => text.includes('mode "missing" is not listed for provider "codex"'))).toBeDefined();
+  });
   it("fails over when the turn ends on the provider's limit notice (no reminder sent)", async () => {
     const { store, runtime, created, sent } = await setup({
       defaults: "tiers:\n  cheap:\n    - { provider: claude, model: claude-haiku-5-5 }\n    - { provider: codex, model: gpt-5.5 }\n",
@@ -170,9 +235,10 @@ describe("the manager's model", () => {
 
   it("start_step with model runs that attempt on it", async () => {
     const { store, runtime, created } = await setup({ started: false });
-    const started = await runtime.startStep("m", "run_x", "release", "", { target: "codex/gpt-5.5" });
+    const started = await runtime.startStep("m", "run_x", "release", "", { target: "codex/gpt-5.5", mode: "codex-mode" });
     expect(started.target).toBe("codex/gpt-5.5");
     expect(created[0]!.config.provider).toBe("codex/gpt-5.5");
+    expect(created[0]!.config.modeId).toBe("codex-mode");
     expect(store.get("run_x")!.steps.release!.attempts[0]!.agents).toMatchObject([{ target: "codex/gpt-5.5", why: "model" }]);
   });
 

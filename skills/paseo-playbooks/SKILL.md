@@ -58,14 +58,16 @@ runs and asks subagents to propose playbook changes in pull requests.
 
 Use the optional `project_manager/project_manager.yaml` and `project_manager/instructions.md` files to configure the manager
 and append repository instructions. Use `project_playbooks_manager:` in new YAML. Existing `project_manager:`
-blocks work with the same options. Projects without configuration use the built-in defaults.
+blocks work with the same options. Projects without configuration use the built-in defaults. With no configured provider, model or tier,
+the manager prefers the built-in Claude default when usable; otherwise it uses the default selectable model of an available provider, in foreground
+and background workspaces alike.
 
 A Project Playbooks Manager may also live in `profiles/<id>/project_manager/`. Only active profiles participate; the first
 alphabetically wins, ahead of the top-level folder, with warnings for ignored folders. Use
 `project_playbooks_manager: { tier: worker, subagents: { tier: worker } }` to resolve targets from the containing
 repository/profile's `defaults/main.yaml`. Multi-entry tiers cannot have inline agent overrides.
-Profile `agent_rules` apply to the Project Playbooks Manager and its subagent briefs. The Project Playbooks Manager skips targets at
-the configured provider usage threshold and, on quota failure, moves through its tier followed by
+Profile `agent_rules` apply to the Project Playbooks Manager and its subagent briefs. The Project Playbooks Manager skips targets whose provider the daemon cannot use
+(disabled or unavailable), targets at the configured provider usage threshold and, on quota failure, moves through its tier followed by
 `providers.fallback`, preserving its saved ledger and archiving the old agent first. Exhaustion is
 remembered for `providers.exhausted_for` until plugin reload. Restarts and compaction replacements
 use the same selection. When every target is exhausted, the failed agent remains visible without
@@ -77,7 +79,7 @@ not automatically replace those subagents.
 project_playbooks_manager:
   model: claude-opus-5-5        # provider, model, mode, thinking: as an agent block
   watch: [gate.escalated, run.failed, run.manager_lost, step.waiting_manager_stuck, manager.question_pending, run.held, run.released]   # event types or globs, for this project's runs
-  subagents: { provider: claude, model: claude-sonnet-5-5, mode: acceptEdits, archive_workspace: true, archive_after: 10m }   # what it creates for jobs (default claude / claude-sonnet-5-5; mode defaults to its own); archive_* : the hidden workspace of a finished subagent is archived after the grace period (default true / 10m)
+  subagents: { provider: claude, model: claude-sonnet-5-5, mode: acceptEdits, archive_workspace: true, archive_after: 10m }   # what it creates for jobs (default claude / claude-sonnet-5-5 on Claude, otherwise the manager's target; mode defaults to its own); archive_* : the hidden workspace of a finished subagent is archived after the grace period (default true / 10m)
   session: { compact_above_tokens: 300000, hard_limit_tokens: 450000 }   # compact its conversation (same agent) past the first; replace it by a new agent only when compaction fails or it stays above the second (defaults 300000 and 1.5x; restart_above_tokens is the old name of the first)
   runs: { max_concurrent: 5, confirm_bulk: true }   # rules for the runs it starts; max_concurrent unset means unlimited, confirm_bulk defaults to false
 ```
@@ -109,7 +111,7 @@ manager:               # settings of the manager agent when Start creates a new 
   mode: default
   compact: { above_tokens: 150000 }  # when to /compact the manager: never | on_step | on_gate_decided | { above_tokens: N } (default shown)
   nudge: { enabled: true, after: 3m, max_interval: 30m }  # prompt an idle manager that leaves a reported step waiting (defaults shown; a playbook's manager.nudge wins)
-  # lifecycle: always_on   # repo-wide default of a playbook's `manager: { mode }`: always_on (default) | none (here `mode` is the manager agent's permission mode)
+  # lifecycle: caller   # repo-wide default of a playbook's `manager: { mode }`: caller (default) | dedicated | none (here `mode` is the manager agent's permission mode)
 providers:             # provider failover
   exhausted_for: 1h    # an exhausted provider/model is skipped this long, then tried again (default 1h)
   on_exhausted: fail   # when every provider of a role is out of tokens: fail (to the manager, default) | wait (restart by itself)
@@ -126,10 +128,11 @@ role:                  # defaults for agent steps, in the shape of a step's `rol
   silence: 30m         # remind a step agent after this long without activity (default 30m; off to disable)
   archive_agents: true # archive step agents once the run no longer needs them (default true)
 workspace:             # what happens to the workspace a run created with newWorkspace
+  base: origin/main     # optional origin branch for ordinary new workspaces
   archive: on_end      # never (default) | on_end: archive it when the run completes or is canceled
   keep_failed: true    # keep it when the run failed or lost its manager (default true)
   archive_with_run: true   # archiving a run also archives the workspace it created, when safe: no uncommitted changes (default true)
-  title: "Ship {ticket}"   # title of that workspace, {input} filled from the run's inputs, {input|pr} turns PR URLs into owner/repo#n (default "<playbook title>: <first input>"; an unfilled placeholder keeps the default)
+  title: "Ship {ticket}"   # title of that workspace, {input} filled from the run's inputs, {input|pr} turns PR URLs into owner/repo#n (fallback after an unfilled template uses the playbook title plus request, ticket or first nonblank, non-boolean input)
   metadata: { "kubernetes-sandbox.execution": { connectionId: standard, profile: docker, privileged: true } }   # passed as `metadata` when the run creates its workspace (new workspace, fan-out child, scheduled start); read by other plugins; string keys, JSON values, no templates, <= 20 keys and 4 KB; the defaults file's keys are merged under the playbook's
   archive_after: 6h        # archive the workspace of a completed/canceled run this long after it ended; never = off (default 6h)
 auto_archive:          # archive a finished run and its manager, restartable with restart_run (off by default)
@@ -143,6 +146,16 @@ isolation: none        # none (default) | worktree | { mode: worktree, submodule
 Agent settings (`provider`, `model`, `mode`, `thinking`) merge field by field. Precedence:
 step > role > playbook > `defaults/main.yaml` > the manager's own provider and model.
 Any mode is allowed; an unset mode uses the provider's default.
+
+To use a model chosen by an earlier step, wire its outputs as step inputs and use a
+`role.route` block. The plugin checks the resolved provider, model and optional thinking and mode
+when the step starts. Set `require_mode: true` to require a valid mode on the selected target.
+An explicit `start_step` override takes precedence and can include its own `mode`.
+
+```yaml
+inputs: [provider, model, mode]
+role: { name: implementer, route: { provider: "{{ inputs.provider }}", model: "{{ inputs.model }}", mode: "{{ inputs.mode }}", require_mode: true } }
+```
 
 A tier is a block of `provider`, `model`, `mode` and `thinking` (all optional) defined once under `tiers:`.
 Any `agent` block (in `defaults/main.yaml`, its `manager`, a playbook, a role's `role.yaml`, a step's
@@ -176,9 +189,9 @@ over, waits (`on_exhausted: wait`, until the earliest reset time the provider wi
 or fails as above. `providers: { usage: { check: false } }` turns it off. Because usage is per host, a new run
 also skips a full provider from the start, while `run.exhausted` (failures) stays per run.
 
-`providers.fallback` (a list of `provider/model`) is appended to every step agent's and manager's chain, after its
+`providers.fallback` (a list of `provider/model` strings or `{ provider, model, mode?, thinking? }` targets) is appended to every step agent's and manager's chain, after its
 tier's own entries (duplicates skipped), so a role with a single model still moves on when it runs out.
-A fallback keeps the role's `mode` and `thinking` only on the same provider. Out of tokens is detected
+A fallback can supply its own `mode` or `thinking`. An omitted setting carries over only on the same provider. Out of tokens is detected
 on a failed turn (its error text) and on a turn that ends on the provider's short notice as its last
 message (Claude Code's "You've hit your weekly limit · resets …"); the patterns are in `server/quota.ts`.
 
@@ -263,7 +276,7 @@ title: Pull request
 description: Investigate, implement, open a PR and babysit it until it is green.
 agent: { model: claude-opus-5-5 }          # optional playbook-wide settings
 concurrency: 1                             # optional: max active runs (or held blocks) in the project
-manager: { prompt: Check the PR exists before accepting implement., compact: on_step, mode: always_on }  # optional: prompt is added to the manager's instructions; compact overrides the default; mode: none = no manager agent, the plugin drives the run (see "Runs with no manager")
+manager: { prompt: Check the PR exists before accepting implement., compact: on_step, mode: caller }  # optional: prompt is added to the manager's instructions; compact overrides the default; mode: none = no manager agent, the plugin drives the run (see "Runs with no manager")
 workspace: { archive: on_end }             # optional: overrides defaults/main.yaml's workspace block
 permissions: { on_request: escalate }      # optional: overrides defaults/main.yaml's permissions block (authorize | escalate | deny)
 isolation: { mode: worktree, submodules: none }  # optional: each run works in its own git worktree (see "Isolated runs"); the string form `isolation: worktree` also works
@@ -372,7 +385,8 @@ several lines:
 | `role.name` | Required: the role (a directory of `roles/`). |
 | `role.prompt` | Template; may use only `{{ inputs.<name> }}`, `{{ run.id }}`, `{{ worktree }}` (the run's worktree, else the workspace), `{{ run.jobs }}` (a singleton batch's open jobs, as YAML), `{{ attempt }}` (retries), `{{ loop }}` (times a `goto` sent the run back through this step: 0 on the first pass). |
 | `role.silence` | After this long without agent activity (default `30m`, or `off`), the plugin asks the agent once to report or say what it is waiting for, and tells the manager. |
-| `role.archive_agents` | When the step completes, or its run or after-task ends, its agents are archived, and an attempt's agent is archived when the next attempt starts (default `true`). `false` keeps them, e.g. to debug. |
+| `role.archive_agents` | Archive agents as the step leaves them behind (default `true`). A step with re-entry enabled keeps its latest session until the run or after-task ends or a fresh agent replaces it. `false` keeps sessions for debugging. |
+| `role.reentry` | `{ reuse_agent: false }` starts a fresh agent on every attempt. By default, subsequent attempts reuse the step's own idle session within the run. The attempt receives current inputs, the step's latest saved outputs, and the new feedback when available. If reuse is unsafe or unavailable, a fresh agent receives the same context and the run records the fallback. Example `role: { name: implementer, reentry: { reuse_agent: false } }`. |
 | `role.model_from` | A step input holding a `provider/model` to run the attempt on (for example a picker declared as an `enum` input). The input must be declared under the step's `inputs` and be a string or enum; an empty value keeps the resolved agent's chain. The manager's explicit `model` still wins. |
 | `role.completion.auto` | List of the step's outcomes the plugin applies itself when the agent reports them (`completion: { auto: [success, merged] }`), as `complete_step` would, then starts the agent and script steps that become ready. The manager is not woken (its inbox gets a line) and must not call `complete_step` for them. Any other outcome, every failure and every `ask` outcome (refused in the list) stays reported and wakes the manager. So does an outcome whose application would end the run, open a gate (a gate step, a loop limit) or make a gate, hand-off or fan-out step ready, and any step of a batch. |
 | `manage.auto_start` | On an agent step (or `manage:` in `defaults/main.yaml`): `false` keeps the step `ready` when it becomes ready, so the Playbook Manager starts it with `start_step` and a brief (and is woken to do so). Default `true`: the plugin starts every ready agent step by itself, with the rendered prompt and inputs and an empty brief. Use `false` for a step that needs the manager's judgment or a brief (for example one that depends on a human's answer in chat). Refused on a script, gate, hand-off or fan-out step. |
@@ -460,6 +474,16 @@ The script contract:
   the attempt. On failure, `summary` (or the last stderr line) says why. `failure` is always an
   outcome of a script step, declared or not: a non-zero exit is retried per `retries`, then follows
   `on.failure` or fails the run, and the manager is woken only after the retries are used up.
+- **Progress:** the same final stdout JSON line can include
+  `"progress":{"done":3,"total":8,"label":"Deploying"}`, also on exit `75` with `script.poll`.
+  `done` and `total` must be finite numbers (`done >= 0`, `total > 0`); `done` is capped at `total`.
+  Optional `label` must be a string, cut to 80 UTF-16 code units. Invalid progress is ignored, not a
+  failure. Each finished check replaces the attempt's last valid value; absent/invalid progress keeps
+  it, including on completion and across daemon restarts. Poll reports do not commit outputs or
+  outcomes. The overview shows active scripts' bars and counts; graph and sheet keep the last bar
+  with its percentage. Plain text stays plain text. Put blocker lines before the final JSON line;
+  keep that line inside the last 4000 stdout characters. For example:
+  `printf '%s\n' '{"progress":{"done":3,"total":8,"label":"Deploying"}}'; exit 75`.
 - **Checks must be idempotent and short:** each check looks once and exits. The plugin does
   the waiting between checks, and it reruns the current check after a daemon restart.
   A script must not edit the checkout (the concurrency rule does not check scripts).
@@ -579,7 +603,7 @@ nesting), at most 200 items and 32,000 characters. It is stored and rendered as 
 reports one as a JSON array in the last line's `outputs`; an agent reports it as a JSON string.
 
 A **fan-out step** (`fanout:`) starts one run of a playbook of the same folder per item of a list, each in its **own new
-workspace** with its own Playbook Manager, keeps at most `max_active` going, and completes when every run has ended:
+workspace** with the parent manager by default, keeps at most `max_active` going, and completes when every run has ended:
 
 ```yaml
 - id: spawn
@@ -602,7 +626,19 @@ workspace** with its own Playbook Manager, keeps at most `max_active` going, and
   no `newWorkspace` (or `false`): an isolated run starts in the caller's workspace (or `workspaceId`), a playbook without
   isolation always in a new one (`newWorkspace: false` is refused for it). `newWorkspace: true` forces a new workspace.
   A Project Playbooks Manager always gets a new workspace unless it passes `workspaceId` of an existing one.
-- `start_playbook` is idempotent: same playbook + identical inputs (canonical JSON, defaults applied) as a still-active or still-starting run returns that run (`reused: true`) instead of a second one; `allow_duplicate: true` overrides; `request_id` (caller's key, 10 min) makes a retry return the first call's outcome. After a tool timeout the run was probably created: `list_runs` before retrying.
+- Use `attachToCaller: true` to create a Playbook Manager as a direct subagent in your workspace. Use
+  `managerAgentId` to hand the run to yourself or an existing direct subagent in that workspace.
+  With either option, `notifyOnCompletion: true` subscribes you to the new run's terminal events before
+  kickoff. Remove the subscription with `unsubscribe_events` and the returned `subscriptionId`.
+  Pass `managerTarget: { provider, model, mode?, thinking? }` to require specific settings. The
+  plugin checks the provider catalog and verifies the manager's actual settings before kickoff.
+- For a worktree-isolated run in a separate repository, pass `repo` (absolute checkout path on the
+  daemon) and `baseRef` (branch, tag or commit) together to `start_playbook`. The plugin pins that
+  commit and attaches the manager to the caller's workspace. The pinned checkout supplies the
+  definition when it contains that playbook ID. If the ID is absent there, it can come from the
+  caller's workspace. `validate_playbooks` accepts the same pair for preflight, such as
+  `{ playbookId: "release", repo: "/work/service", baseRef: "origin/main" }`.
+- `start_playbook` reuses a still-active or still-starting run with the same playbook and resolved inputs. Set `allow_duplicate: true` to opt out of that matching. To retry a timed-out launch, pass the same caller-scoped `request_id` and arguments again. Saved workspace launches and in-place manager starts remember the request across plugin reloads. Other launches cache the outcome for 10 minutes.
 - `start_playbook` takes `priority` (quota queue order) and a `quota` block: `quota: { exempt: true }` starts a run that is not subject
 - `reset_burn_rate { playbook?, step?, all? }` is a HARD reset of the learned burn rate: it deletes learned data, and the runs are not paced by cost until it is measured again (held runs are released at once). Give exactly one of `playbook` (all its learned rows and step durations), `playbook` + `step` (only that step's duration) or `all: true` (every playbook). Idempotent; emits `quota.burn_rate_reset` per playbook with who did it. Use it when a playbook or step changed so much that the history misleads the pacing, not as a routine.
 - `set_run_quota_exempt { runId, exempt, applyToChildren? }` exempts an already started run (running, queued or held) from burn rate limiting, or puts it back under the limits (from its next step). Use it only for work that really must run despite the limits; the change is recorded (`quota_exempt_changed`, event `run.quota_exempt_changed`) with who made it, including when you exempt your own run. `applyToChildren` is sticky like `set_run_priority`'s: true passes the state to the active child runs now and on later changes, false stops, omitted keeps it.
@@ -782,8 +818,8 @@ steps:
 ```
 
 - **Stages:** each has a waiting list and runs **one batch at a time**. A batch is an
-  ordinary run of the stage's steps, with its own Playbook Manager in the shared workspace;
-  the stage's previous manager is archived when the next batch leaves. Stages run in
+  ordinary run in the shared workspace. An owned pipeline assigns its conversation to new batches.
+  Only a dedicated batch manager can be retired when the next batch leaves. Stages run in
   parallel.
 - **`queue: { mode }`:** `fifo` (default) takes the oldest waiting job alone; `merge` takes
   every waiting job (a merge queue). Only on a singleton's top-level steps.
@@ -941,7 +977,7 @@ pipeline has taken the job the step is done and the run simply goes on (typicall
 - A hand-off that leads back to its own playbook is refused.
 - **Rework after an eject:** the batch's manager can start a new run of any playbook with
   `start_playbook(playbook, inputs)`. It gets a new workspace (branched off
-  the pipeline's) and its own Playbook Manager; the batch's manager does not manage it. Write
+  the pipeline's) and a dedicated manager when you pass `managerMode: "dedicated"`. Write
   in the singleton's playbook when to do it, e.g. in the prompt of the step that ejects:
   "after `settle_job(… outcome: ejected)`, call `start_playbook` with playbook `pr-to-prod`,
   inputs `{ pr_urls, ticket }` from the job, and `newWorkspace: true`".
@@ -1075,13 +1111,19 @@ booleans or flat objects; see "List values" for fan-out); each may have `require
 A string or enum input may also have `remember: true`: the Start form shows the last value used for it (per
 project and playbook) instead of the default.
 
-Two namespaces: in a step's `inputs:` map, sources are `{{ playbook.inputs.x }}` and
-`{{ steps.<id>.outputs.y }}`; in a `prompt`, you only read the step's own inputs as
+In a step's `inputs:` map, use `{{ playbook.inputs.x }}`, `{{ steps.<id>.outputs.y }}`,
+or the attempt sources below. In a `prompt`, you read the step's own inputs as
 `{{ inputs.x }}`. To use a value in a prompt, declare it as an input first.
 
 An input without a source takes the same-named output of an **ancestor** step (a step it
 needs, directly or not), else the playbook input with that name. If several ancestors
 output that name, validation fails: map it explicitly. Nothing is chosen silently.
+
+Use `{{ steps.<id>.attempt.number }}` (number) and `{{ steps.<id>.attempt.outcome }}`
+(string) as whole input values to read a settled role or script dependency. After-tasks
+can also read main-flow steps. A skipped step, a step without a settled attempt on the
+current pass, or an older attempt without a recorded pass leaves the input unset.
+The unset value appears as `(none)` in prompts and an empty string in script inputs.
 
 ### Loops
 
@@ -1389,9 +1431,41 @@ archived, the run does not fail: a new Playbook Manager takes it over and restar
 steps whose agents were archived too. Archiving the manager itself still fails its active
 run; recover it as above.
 
-## Runs with no manager
+## Choosing a manager
 
-`manager: { mode: none }` (default `always_on`; repo-wide default `manager: { lifecycle: none }` in `defaults/main.yaml`;
+By default, the conversation calling `start_playbook` manages the run, even in a new workspace. One conversation can manage multiple runs. Each wake-up identifies the run and workspace. Include `runId` on every manager command.
+
+The launch option `managerMode` overrides `manager.mode` in YAML, then `manager.lifecycle` in repository defaults. Omit all three for `caller`. A launch without a calling agent uses a dedicated manager. Inline blocks share the containing run. Fan-out children inherit its manager unless configured otherwise. Use `dedicated` (legacy `always_on`) for a separate agent or `none` for plugin-driven execution.
+
+```yaml
+manager: { mode: dedicated }
+```
+
+## Managing runs from another conversation
+
+Use the same local `projectId` for `list_playbooks`, `validate_playbooks` and `start_playbook`. They read the target's verified origin default branch. The caller stays in its own conversation. Omit workspace and checkout arguments when specifying a project. A project coordinator can only target its own project.
+
+For example, launch or claim a release pipeline from a conversation on the same daemon.
+
+```json
+{"playbook":"release_trains","projectId":"my-project","managerMode":"caller"}
+```
+
+A first claim creates the singleton only if absent. Repeating it keeps the workspace, queue, decisions and batches. To transfer a live pipeline, pass `takeOver: true`. Supply `expectedManagerId` to guard against a concurrent change. Automatic handoffs never change ownership. New batches inherit the pipeline conversation. Existing batches retain their managers. Unowned pipelines use separate batch managers.
+
+Use `list_runs` with `managedByMe: true` or `orphaned: true` to find work. For a live owner, `adopt_run` requires both takeover and the manager ID observed with `get_run`. An orphan only needs the run ID.
+
+```json
+{"runId":"run_abcdef","takeOver":true,"expectedManagerId":"previous-agent-id"}
+```
+
+Adoption preserves paused state, pending gates, steps and outputs. Read `get_run` for the current batches, approvals and pending follow-ups. Gate requests, failures, escalations and outstanding follow-ups carry run and job IDs. Enqueueing alone does not wake the owner.
+
+Jobs expose `fromRunId`, `fromStepId`, `fromPlaybook` and `fromManagerAgentId`. For older jobs the plugin uses the source record when available. The pipeline or responsible batch manager may call `notify_origin({jobId, message})`. The result reports `delivered`, `archived` or `unavailable`. The release manager remains responsible for recording follow-up via `forJob` or `record_followup`.
+
+### Runs with no manager
+
+`manager: { mode: none }` (default `caller`; repo-wide default `manager: { lifecycle: none }` in `defaults/main.yaml`;
 `on_demand` is not supported yet) makes a run with no Playbook Manager agent: nobody starts it in chat, and
 `managerAgentId` is empty. The plugin starts the ready agent steps (as top-level agents of the run's workspace, not
 subagents), applies every outcome the step agents report, and opens the gates: a human gate shows in the panel
@@ -1455,3 +1529,19 @@ mean duration of its last `runs` (default 10, at least 3) completed runs of the 
 - `subscribe_events` with type `step.slow` (scoped, like the other step events): one message when a running step
   first goes past the threshold (measured every 30 s; not repeated, and not announced for steps already slow when the
   daemon restarts). A slow step is often stuck: read its agent with `read_agent_conversation` before nudging it.
+
+
+### Start prerequisites
+
+Set `start: { after: [...] }` on a standalone playbook that must wait before
+creating its workspace. Conditions use launch inputs and must all pass.
+`{ run: { id: "{{ inputs.upstream_run }}", outcome: terminal } }` accepts
+any terminal result. Use `outcome: success` to require completion.
+`{ check: { name: anyshift-prs, inputs: { own: "{{ inputs.pr_urls }}" } } }`
+requires an operator-installed check on the daemon. A deferred start returns
+the reserved run ID. Use `get_run` with that ID to see blockers, and Dismiss
+in the Runs list to cancel an unclaimed reservation.
+
+## Role skills
+
+Set `skills: { inherit: false, allow: [] }` in defaults/main.yaml to tell step and gate agents to ignore ambient skills. Add `skills: { allow: [qa] }` in role.yaml to extend the default list. A role can override inherit. Omission preserves provider behavior. This is system prompt guidance. The provider may still list skills and files remain accessible.

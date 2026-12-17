@@ -3,6 +3,7 @@ description: Investigate a request, implement it, open a PR and babysit it until
 # Opt in when the tier lists alternates and quota pacing is enabled.
 pacing: { on_hold: fallback }
 manager:
+  mode: caller
   prompt: Before you accept the implement step, check that its PR exists and targets the base branch.
 
 groups:
@@ -38,6 +39,7 @@ steps:
   - id: implement
     role:
       name: implementer
+      reentry: { reuse_agent: true }
       prompt: |
         Request: {{ inputs.request }}
 
@@ -76,7 +78,7 @@ steps:
       prompt: |
         Pull request: {{ inputs.pr_url }}
 
-        Review findings:
+        Review findings (review attempt {{ inputs.review_attempt }}):
         {{ inputs.review }}
 
         Local QA report:
@@ -85,6 +87,7 @@ steps:
     inputs:
       pr_url: ~
       review: "{{ steps.review.outputs.findings }}"
+      review_attempt: "{{ steps.review.attempt.number }}"
       qa: "{{ steps.local_qa.outputs.report }}"
     outcomes: [ready, changes_requested]
     timeout: 2h

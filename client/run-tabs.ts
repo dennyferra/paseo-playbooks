@@ -1,9 +1,9 @@
 import { isActive, isPaused, isTerminal, runDependencyWait, type Run } from "../shared/types";
 
 /** How a run reads at a glance, most urgent first: its dot group and its tab order. */
-export type RunTone = "waiting" | "running" | "dependency" | "paused" | "failed" | "done" | "seen";
+export type RunTone = "waiting" | "running" | "dependency" | "paused" | "failed" | "canceled" | "done" | "seen";
 
-export const RUN_TONES: readonly RunTone[] = ["waiting", "running", "dependency", "paused", "failed", "done", "seen"];
+export const RUN_TONES: readonly RunTone[] = ["waiting", "running", "dependency", "paused", "failed", "canceled", "done", "seen"];
 
 /** Finished runs not opened yet go to History on their own this long after they ended. */
 export const SHELVE_AFTER_MS = 24 * 60 * 60 * 1000;
@@ -18,6 +18,7 @@ export function isRead(run: Run, readRuns: readonly string[]): boolean {
 
 export function runTone(run: Pick<Run, "status" | "pausedAt" | "rateHold"> & { after: Record<string, { status: string }> } & Partial<Pick<Run, "steps" | "gates">>, read: boolean): RunTone {
   if (isTerminal(run.status)) {
+    if (run.status === "canceled") return "canceled";
     if (run.status !== "completed") return "failed";
     return read ? "seen" : "done";
   }

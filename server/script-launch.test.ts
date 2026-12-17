@@ -1,8 +1,23 @@
-import { describe, expect, it } from "vitest";
-import { scriptLaunch } from "./script-launch";
+import { execFile, type ChildProcess } from "node:child_process";
+import { describe, expect, it, vi } from "vitest";
+import { scriptLaunch, stopScriptProcess } from "./script-launch";
+
+vi.mock("node:child_process", () => ({ execFile: vi.fn() }));
 
 const GIT_BASH = "C:\\Program Files\\Git\\bin\\bash.exe";
 const win = { platform: "win32" as const, env: { ProgramFiles: "C:\\Program Files" }, exists: (f: string) => f === GIT_BASH };
+
+it("requests tree termination on Windows before killing the shell directly", () => {
+  const child = { pid: 1234, exitCode: null, signalCode: null, kill: vi.fn() } as unknown as ChildProcess;
+  stopScriptProcess(child, "win32");
+  expect(execFile).toHaveBeenCalledWith(
+    expect.stringMatching(/\\System32\\taskkill\.exe$/i),
+    ["/PID", "1234", "/T", "/F"],
+    { windowsHide: true, timeout: 5000 },
+    expect.any(Function),
+  );
+  expect(child.kill).not.toHaveBeenCalled();
+});
 
 describe("scriptLaunch", () => {
   it("starts the file itself outside Windows, whatever the interpreter option", () => {

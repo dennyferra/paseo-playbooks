@@ -6,14 +6,14 @@ import type { Theme } from "./theme";
 
 /**
  * What a run is doing, as a colour: blue working, amber waiting (a decision or a free slot), teal waiting on other
- * PRs or runs, green done and not opened yet, violet paused, grey done and opened, red failed or canceled.
+ * PRs or runs, green done and not opened yet, violet paused, grey done and opened, red failed, slate gray canceled.
  */
-export type Tone = "running" | "waiting" | "dependency" | "paused" | "done" | "seen" | "failed";
+export type Tone = "running" | "waiting" | "dependency" | "paused" | "done" | "seen" | "failed" | "canceled";
 
 /** The run's tone, from its state alone: never from its steps' own tones or from groups. */
 export function runTone(run: RunSummary, activeRun: boolean): Tone {
   if (run.status === "completed") return activeRun ? "running" : run.seenAt ? "seen" : "done";
-  if (run.status === "failed" || run.status === "canceled") return "failed";
+  if (run.status === "failed" || run.status === "canceled") return run.status;
   if (isPaused(run)) return "paused";
   if (run.gates.some(waitsForHuman)) return "waiting";
   if (run.dependencyWait) return "dependency";
@@ -30,6 +30,7 @@ export function toneColor(theme: Theme, tone: Tone): string {
     case "running":
     case "done":
     case "failed":
+    case "canceled":
     case "paused":
     case "dependency":
       return semanticColor(theme, tone);

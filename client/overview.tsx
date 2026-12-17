@@ -1,9 +1,11 @@
-import { openExternalUrl, usePaseo, useRpc, useSettings, useTranslation, type PluginIconProps, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import { agentTarget, playbookAgents, selectedOnline } from "./host-activity";
+import { needsPeerName, projectLabels } from "./project-names";
+import { getPaseoClient, useHosts, openExternalUrl, usePaseo, useRpc, useSettings, useTranslation, type PluginIconProps, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { Animated, Easing, Pressable, Text, View } from "react-native";
-import { archiveRunRpc, listPlaybooks, markRunSeenRpc } from "../shared/contracts";
+import { Animated, Easing, Pressable, Text, useWindowDimensions, View } from "react-native";
+import { archiveRunRpc, dismissLaunchRpc, listPlaybooks, markRunSeenRpc } from "../shared/contracts";
 import { gateText, isWaiting, needsReview, waitsForHuman } from "../shared/gates";
 import { BringBack, DeferForm, WaitingInfo } from "./defer";
 import { PanelHeader } from "./panel-header-view";
@@ -27,6 +29,7 @@ import { RunExemptTag, RunPriorityMenu } from "./run-priority-menu";
 import { useReduceMotion } from "./graph";
 import { LABEL_WIDTH, labelLayout, ROW_HEIGHT } from "./layout";
 import { needsYouRowKey } from "./overview-row-key";
+import { RunScriptProgress } from "./script-progress";
 import { useOverview, type OverviewStore } from "./overview-store";
 import { GETTING_STARTED_URL } from "./panel";
 import { PreReleaseFlag } from "./pre-release";
@@ -193,16 +196,17 @@ interface RegistryProject {
 }
 
 /** The daemon's registered projects, workspace or not: listed on mount and again after each project update. */
-function useRegistryProjects(): RegistryProject[] {
+function useRegistryProjects(hostId: string): RegistryProject[] {
   const paseo = usePaseo();
-  const [projects, setProjects] = useState<RegistryProject[]>([]);
+  type Projects = Awaited<ReturnType<typeof paseo.projects.list>>["projects"];
+  const [projects, setProjects] = useState<Projects>([]);
   useEffect(() => {
     let alive = true;
     const load = () =>
       paseo.projects
         .list()
         .then(({ projects: listed }) => {
-          if (alive) setProjects(listed.map((project) => ({ projectId: project.projectId, label: project.projectCustomName || project.projectDisplayName, root: project.projectRootPath })));
+          if (alive) setProjects(listed);
         })
         .catch((error) => console.error("[playbooks] project list failed", error));
     void load();
@@ -212,7 +216,21 @@ function useRegistryProjects(): RegistryProject[] {
       stop();
     };
   }, [paseo]);
-  return projects;
+  const hosts = useHosts();
+  const peers = projects.some(needsPeerName) ? hosts.filter((h) => h.status === "online" && h.serverId !== hostId) : [];
+  const peerProjects = useQueries({
+    queries: peers.map(({ serverId }) => ({
+      queryKey: ["playbooks", "project-names", serverId],
+      queryFn: async () => (await getPaseoClient(serverId).projects.list()).projects,
+      refetchInterval: 30_000,
+      retry: false,
+    })),
+    combine: (lists) => lists.flatMap((list) => list.isError ? [] : list.data ?? []),
+  });
+  return useMemo(() => {
+    const labels = projectLabels(projects, peerProjects);
+    return projects.map(({ projectId, projectRootPath }) => ({ projectId, label: labels.get(projectId)!, root: projectRootPath }));
+  }, [projects, peerProjects]);
 }
 
 /** The open gates a human is asked for: one still with its role decider (the advisor) is not a question until it escalates. */
@@ -254,6 +272,8 @@ function toneIcon(tone: Tone): string {
       return "CirclePause";
     case "failed":
       return "CircleX";
+    case "canceled":
+      return "CircleMinus";
     default:
       return "CircleCheck";
   }
@@ -293,7 +313,7 @@ function progressStatus(t: T, locale: string, run: RunSummary): { position: numb
   const marks = live.length > 0 ? live : [Math.min(done, (completed.at(-1) ?? -1) + 1)];
   const position = Math.max(...marks);
   const at = steps[position] ? stepTitle(steps[position]!) : t("cards.status.done");
-  if (run.status === "failed" || run.status === "canceled") return { position, marks, tone: "failed", status: t(run.status === "failed" ? "cards.status.failedAt" : "cards.status.canceledAt", { step: at }) };
+  if (run.status === "failed" || run.status === "canceled") return { position, marks, tone: run.status, status: t(run.status === "failed" ? "cards.status.failedAt" : "cards.status.canceledAt", { step: at }) };
   if (isPaused(run)) return { position, marks, tone: "paused", status: t("cards.status.pausedAt", { step: at }) };
   const gates = pendingGates(run);
   if (gates.length > 0) return { position, marks, tone: "waiting", status: t("cards.status.readyForYou", { steps: gates.map((gate) => stepTitleOf(run.playbook, gate.stepId)).join(", ") }) };
@@ -367,8 +387,18 @@ function ToneIcon(props: { tone: Tone; color: string; size?: number }) {
 export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStore }) {
   const { t, locale } = useTranslation(messages);
   const { theme, layout, navigation, store } = props;
-  const workspaces = useWorkspaces();
-  const [projectFilter, setProjectFilter] = useState<string | null>(null);
+  const hosts = useHosts();
+  const [activity, setActivity] = useState(false);
+  const registry = useRegistryProjects(props.host.id);
+  const listedWorkspaces = useWorkspaces();
+  const workspaces = useMemo(() => {
+    const labels = new Map(registry.map(({ projectId, label }) => [projectId, label]));
+    return listedWorkspaces.map((workspace) => ({
+      ...workspace,
+      projectLabel: labels.get(workspace.projectId) ?? workspace.projectLabel,
+    }));
+  }, [listedWorkspaces, registry]);
+  const [projectFilter, setProjectFilter] = useState<string | null | undefined>(undefined);
   const [workspaceFilter, setWorkspaceFilter] = useState<string | null>(null);
   const [showDone, setShowDone] = useState(false);
   // The order of the playbooks: kept by the host (default Name, which never jumps); a pick shows at once, before the save lands.
@@ -396,7 +426,6 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
   const queryClient = useQueryClient();
   // Run Playbook: each project's playbooks are listed from its first workspace (the panel's query, same cache key), or from its root checkout when it has none.
   const listDefinitions = useRpc(listPlaybooks);
-  const registry = useRegistryProjects();
   const runProjects = useMemo(() => projectsOf(workspaces, registry), [workspaces, registry]);
   const [refreshTick, setRefreshTick] = useState(0);
   const quotaWorkspaces = useMemo(() => runProjects.filter(({ workspaceId }) => workspaceId !== "").map(({ projectId, workspaceId }) => ({ projectId, workspaceId })), [runProjects]);
@@ -419,14 +448,23 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
   const names = useMemo(() => new Map(workspaces.map((workspace) => [workspace.id, workspace.label])), [workspaces]);
   const allRuns = overview.runs ?? [];
   const projectOf = (run: RunSummary) => byId.get(run.workspaceId)?.projectId ?? run.projectId;
-  // Two levels of chips, from every run not archived (working, waiting, failed or done): a project
-  // or workspace without one is not listed.
-  const projects = chipsOf(allRuns, projectOf, (run) => byId.get(run.workspaceId)?.projectLabel ?? run.projectId);
-  const project = projectFilter && projects.some((chip) => chip.id === projectFilter) ? projectFilter : null;
+  const projectChips = chipsOf(allRuns, projectOf, (run) => byId.get(run.workspaceId)?.projectLabel ?? run.projectId);
+  const projects = [
+    ...projectChips,
+    ...runProjects.filter((candidate) => !projectChips.some((chip) => chip.id === candidate.projectId))
+      .map((candidate) => ({ id: candidate.projectId, label: candidate.label, needsYou: 0 })),
+  ];
+  const project = projectFilter === undefined
+    ? props.params.projectId ?? byId.get(props.params.workspaceId ?? "")?.projectId ?? null
+    : projectFilter;
   const inProject = allRuns.filter((run) => !project || projectOf(run) === project);
   const workspaceChips = project ? chipsOf(inProject, (run) => run.workspaceId, (run) => names.get(run.workspaceId) ?? run.workspaceId) : [];
   const scope = workspaceFilter && workspaceChips.some((chip) => chip.id === workspaceFilter) ? workspaceFilter : null;
   const inScope = inProject.filter((run) => !scope || run.workspaceId === scope);
+  const launches = (overview.launches ?? []).filter((launch) =>
+    (!project || launch.projectId === project) && (!scope || launch.workspaceId === scope));
+  const deferred = launches.filter((launch) => launch.deferred);
+  const reservations = launches.filter((launch) => !launch.deferred);
   const isDone = (run: RunSummary) => run.status === "completed" && !isActive(run);
   // Done runs, opened or not, are listed with Show done; everything else (working, waiting, failed) always.
   const runs = inScope.filter((run) => showDone || !isDone(run)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -477,7 +515,8 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
     paused: runs.filter((run) => isPaused(run)).length,
     // Counted even when hidden, so new done runs are not missed.
     done: inScope.filter(isDone).length,
-    failed: runs.filter((run) => run.status === "failed" || run.status === "canceled").length,
+    failed: runs.filter((run) => run.status === "failed").length,
+    canceled: runs.filter((run) => run.status === "canceled").length,
   };
 
   const playbookSortOptions = PLAYBOOK_SORTS.map((sort) => ({ key: sort.key, label: t(`cards.playbookSort.${sort.key}.label`), hint: t(`cards.playbookSort.${sort.key}.hint`) }));
@@ -496,6 +535,12 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
                 <Text style={{ color: semanticColor(theme, "failed") }}>{counts.failed}</Text> {t("cards.summary.failed")}
               </>
             ) : null}
+            {counts.canceled > 0 ? (
+              <>
+                {" · "}
+                <Text style={{ color: semanticColor(theme, "canceled") }}>{counts.canceled}</Text> {t("cards.summary.canceled")}
+              </>
+            ) : null}
             {counts.done > 0 ? (
               <>
                 {" · "}
@@ -505,6 +550,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           </Text>
     </View>
   );
+  if (activity) return <HostActivity {...props} onBack={() => setActivity(false)} />;
   const onOpenWorkspace = navigation ? (workspaceId: string) => navigation.openWorkspace({ workspaceId }) : undefined;
   const onOpenAgent = navigation ? (agentId: string) => navigation.openAgent({ agentId }) : undefined;
   return (
@@ -556,6 +602,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           {/* The playbook sort sits at the right of the filter row, in the Runs tab only; zIndex so its menu opens over what follows. */}
           <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, zIndex: 50 }}>
           <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            {hosts.length > 1 ? <Chip theme={theme} icon="Server" label={t("cards.hosts.title")} selected={false} onPress={() => setActivity(true)} /> : null}
             <Chip
               theme={theme}
               label={t("cards.chip.allProjects")}
@@ -642,6 +689,17 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           </Raised>
         ) : null}
 
+        {deferred.length > 0 ? <DeferredLaunchRows theme={theme} launches={deferred} /> : null}
+
+        {reservations.length > 0 ? (
+          <LaunchReservations
+            theme={theme}
+            launches={reservations}
+            onOpenWorkspace={onOpenWorkspace}
+            onOpenAgent={onOpenAgent}
+          />
+        ) : null}
+
         {/* Earlier groups stack above later ones, so a group's sort menu is not covered by the groups below it. */}
         {grouped
           ? sections.map((section, sectionIndex) => {
@@ -699,7 +757,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           />
         ))}
 
-        {overview.runs && groups.length === 0 ? (
+        {overview.runs && groups.length === 0 && deferred.length === 0 ? (
           <View style={{ alignItems: "center", gap: 8, paddingVertical: 32 }}>
             <Icon name="Workflow" size={28} color={theme.colors.foregroundMuted} />
             {overview.runs.length === 0 ? (
@@ -740,6 +798,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           onClose={() => setRunForm(false)}
           onStarted={() => {
             setRunForm(false);
+            store.refresh();
             void queryClient.invalidateQueries({ queryKey: ["playbooks"] });
           }}
         />
@@ -1154,6 +1213,7 @@ function ProjectHeader(props: { theme: Theme; label: string; counts: ProjectCoun
     { key: "waiting", count: counts.waiting, tone: "dependency" as const, text: t("cards.byProject.waiting", { count: counts.waiting }) },
     { key: "running", count: counts.running, tone: "running" as const, text: t("cards.byProject.running", { count: counts.running }) },
     { key: "failed", count: counts.failed, tone: "failed" as const, text: t("cards.byProject.failed", { count: counts.failed }) },
+    { key: "canceled", count: counts.canceled, tone: "canceled" as const, text: t("cards.byProject.canceled", { count: counts.canceled }) },
   ].filter((part) => part.count > 0);
   return (
     <Pressable
@@ -1173,6 +1233,116 @@ function ProjectHeader(props: { theme: Theme; label: string; counts: ProjectCoun
         </Text>
       ))}
     </Pressable>
+  );
+}
+
+function DeferredLaunchRows({ theme, launches }: {
+  theme: Theme;
+  launches: NonNullable<ReturnType<typeof useOverview>["launches"]>;
+}) {
+  const { t } = useTranslation(messages);
+  const dismiss = useRpc(dismissLaunchRpc);
+  const refresh = useStoreRefresh();
+  const toast = useToast();
+
+  return (
+    <View style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8 }}>
+      {launches.map(({ runId, playbook, deferred, blockers }, index) => (
+        <View key={runId} style={{ flexDirection: "row", alignItems: "flex-start", gap: 12, padding: 12, borderTopWidth: index ? 1 : 0, borderColor: theme.colors.border }}>
+          <View style={{ flex: 1, gap: 4 }}>
+            <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>{playbook}</Text>
+            <Text selectable style={{ color: theme.colors.foregroundMuted }}>
+              {deferred === "blocked" ? t("cards.launch.blocked") : t("cards.launch.deferred")} · {runId}
+            </Text>
+            {blockers.map(({ ref, detail }, index) => (
+              <Text key={index} selectable style={{ color: theme.colors.foregroundMuted }}>{ref} · {detail}</Text>
+            ))}
+          </View>
+          <Button theme={theme} label={t("cards.launch.dismiss")} onPress={() => {
+            void dismiss({ runId }).then(refresh)
+              .catch((error: unknown) => toast.error(error instanceof Error ? error.message : String(error)));
+          }} />
+        </View>
+      ))}
+    </View>
+  );
+}
+
+function LaunchReservations({ theme, launches, onOpenWorkspace, onOpenAgent }: {
+  theme: Theme;
+  launches: NonNullable<ReturnType<typeof useOverview>["launches"]>;
+  onOpenWorkspace?: (workspaceId: string) => void;
+  onOpenAgent?: (agentId: string) => void;
+}) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const dismiss = useRpc(dismissLaunchRpc);
+  const refresh = useStoreRefresh();
+  const [open, setOpen] = useState(false);
+  const title = t("cards.launch.reservations", { count: launches.length });
+  const row = { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 12, paddingVertical: 8 } as const;
+  const playbookColumn = { width: 155 };
+  const idColumn = { width: 110 };
+  const statusColumn = { flex: 1, minWidth: 200 };
+  const { fontScale } = useWindowDimensions();
+  const actionsColumn = { width: 600 * Math.max(1, fontScale) };
+  const tableMinWidth = playbookColumn.width + idColumn.width + statusColumn.minWidth + actionsColumn.width + row.gap * 3 + row.paddingHorizontal * 2;
+  const heading = { color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "700" } as const;
+  const body = { color: theme.colors.foreground, fontSize: 13 };
+
+  return (
+    <View style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, overflow: "hidden" }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
+        onPress={() => setOpen(!open)}
+        style={{ ...row, backgroundColor: theme.colors.surface1 }}
+      >
+        <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={theme.colors.foregroundMuted} />
+        <Text style={{ ...body, fontWeight: "600" }}>{title}</Text>
+      </Pressable>
+      {open ? (
+        <ScrollView horizontal contentContainerStyle={{ flexGrow: 1 }}>
+          <View role="table" accessibilityLabel={title} style={{ flexGrow: 1, minWidth: tableMinWidth }}>
+            <View role="row" style={row}>
+              <Text role="columnheader" style={[heading, playbookColumn]}>{t("cards.launch.playbook")}</Text>
+              <Text role="columnheader" style={[heading, idColumn]}>{t("cards.launch.runId")}</Text>
+              <Text role="columnheader" style={[heading, statusColumn]}>{t("cards.launch.status")}</Text>
+              <Text role="columnheader" style={[heading, actionsColumn]}>{t("cards.launch.actions")}</Text>
+            </View>
+            {launches.map(({ runId, playbook, error, waiting, workspaceId, managerAgentId, dismissible }) => (
+              <View role="row" key={runId} style={{ ...row, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+                <Text role="cell" style={[body, playbookColumn]}>{playbook}</Text>
+                <Text role="cell" selectable style={[body, idColumn]}>{runId}</Text>
+                <Text role="cell" selectable style={[body, statusColumn, { color: error ? semanticColor(theme, "failed") : theme.colors.foregroundMuted }]}>
+                  {error ?? t(waiting ? "cards.launch.permission" : "cards.launch.starting")}
+                </Text>
+                <View role="cell" style={{ ...actionsColumn, flexDirection: "row", flexWrap: "nowrap", gap: 4 }}>
+                  <Button theme={theme} label={t("cards.run.copyId")} onPress={() => {
+                    void copyText(runId).then(
+                      () => toast.show(t("cards.run.copied", { id: runId }), { variant: "success" }),
+                      (error: unknown) => toast.error(error instanceof Error ? error.message : t("cards.run.copyFailed")),
+                    );
+                  }} />
+                  {workspaceId && onOpenWorkspace ? (
+                    <Button theme={theme} label={t("cards.launch.openWorkspace")} onPress={() => onOpenWorkspace(workspaceId)} />
+                  ) : null}
+                  {dismissible ? (
+                    <Button theme={theme} label={t("cards.launch.dismiss")} onPress={() => {
+                      void dismiss({ runId }).then(refresh)
+                        .catch((error: unknown) => toast.error(error instanceof Error ? error.message : String(error)));
+                    }} />
+                  ) : null}
+                  {managerAgentId && onOpenAgent ? (
+                    <Button theme={theme} label={t("cards.launch.openManager")} onPress={() => onOpenAgent(managerAgentId)} />
+                  ) : null}
+                </View>
+              </View>
+            ))}
+          </View>
+        </ScrollView>
+      ) : null}
+    </View>
   );
 }
 
@@ -1201,7 +1371,10 @@ function PlaybookGroup(props: {
   // older runs of an edited playbook keep their own steps.
   const playbook = props.pipeline?.playbook ?? props.runs[0]!.playbook;
   const rows = useMemo(() => props.runs.filter((run) => !isPipeline(run)), [props.runs]);
-  const open = props.expanded.playbooks.includes(playbook.id);
+  const [mobileOpen, setMobileOpen] = useState<boolean | null>(null);
+  const expanded = props.expanded.playbooks.includes(playbook.id);
+  const hasFailed = rows.some((run) => run.status === "failed" && !isActive(run));
+  const open = props.compact ? mobileOpen ?? (expanded || hasFailed) : expanded;
   const openBlocks = useMemo(() => expandedBlocksOf(props.expanded, playbook.id), [props.expanded, playbook.id]);
   const shape = useMemo(() => {
     const steps = rows[0] ? mainSteps(rows[0]) : [];
@@ -1222,7 +1395,7 @@ function PlaybookGroup(props: {
         accessibilityRole="button"
         accessibilityLabel={t(open ? "cards.collapse.collapsePlaybook" : "cards.collapse.expandPlaybook", { title: playbook.title })}
         accessibilityState={{ expanded: open }}
-        onPress={() => props.onToggle("playbooks", playbook.id)}
+        onPress={() => props.compact ? setMobileOpen(!open) : props.onToggle("playbooks", playbook.id)}
         style={{ gap: 4 }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -1294,6 +1467,7 @@ function stepTint(theme: Theme, tone: StepTone | undefined): string | undefined 
 function stateTint(theme: Theme, state: CollapseState): string | undefined {
   switch (state) {
     case "failed":
+    case "canceled":
     case "running":
     case "paused":
     case "dependency":
@@ -1317,6 +1491,7 @@ function GroupSummaryLine(props: { theme: Theme; summary: GroupSummary }) {
     { key: "dependency", count: summary.dependency, tone: "dependency" as const, text: t("cards.byProject.waiting", { count: summary.dependency }) },
     { key: "paused", count: summary.paused, tone: "paused" as const, text: t("cards.collapse.paused", { count: summary.paused }) },
     { key: "failed", count: summary.failed, tone: "failed" as const, text: t("cards.byProject.failed", { count: summary.failed }) },
+    { key: "canceled", count: summary.canceled, tone: "canceled" as const, text: t("cards.byProject.canceled", { count: summary.canceled }) },
     { key: "done", count: summary.done, tone: "done" as const, text: t("cards.collapse.done", { count: summary.done }) },
   ].filter((part) => part.count > 0);
   const waiting = summary.attention.filter((item) => item.state === "waiting").map((item) => item.title);
@@ -1505,6 +1680,7 @@ function RunRow(props: {
           {props.workspace ? ` · ${props.workspace}` : ""}
           {run.parent ? ` · ${t("cards.run.item", { key: run.parent.key, parent: run.parent.runId.replace(/^run_/, "") })}` : ""}
         </Text>
+        <RunScriptProgress theme={theme} run={run} />
       </View>
     </Pressable>
   );
@@ -1564,19 +1740,19 @@ const LANES_SHOWN = 6;
 
 const LANE_RANK: Record<FanoutChildInfo["status"], number> = { running: 1, starting: 1, pending: 2, not_started: 3, failed: 3, canceled: 3, completed: 4 };
 
-/** A pass's counts: started, running, done (completed), failed (failed, canceled or never started). */
+/** A pass's counts: started, running, done (completed), canceled, and failed (failed or never started). */
 function fanoutCounts(children: FanoutChildInfo[]) {
   const count = (...statuses: FanoutChildInfo["status"][]) => children.filter((child) => statuses.includes(child.status)).length;
-  return { started: children.filter((child) => child.runId !== null).length, running: count("starting", "running"), waiting: count("pending"), done: count("completed"), failed: count("failed", "canceled", "not_started") };
+  return { started: children.filter((child) => child.runId !== null).length, running: count("starting", "running"), waiting: count("pending"), done: count("completed"), failed: count("failed", "not_started"), canceled: count("canceled") };
 }
 
 function countsText(t: T, children: FanoutChildInfo[], pool?: RunSummary["fanouts"][string]["pool"]): string {
   const counts = fanoutCounts(children);
   if (pool) {
     // A work pool grows: "started of total" would keep moving, so the counts are by state.
-    return [t("cards.counts.running", { count: counts.running }), t("cards.counts.done", { count: counts.done }), counts.waiting ? t("cards.counts.queued", { count: counts.waiting }) : "", counts.failed ? t("cards.counts.failed", { count: counts.failed }) : "", t("cards.counts.refills", { count: pool.refills }), pool.status === "stopped" ? t("cards.counts.refillStopped") : ""].filter(Boolean).join(" · ");
+    return [t("cards.counts.running", { count: counts.running }), t("cards.counts.done", { count: counts.done }), counts.waiting ? t("cards.counts.queued", { count: counts.waiting }) : "", counts.failed ? t("cards.counts.failed", { count: counts.failed }) : "", counts.canceled ? t("cards.counts.canceled", { count: counts.canceled }) : "", t("cards.counts.refills", { count: pool.refills }), pool.status === "stopped" ? t("cards.counts.refillStopped") : ""].filter(Boolean).join(" · ");
   }
-  return [t("cards.counts.started", { started: counts.started, total: children.length }), counts.running ? t("cards.counts.running", { count: counts.running }) : "", counts.waiting ? t("cards.counts.waiting", { count: counts.waiting }) : "", t("cards.counts.done", { count: counts.done }), counts.failed ? t("cards.counts.failed", { count: counts.failed }) : ""].filter(Boolean).join(" · ");
+  return [t("cards.counts.started", { started: counts.started, total: children.length }), counts.running ? t("cards.counts.running", { count: counts.running }) : "", counts.waiting ? t("cards.counts.waiting", { count: counts.waiting }) : "", t("cards.counts.done", { count: counts.done }), counts.failed ? t("cards.counts.failed", { count: counts.failed }) : "", counts.canceled ? t("cards.counts.canceled", { count: counts.canceled }) : ""].filter(Boolean).join(" · ");
 }
 
 /** The refill passes of a work pool, oldest first and never removed: what each was given and which items it added. */
@@ -1871,5 +2047,59 @@ function ProgressLine(props: { theme: Theme; total: number; position: number; ma
         </View>
       ))}
     </View>
+  );
+}
+
+function HostActivity({ theme, navigation, host, onBack }: PluginScreenProps & { onBack(): void }) {
+  const { t } = useTranslation(messages);
+  const hosts = useHosts();
+  const [selected, setSelected] = useState([host.id]);
+  const online = selectedOnline(hosts, selected);
+  const queries = useQueries({
+    queries: online.map(({ serverId }) => ({
+      queryKey: ["playbooks", "host-agents", serverId],
+      queryFn: ({ signal }: { signal: AbortSignal }) => playbookAgents(serverId, getPaseoClient(serverId).agents, signal),
+      refetchInterval: 60_000,
+      retry: false,
+      gcTime: 0,
+    })),
+  });
+  const rows = queries.flatMap(q => q.isError ? [] : q.data ?? [])
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const names = new Map(hosts.map(h => [h.serverId,
+    hosts.some(other => other !== h && other.label === h.label) ? h.label + " · " + h.serverId : h.label || h.serverId]));
+  const muted = { color: theme.colors.foregroundMuted, fontSize: 13 };
+  return (
+    <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }} contentContainerStyle={{ padding: 16, gap: 12 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <Chip theme={theme} label={t("cards.hosts.back")} icon="ArrowLeft" selected={false} onPress={onBack} />
+        <Chip theme={theme} label={t("panel.refresh")} icon="RefreshCw" selected={false} onPress={() => queries.forEach(q => void q.refetch())} />
+      </View>
+      <SectionTitle theme={theme} title={t("cards.hosts.title")} count={rows.length} />
+      <Text style={muted}>{t("cards.hosts.hint")}</Text>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        {hosts.map(({ serverId, status }) => (
+          <Chip key={serverId} theme={theme} selected={selected.includes(serverId)}
+            label={names.get(serverId) + (status === "online" ? "" : " · " + t("cards.hosts.offline"))}
+            onPress={() => setSelected(ids => ids.includes(serverId) ? ids.filter(id => id !== serverId) : [...ids, serverId])} />
+        ))}
+      </View>
+      {queries.map((q, i) => {
+        const id = online[i]!.serverId;
+        const message = q.isError ? t("cards.hosts.error") : q.isPending ? t("cards.hosts.loading") : !q.data.length ? t("cards.hosts.empty") : null;
+        return message ? <Text key={id} style={muted}>{names.get(id)} · {message}</Text> : null;
+      })}
+      {rows.map(row => (
+        <Pressable key={row.key} disabled={!navigation} accessibilityRole={navigation ? "button" : "text"}
+          style={{ padding: 12, borderRadius: 8, gap: 4, backgroundColor: theme.colors.surface1 }}
+          onPress={() => {
+            const target = agentTarget(hosts, row.serverId, row.agentId);
+            if (target) navigation?.openAgent(target);
+          }}>
+          <Text style={muted}>{names.get(row.serverId)} · {row.status} · {ago(t, row.updatedAt)}</Text>
+          <Text style={{ color: theme.colors.foreground }}>{row.title}{navigation ? " ↗" : ""}</Text>
+        </Pressable>
+      ))}
+    </ScrollView>
   );
 }

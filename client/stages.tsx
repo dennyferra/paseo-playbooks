@@ -142,7 +142,7 @@ export function Stages(props: { theme: Theme; pipeline: StageRun; runs: readonly
         const batch = batches.find((candidate) => candidate.batch!.stage === stage.id && !isTerminal(candidate.status));
         const last = batches.find((candidate) => candidate.batch!.stage === stage.id && isTerminal(candidate.status));
         // Detached jobs this stage's last batch settled with an outcome (ejected...) that nobody started a follow-up for.
-        const handOff = last && pipeline.playbook.outcomes.length > 0 ? pipeline.jobs.filter((job) => job.detached && job.status === "settled" && job.outcome !== null && job.outcome !== pipeline.playbook.outcomes[0] && job.followUps.length === 0 && last.jobs.some((copy) => copy.id === job.id)) : [];
+        const handOff = last && pipeline.playbook.outcomes.length > 0 ? pipeline.jobs.filter((job) => job.detached && job.status === "settled" && job.outcome !== null && job.outcome !== pipeline.playbook.outcomes[0] && (job.followUpPending ?? job.followUps.length === 0) && last.jobs.some((copy) => copy.id === job.id)) : [];
         // A paused or on-hold batch is violet, a running one blue.
         const batchTone = batch && runTone(batch, false) === "paused" ? "paused" : "running";
         const inBatch = batch ? batch.jobs.filter((job) => job.status === "open").length : 0;

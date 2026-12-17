@@ -2,7 +2,7 @@ import { openExternalUrl, useAgent, useRpc, useTranslation } from "@getpaseo/plu
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AccessibilityInfo, Animated, Pressable, Text, View } from "react-native";
+import { AccessibilityInfo, Animated, Easing, Pressable, Text, View } from "react-native";
 import { Button, GateActions } from "./sheet";
 import { startAfterTaskRpc } from "../shared/contracts";
 import { askChoices, waitsForHuman } from "../shared/gates";
@@ -18,8 +18,9 @@ import { formatSlowDuration, type SlowInfo } from "../shared/slow";
 import { messages } from "./i18n";
 import type { Tr } from "./tr";
 import { useNow } from "./now";
-import { agentBackground, gateBackground, stepTitle, nodeColor, nodeIcon, STEP_KINDS, type NodeState, type Theme } from "./theme";
+import { agentBackground, gateBackground, stepTitle, nodeColor, nodeIcon, runStatusColor, STEP_KINDS, type NodeState, type Theme } from "./theme";
 import { semanticColor } from "./semantic-colors";
+import { ScriptProgressBar } from "./script-progress";
 
 /** Nodes grow with the panel between these widths; below the minimum the graph scrolls sideways. */
 const NODE_MIN = 132;
@@ -417,11 +418,7 @@ function AfterTaskFrame(props: GraphProps & { available: number; task: AfterTask
   const color =
     !run || status === "pending"
       ? theme.colors.foregroundMuted
-      : status === "running"
-        ? semanticColor(theme, "running")
-        : status === "completed"
-          ? semanticColor(theme, "done")
-          : semanticColor(theme, "failed");
+      : runStatusColor(theme, status);
   const ended = run !== null && isTerminal(run.status);
   const label = !run
     ? task.trigger === "auto"
@@ -560,7 +557,7 @@ function Terminal(props: {
     : run?.status === "completed"
       ? semanticColor(theme, "done")
       : run?.status === "failed" || run?.status === "canceled"
-        ? semanticColor(theme, "failed")
+        ? runStatusColor(theme, run.status)
         : theme.colors.foregroundMuted;
   const label = start ? t("graph.terminal.start") : run?.status === "failed" ? t("graph.terminal.failed") : run?.status === "canceled" ? t("graph.terminal.canceled") : t("graph.terminal.end");
   const detail = names.length > 0 ? names.join(t("graph.sep")) : start ? t("graph.terminal.noInputs") : t("graph.terminal.noOutputs");
@@ -906,6 +903,18 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
   const isGate = step.kind === "gate";
   const pendingGate = run?.gates.find((gate) => gate.status === "pending" && gate.stepId === step.id);
   const decidingRole = pendingGate && !waitsForHuman(pendingGate) && pendingGate.decider?.by === "role" ? pendingGate.decider.role : null;
+  const spin = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    if (!decidingRole || reduceMotion) {
+      spin.setValue(0);
+      return;
+    }
+    const loop = Animated.loop(
+      Animated.timing(spin, { toValue: 1, duration: 1000, easing: Easing.linear, useNativeDriver: false, isInteraction: false }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [decidingRole, reduceMotion, spin]);
   // A script step in a dependency wait (`script.wait`): teal, still, with its blockers named, not the blue pulsing "running".
   const dependency = nodeState === "running" ? latest?.dependencyWait ?? null : null;
   const color = decidingRole ? theme.colors.foregroundMuted : dependency ? semanticColor(theme, "dependency") : nodeColor(theme, nodeState);
@@ -993,7 +1002,13 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
             </Text>
           ) : null}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-            <Icon name={isGate ? "Diamond" : nodeIcon(nodeState)} size={13} color={nodeState === "definition" ? theme.colors.foregroundMuted : color} />
+            {decidingRole ? (
+              <Animated.View style={{ transform: [{ rotate: spin.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] }) }] }}>
+                <Icon name="LoaderCircle" size={13} color={color} />
+              </Animated.View>
+            ) : (
+              <Icon name={isGate ? "Diamond" : nodeIcon(nodeState)} size={13} color={nodeState === "definition" ? theme.colors.foregroundMuted : color} />
+            )}
             <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
               {stepTitle(step)}
             </Text>
@@ -1029,6 +1044,7 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
               {stateLabel}
             </Text>
           ) : null}
+          {isScript ? <ScriptProgressBar theme={theme} progress={latest?.progress} showPercent color={color} title={stepTitle(step)} /> : null}
           {run && nodeState === "pending" && state?.waitUntil && !isTerminal(run.status) ? (
             <Text numberOfLines={1} accessibilityLabel={t("graph.node.waitsUntilLabel", { when: new Date(state.waitUntil).toLocaleTimeString(locale) })} style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
               {t("graph.node.waitsUntil", { when: new Date(state.waitUntil).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit" }) })}

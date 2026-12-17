@@ -114,7 +114,9 @@ plugin creates a manager in a foreground workspace at the project root.
 
 The manager watches the project's runs and coordinates subagents that propose playbook improvements in pull
 requests. The optional `project_manager/` folder beside the playbooks supplies agent settings in `project_manager/project_manager.yaml`
-and repository instructions in `project_manager/instructions.md`. Projects without that folder use built-in defaults.
+and repository instructions in `project_manager/instructions.md`. Projects without that folder use built-in defaults. With no configured provider, model or tier,
+the manager prefers the built-in Claude default when that provider can be used; otherwise it uses the default selectable model of an available provider, in both
+foreground and background workspaces.
 
 Call `get_project_manager` with the destination daemon's `projectId` and an optional `serverId` from `list_hosts`.
 Omit `serverId` to look on the current daemon. The response includes the conversation's status and agent ID.
@@ -124,8 +126,8 @@ A Project Playbooks Manager may also live in `profiles/<id>/project_manager/`. O
 alphabetically wins, ahead of the top-level folder, with warnings for ignored folders. Use
 `project_playbooks_manager: { tier: worker, subagents: { tier: worker } }` to resolve targets from the containing
 repository/profile's `defaults/main.yaml`. Multi-entry tiers cannot have inline agent overrides.
-Profile `agent_rules` apply to the Project Playbooks Manager and its subagent briefs. The Project Playbooks Manager skips targets at
-the configured provider usage threshold and, on quota failure, moves through its tier followed by
+Profile `agent_rules` apply to the Project Playbooks Manager and its subagent briefs. The Project Playbooks Manager skips targets whose provider the daemon cannot use
+(disabled or unavailable), targets at the configured provider usage threshold and, on quota failure, moves through its tier followed by
 `providers.fallback`, preserving its saved ledger and archiving the old agent first. Exhaustion is
 remembered for `providers.exhausted_for` until plugin reload. Restarts and compaction replacements
 use the same selection. When every target is exhausted, the failed agent remains visible without
@@ -135,7 +137,7 @@ not automatically replace those subagents.
 The Project Playbooks Manager is long-lived and found by its labels: `playbooks/project_manager` and `playbooks/project=<project id>`
 (`paseo ls -g` lists them), so any agent can send it a prompt. It relays the human's answers to managers
 (`send_agent_prompt`, `respond_to_permission`) and checks the gate moved, and creates its subagents on
-`project_manager.subagents` (`provider`, `model`; default `claude` / `claude-sonnet-5-5`; optional `mode`, a Paseo
+`project_manager.subagents` (`provider`, `model`; default `claude` / `claude-sonnet-5-5` when the manager itself runs on Claude, otherwise the manager's provider and model; optional `mode`, a Paseo
 mode id such as `default`, `acceptEdits`, `plan`, `auto` or `bypassPermissions`, set on every subagent; unset, they
 inherit the Project Playbooks Manager's own `project_manager.mode`, and if that is unset too the plugin sends none and Paseo's default mode
 for the provider applies; a value that is not a mode id is ignored with a warning); their finish notices wait
@@ -168,10 +170,35 @@ ends or the daemon restarts, after which the run's recorded last-check output is
 anyone who can see the panel sees what the script prints. Each check says what started it: the first run, the poll,
 or an event ("woken by job.settled").
 
+**Structured script progress.** The last non-empty stdout line may contain the usual JSON report
+(`outcome`, `summary`, `outputs`) plus optional `progress: { done, total, label? }`. This also works on
+exit **75** with `script.poll`: the check updates progress, but does not complete the step or commit
+`outcome`, `summary` or `outputs`. Emit one compact JSON object on one line, after any plain-text logs:
+
+```bash
+printf '%s\n' '{"progress":{"done":3,"total":8,"label":"Deploying"}}'
+exit 75
+```
+
+```python
+print(json.dumps({"progress": {"done": 3, "total": 8, "label": "Deploying"}}))
+```
+
+`done` and `total` must be finite JSON numbers, `done >= 0` and `total > 0`; fractional counts are
+allowed. `done` is capped at `total`. `label`, if present, must be a string and is cut to 80 UTF-16
+code units. Invalid progress is ignored without failing the check. The latest valid value wins within
+an attempt; missing or invalid values do not clear it. A retry or loop starts a fresh attempt.
+Progress is saved in the run state, survives a daemon restart and stays visible in the graph and step
+sheet after completion (not automatically changed to 100%). Active scripts also show a thin bar and
+`done/total · label` in the overview; parallel scripts get separate bars. Progress is sampled when each
+check exits, not streamed from a long-running process. Existing reports, plain text, output tails and
+exit-code handling are unchanged. Keep the final report within the existing 4000-character stdout tail.
+
 A script step that only waits for other PRs or runs can say so: `script: { run: wait_deps.sh, poll: 1m, wait: { kind: dependency } }`.
 While it exits 75 ("not yet") the step and its run show as waiting (teal, with the blockers named: sidebar and panel), not running: it
 counts as not running for the step limit and is never reported slow. The script names the blockers on each check, as the last stdout
 lines: `blocked_on: pr:67`, `blocked_on: run:run_6b4d20`; a listed run that ends triggers a check at once.
+When reporting progress too, print its JSON report after the blocker lines.
 
 **Where a script runs.** Script steps, a stage's admit script and their polls run **on the daemon**, even in a sandbox
 (kubernetes-sandbox) workspace: only agents and terminals run in the pod. `script: { run: x.sh, where: workspace }` (and
@@ -474,7 +501,7 @@ next to Project Playbooks Manager) opens a form to start any valid playbook of a
 request), a playbook dropdown, then that playbook's inputs. **Start**, at the bottom, creates the workspace and the run;
 a failure shows in the form, a success as a toast ("Started <playbook> in <workspace>"); the screen stays where it was, the new run appears in the list, and the new workspace is not opened. The name is a title only (one line, at most 80 characters): the
 branch is still `playbooks/<playbook>-<id>`. The same title is available to agents as `workspaceName` on
-`start_playbook` with `newWorkspace`. A playbook can set the default title itself: `workspace: { title: "Ship {ticket}" }` (in the playbook or `defaults/main.yaml`, the playbook wins), with `{input}` filled from the run's inputs (`{input|pr}` shortens PR URLs to `owner/repo#n`, several joined by `, `), also for fan-out children (their own inputs) and replacements. The title is, in order: the name passed (`workspaceName`, or typed in the form), `workspace.title`, then `<playbook title>: <first input>`. If a placeholder names an input the run does not have, or one that is empty, the template is skipped and the default title is used; the result is cut to one line of 80 characters. `validate_playbooks` rejects a playbook's `workspace.title` that names an input it does not declare (a template in `defaults/main.yaml` is not checked: it falls back at run time). `workspace: { metadata: { "<key>": <value> } }` is handed as `metadata` to the creation of that workspace (new-workspace runs, fan-out children, scheduled starts, a singleton's pipeline workspace), so a plugin that reads it can act on it, e.g. the Execution of the kubernetes-sandbox plugin (`"kubernetes-sandbox.execution": { connectionId, profile, privileged }` or `local`); keys are strings, values JSON, static (no `{input}` templates), at most 20 keys and 4 KB, merged over `defaults/main.yaml`'s; the plugin itself sets no workspace metadata, so no key is reserved. See `docs/adrs/2026-12-01-workspace-metadata.md`. See `docs/adrs/2026-11-23-workspace-title-template.md`. The project dropdown lists every project of the daemon's registry, with or without a workspace; a project with no workspace has its playbooks read from its root checkout and its run always starts in a new workspace, including for `manager.mode: none` playbooks (which otherwise run in the current workspace); its Priority setting is hidden. See `docs/adrs/2026-12-02-run-playbook-without-workspace.md`. The button is shown when a project has a startable playbook (disabled while the
+`start_playbook` with `newWorkspace`. A playbook can set the default title itself: `workspace: { title: "Ship {ticket}" }` (in the playbook or `defaults/main.yaml`, the playbook wins), with `{input}` filled from the run's inputs (`{input|pr}` shortens PR URLs to `owner/repo#n`, several joined by `, `), also for fan-out children (their own inputs) and replacements. The title is, in order: the name passed (`workspaceName`, or typed in the form), `workspace.title`, then the playbook title followed by a headline if available. The headline uses `request`, then `ticket`, then the first remaining input in declaration order. It skips blanks, booleans and the strings `true` and `false` regardless of case. If a placeholder names an input the run does not have, or one that is empty, the template is skipped and the default title is used; the result is cut to one line of 80 characters. `validate_playbooks` rejects a playbook's `workspace.title` that names an input it does not declare (a template in `defaults/main.yaml` is not checked: it falls back at run time). `workspace: { metadata: { "<key>": <value> } }` is handed as `metadata` to the creation of that workspace (new-workspace runs, fan-out children, scheduled starts, a singleton's pipeline workspace), so a plugin that reads it can act on it, e.g. the Execution of the kubernetes-sandbox plugin (`"kubernetes-sandbox.execution": { connectionId, profile, privileged }` or `local`); keys are strings, values JSON, static (no `{input}` templates), at most 20 keys and 4 KB, merged over `defaults/main.yaml`'s; the plugin itself sets no workspace metadata, so no key is reserved. See `docs/adrs/2026-12-01-workspace-metadata.md`. See `docs/adrs/2026-11-23-workspace-title-template.md`. The project dropdown lists every project of the daemon's registry, with or without a workspace; a project with no workspace has its playbooks read from its root checkout and its run always starts in a new workspace, including for `manager.mode: none` playbooks (which otherwise run in the current workspace); its Priority setting is hidden. See `docs/adrs/2026-12-02-run-playbook-without-workspace.md`. The button is shown when a project has a startable playbook (disabled while the
 lists load). The per-workspace Playbooks tab has no such button: its cards offer "Start in a new workspace", which
 has the same workspace name field.
 
@@ -499,8 +526,8 @@ npm version patch --no-git-tag-version   # or minor / major
 ```
 
 When a new version reaches `main`, the Release workflow tags it `vX.Y.Z` and creates a GitHub
-release. To update the official listing on paseo.sh/plugins, run the `update-official-plugin`
-skill (`.agents/skills/update-official-plugin/`): it opens a submission on `getpaseo/plugins`
+release. To update the official listing on paseo.sh/plugins, run the `update-paseo-plugin-store`
+skill in the monorepo root. It opens a submission on `getpaseo/plugins`
 with that tag.
 
 ## Known limits

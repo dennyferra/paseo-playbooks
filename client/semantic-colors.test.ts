@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { SEMANTIC_DARK, SEMANTIC_LIGHT, semanticColor, semanticOn, type SemanticTone } from "./semantic-colors";
 import { runStatusColor, runStatusTone, nodeColor, type Theme } from "./theme";
 
-const TONES: SemanticTone[] = ["running", "waiting", "done", "failed", "paused"];
+const TONES: SemanticTone[] = ["running", "waiting", "done", "failed", "paused", "canceled"];
 
 function theme(surface1: string, accent: string): Theme {
   return {
@@ -71,11 +71,11 @@ describe("semantic colours", () => {
     }
   });
 
-  it("maps the states to the same tones as before", () => {
+  it("maps run statuses to their semantic tones", () => {
     expect(runStatusTone("running")).toBe("running");
     expect(runStatusTone("completed")).toBe("done");
     expect(runStatusTone("failed")).toBe("failed");
-    expect(runStatusTone("canceled")).toBe("failed");
+    expect(runStatusTone("canceled")).toBe("canceled");
     expect(runStatusTone("waiting_gate")).toBe("waiting");
     expect(runStatusTone("boarding")).toBe("waiting");
     const t = theme("#18181b", "#fff");

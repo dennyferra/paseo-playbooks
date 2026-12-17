@@ -47,12 +47,13 @@ describe("run tabs", () => {
 
 describe("run dots", () => {
   it("groups runs by status, most urgent first, and pulses only groups still moving", () => {
-    const runs = [run("a", "completed"), run("b", "completed"), run("c", "running", 1, { pausedAt: "x" }), run("d", "waiting_gate"), run("e", "canceled")];
+    const runs = [run("a", "completed"), run("b", "completed"), run("c", "running", 1, { pausedAt: "x" }), run("d", "waiting_gate"), run("e", "canceled"), run("f", "failed")];
     const groups = dotGroups(runs, ["b"]);
     expect(groups.map((g) => [g.tone, g.runs.map((r) => r.id), g.pulsing])).toEqual([
       ["waiting", ["d"], true],
       ["paused", ["c"], false],
-      ["failed", ["e"], false],
+      ["failed", ["f"], false],
+      ["canceled", ["e"], false],
       ["done", ["a"], false],
       ["seen", ["b"], false],
     ]);

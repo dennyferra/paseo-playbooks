@@ -1,4 +1,6 @@
 import { constants } from "node:fs";
+import { StartAfterSchema } from "../shared/start-conditions";
+import { startConditionRefs } from "./start-checks";
 import { access, mapLimit, prefetch, readdir, readFile, stat, withReadScope } from "./fsio";
 import { displayCached, displayKey } from "./display-cache";
 import path from "node:path";
@@ -27,7 +29,7 @@ import type {
   VarValue,
   When,
 } from "../shared/types";
-import { AgentSettingsSchema, type AgentTarget, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_MANAGER_COMPACT, DEFAULT_MANAGER_MODE, DEFAULT_MANAGER_NUDGE, DEFAULT_PERMISSION_POLICY, DEFAULT_WARDEN, WARDEN_ACTIONS, type WardenConfig, type WardenPrConfig, type ManagerNudge, ManagerCompactSchema, ManagerModeSchema, type ManagerMode, type Isolation, type WakeOn, ScriptWhereSchema, type ScriptWhere, VarTypeSchema, VarValueSchema } from "../shared/types";
+import { AgentSettingsSchema, ProviderFallbackSchema, StepRouteSchema, type AgentTarget, type ProviderFallback, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_MANAGER_COMPACT, DEFAULT_MANAGER_MODE, DEFAULT_MANAGER_NUDGE, DEFAULT_PERMISSION_POLICY, DEFAULT_WARDEN, WARDEN_ACTIONS, type WardenConfig, type WardenPrConfig, type ManagerNudge, ManagerCompactSchema, ManagerModeSchema, type ManagerMode, type Isolation, type WakeOn, ScriptWhereSchema, type ScriptWhere, VarTypeSchema, VarValueSchema } from "../shared/types";
 import { BusError, checkTypes, FilterValueSchema } from "./bus";
 import { JOB_TYPES } from "./job-events";
 import { OVERSIGHT_TYPES } from "./oversight-events";
@@ -179,6 +181,11 @@ const RawRoleStepSchema = z
     agent: RawAgentSchema.optional(),
     /** Agent steps: a step input holding a `provider/model` to run the attempt on (empty = the resolved agent). */
     model_from: z.string().min(1).optional(),
+    route: StepRouteSchema.optional(),
+    reentry: z.object({
+      /** Reuse this step's previous idle agent on subsequent attempts. Defaults to true. */
+      reuse_agent: z.boolean(),
+    }).strict().optional(),
     pacing: RawPacingSchema.optional(),
     /** How the step's reported outcome is applied. */
     completion: z
@@ -385,6 +392,7 @@ type MovedField = keyof typeof MOVED_FIELDS;
 const STEP_DESCRIPTION_MAX = 2000;
 
 const RawStepSchema = z.object({
+    skills: z.never({ error: "skills belongs in defaults/main.yaml or role.yaml" }).optional(),
     id: z.string(),
     /** Full name (details panel, graph); on a playbook step, the block's frame. Default: the id, capitalised. */
     title: z.string().min(1).optional(),
@@ -395,6 +403,9 @@ const RawStepSchema = z.object({
     needs: z.array(z.string()).default([]),
     role: kindBlock(RawRoleStepSchema).optional(),
     pacing: z.unknown().refine((value) => value === undefined, "step pacing belongs under role.pacing").optional(),
+    route: z.unknown().refine((value) => value === undefined, "step route belongs under role.route").optional(),
+    reentry: z.unknown().refine((value) => value === undefined, "agent re-entry belongs under role.reentry").optional(),
+    reuse_agent: z.unknown().refine((value) => value === undefined, "reuse_agent belongs under role.reentry").optional(),
     gate: kindBlock(RawGateStepSchema).optional(),
     playbook: kindBlock(RawPlaybookStepSchema).optional(),
     script: kindBlock(RawScriptStepSchema).optional(),
@@ -490,8 +501,12 @@ const RawWorkspaceSchema = z
     /** Archive the run's own Paseo workspace (with its agents) when the run is archived, if nothing is lost. Default true. */
     archive_with_run: z.boolean().optional(),
     /** Archive the workspace of a run that completed or was canceled this long after it ended (a duration such as 6h), or `never`. Default 6h. */
-    /** Title of the workspace a run creates for itself: text with `{input}` placeholders filled from the run's inputs, e.g. `Ship {ticket}`. Without it: `<playbook title>: <first input>`. */
+    /** Title of the workspace a run creates for itself: text with `{input}` placeholders filled from the run's inputs, e.g. `Ship {ticket}`. The default uses the playbook title and a headline from the inputs. */
     title: z.string().min(1).optional(),
+    /** Origin branch used to create an ordinary run workspace. */
+    base: z.string().refine((value) => value.startsWith("origin/") && branchNameProblem(value.slice("origin/".length)) === null, {
+      message: "workspace.base must be an origin branch such as origin/main",
+    }).optional(),
     /** Metadata passed to the workspace creation (`metadata` of `workspaces.create`), for plugins that read it, e.g. `kubernetes-sandbox.execution`. String keys, JSON values, static (no templates). At most 20 keys and 4 KB of JSON. */
     metadata: z
       .record(z.string().min(1), z.json())
@@ -560,9 +575,9 @@ type RawIsolation = z.infer<typeof RawIsolationSchema>;
 
 /** `manager.mode` / `manager.lifecycle`: the value, or the message that refuses it. */
 function parseManagerMode(value: string): string {
-  if (value === "always_on" || value === "none") return value;
+  if (value === "caller" || value === "dedicated" || value === "always_on" || value === "none") return value;
   if (value === "on_demand") return "`on_demand` is not supported yet (planned; use `always_on` or `none`)";
-  return `"${value}" is not a manager mode: use \`always_on\` (default) or \`none\``;
+  return `"${value}" is not a manager mode: use \`caller\` (default), \`dedicated\`, \`always_on\` or \`none\``;
 }
 
 /** A playbook's isolation over the defaults': the playbook's own fields win, field by field. */
@@ -900,6 +915,7 @@ const RawGroupSchema = z
   .strict();
 
 const RawPlaybookSchema = z.object({
+    skills: z.never({ error: "skills belongs in defaults/main.yaml or role.yaml" }).optional(),
     title: z.string().optional(),
     description: z.string().optional(),
     /** Left out of the panel's list: for playbooks only meant as sub-playbooks or after-tasks. */
@@ -914,11 +930,13 @@ const RawPlaybookSchema = z.object({
         compact: ManagerCompactSchema.optional(),
         /** The watchdog for a reported step the manager has not acted on. */
         nudge: RawManagerNudgeSchema.optional(),
-        /** `always_on` (default): a Playbook Manager agent drives the run. `none`: no manager, the plugin drives it. */
+        /** `caller` (default) or `dedicated`: a Playbook Manager agent drives the run. `none`: no manager, the plugin drives it. */
         mode: z.string().optional(),
       })
       .strict()
       .optional(),
+    /** Conditions applied before provisioning a standalone launch workspace. */
+    start: z.object({ after: StartAfterSchema }).strict().optional(),
     workspace: RawWorkspaceSchema.optional(),
     auto_archive: RawAutoArchiveSchema.optional(),
     isolation: RawIsolationSchema.optional(),
@@ -967,13 +985,24 @@ const RawPlaybookSchema = z.object({
     after: z.array(RawAfterSchema).optional(),
   });
 
+const RawSkillsSchema = z.object({
+  /** Inherit ambient provider skills. False restricts the role to listed names. */
+  inherit: z.boolean().optional(),
+  /** Additional skill names usable by this role. */
+  allow: z.array(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$/)).optional(),
+}).strict();
+
 const RawRoleSchema = z.object({
+    /** Role-specific skill policy. */
+    skills: RawSkillsSchema.optional(),
     title: z.string().optional(),
     readonly: z.boolean().default(false),
     agent: RawAgentSchema.optional(),
   });
 
 const RawDefaultsSchema = z.object({
+    /** Default skill policy for step and gate roles. */
+    skills: RawSkillsSchema.optional(),
     /** Named agent settings roles, steps and playbooks reference with `agent: { tier: <name> }`. */
     tiers: z.record(z.string(), RawTierSchema).optional(),
     agent: RawAgentSchema.optional(),
@@ -993,7 +1022,7 @@ const RawDefaultsSchema = z.object({
         /** With `on_exhausted: wait`: the longest a step waits (`12h`) before it fails to the manager. Default: no limit. */
         max_wait: z.string().optional(),
         /** `provider/model` targets every step agent of these playbooks falls back to, in order, after its own chain (`[codex/gpt-5.5, claude/claude-opus-5-5]`). Default none. */
-        fallback: z.array(z.string()).optional(),
+        fallback: z.array(ProviderFallbackSchema).optional(),
         /** Skip a target whose provider's reported usage is full, before starting on it. */
         usage: z
           .object({
@@ -1147,7 +1176,7 @@ interface RoleLoad {
   errors: string[];
 }
 
-async function loadRole(root: string, relDir: string, id: string, tiers: Tiers): Promise<RoleLoad> {
+async function loadRole(root: string, relDir: string, id: string, tiers: Tiers, policy?: RawDefaults["skills"]): Promise<RoleLoad> {
   const rel = `${relDir}/roles/${id}`;
   if (!ID.test(id)) return { role: null, errors: [`role "${id}": invalid name (lowercase letters, digits, - and _)`] };
   const raw = await readYaml(path.join(root, "roles", id, "role.yaml"), `${rel}/role.yaml`);
@@ -1165,6 +1194,9 @@ async function loadRole(root: string, relDir: string, id: string, tiers: Tiers):
     role: {
       id,
       title: parsed.data.title ?? id,
+      ...((parsed.data.skills?.inherit ?? policy?.inherit ?? true) ? {} : {
+        allowedSkills: [...new Set([...(policy?.allow ?? []), ...(parsed.data.skills?.allow ?? [])])],
+      }),
       readonly: parsed.data.readonly,
       instructions: instructions.trim(),
       agent: agent ?? {},
@@ -1236,7 +1268,7 @@ async function loadDefaults(root: string, relDir: string): Promise<{ defaults: R
     errors.push(`${rel}: providers.exhausted_for: expected a duration such as 30m or 2h`);
   }
   for (const entry of parsed.data.providers?.fallback ?? []) {
-    if (!/^[^/\s]+\/\S+$/.test(entry)) errors.push(`${rel}: providers.fallback: "${entry}" is not a provider/model such as claude/claude-opus-5-5`);
+    if (typeof entry === "string" && !/^[^/\s]+\/\S+$/.test(entry)) errors.push(`${rel}: providers.fallback: "${entry}" is not a provider/model such as claude/claude-opus-5-5`);
   }
   const threshold = parsed.data.providers?.usage?.threshold;
   if (threshold !== undefined && !(threshold > 0 && threshold <= 100)) errors.push(`${rel}: providers.usage.threshold: expected a percentage from 1 to 100, got ${threshold}`);
@@ -1351,7 +1383,7 @@ const ProjectManagerBlock = z
     thinking: z.string().optional(),
     /** Event types (or globs such as `gate.*`) it is subscribed to, for this project's runs. */
     watch: z.array(z.string().min(1)).min(1).optional(),
-    /** Provider and model of the subagents the ProjectPlaybooksManager creates (default: claude / claude-sonnet-5-5). */
+    /** Provider and model of the subagents the ProjectPlaybooksManager creates (default: claude / claude-sonnet-5-5 on Claude, otherwise the manager's target). */
     subagents: z
       .object({
         /** A tier of the profile's `defaults/main.yaml`; the subagents start on its first available target and move down its chain. */
@@ -1396,7 +1428,7 @@ export const DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH = ["gate.escalated", "gate.
 /** What the ProjectPlaybooksManager's start needs from the defaults of the repository that holds it: the failover settings of `providers`. */
 export interface ProjectPlaybooksManagerProviders {
   /** `providers.fallback`: `provider/model` targets after the tier's own chain. */
-  fallback: string[];
+  fallback: ProviderFallback[];
   exhaustedForMs: number;
   usageCheck: boolean;
   usageThreshold: number;
@@ -1714,7 +1746,7 @@ async function loadRepo(repo: string, root: string, relDir: string, names: strin
   const defaultsErrors = [...mainErrors, ...managerErrors];
   const roleCache = new Map<string, Promise<RoleLoad>>();
   const role = (id: string) => {
-    if (!roleCache.has(id)) roleCache.set(id, loadRole(root, relDir, id, defaults.tiers ?? {}));
+    if (!roleCache.has(id)) roleCache.set(id, loadRole(root, relDir, id, defaults.tiers ?? {}, defaults.skills));
     return roleCache.get(id)!;
   };
   const loads = new Map<string, Promise<Loaded>>();
@@ -2599,6 +2631,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (rawStep.short_title !== undefined) step.shortTitle = rawStep.short_title;
     if (roleStep) {
       step.role = roleStep.name;
+      if (roleStep.route) step.route = roleStep.route;
       if (roleStep.pacing) step.paceOnHold = roleStep.pacing.on_hold;
       if (roleStep.model_from) step.modelFrom = roleStep.model_from;
     }
@@ -2629,6 +2662,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (autoStartResolved === false) step.autoStart = false;
     const notify = rawStep.manage?.notify ?? defaults.manage?.notify;
     if (notify === true && step.kind !== "gate") step.notify = true;
+    if (step.kind === "agent") step.reuseAgentOnReentry = roleStep?.reentry?.reuse_agent ?? true;
     const archiveAgents = roleStep?.archive_agents ?? defaults.role?.archive_agents;
     if (archiveAgents !== undefined && !isGate && !isScript) step.archiveAgents = archiveAgents;
     steps.push(step);
@@ -2807,7 +2841,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
       for (const step of finalSteps.filter((candidate) => own.has(candidate.id))) {
         for (const [name, wired] of Object.entries(step.inputs)) {
           for (const ref of templateRefs(wired.source)) {
-            const from = /^steps\.([a-z][a-z0-9_.-]*)\.outputs\./.exec(ref)?.[1];
+            const from = stepAttemptRef(ref)?.step ?? /^steps\.([a-z][a-z0-9_.-]*)\.outputs\./.exec(ref)?.[1];
             if (from !== undefined && !own.has(from)) {
               err(`step "${step.id}": inputs.${name}: reads step "${from}" of another stage; a batch only sees its own stage's steps (pass values between stages as job outputs, with settle_job)`);
             }
@@ -2823,6 +2857,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     }
   }
 
+  if (singleton && pb.workspace?.base) err("workspace.base does not apply to a singleton: use singleton.branch");
   let isolation = resolveIsolation(pb.isolation, defaults.isolation);
   if (isolation.mode === "worktree" && singleton) {
     // The repository default never reaches a singleton (its batches share one pipeline workspace); asking for it there is an error.
@@ -2842,6 +2877,14 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
   }
   if (pb.warden?.pr_checks !== undefined) err("`warden.pr_checks` only applies in defaults/main.yaml: it looks at the project's pull requests, not at one run");
   const warden = resolveWarden(pb.warden, defaults.wardenConfig ?? DEFAULT_WARDEN, "warden", err);
+  if (pb.start) {
+    if (pb.singleton) err("start.after applies only to standalone new-workspace launches.");
+    for (const ref of startConditionRefs(pb.start.after)) {
+      if (!ref.startsWith("inputs.") || !Object.hasOwn(pb.inputs ?? {}, ref.slice("inputs.".length))) {
+        err(`start.after references an unknown launch input: ${ref}`);
+      }
+    }
+  }
   let managerMode: ManagerMode = defaults.managerMode ?? DEFAULT_MANAGER_MODE;
   if (pb.manager?.mode !== undefined) {
     const parsedMode = parseManagerMode(pb.manager.mode);
@@ -2873,6 +2916,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     quotaLimits: defaults.quotaLimits ?? {},
     ...(pb.pacing ? { paceOnHold: pb.pacing.on_hold } : {}),
     managerMode,
+    ...(pb.start ? { startAfter: pb.start.after } : {}),
     exhaustedForMs: (defaults.providers?.exhausted_for ? parseDuration(defaults.providers.exhausted_for) : null) ?? DEFAULT_EXHAUSTED_FOR_MS,
     onExhausted: defaults.providers?.on_exhausted ?? "fail",
     maxWaitMs: (defaults.providers?.max_wait ? parseDuration(defaults.providers.max_wait) : null) ?? null,
@@ -2894,6 +2938,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
       archiveWithRun: pb.workspace?.archive_with_run ?? defaults.workspace?.archive_with_run ?? true,
       archiveAfterMs: archiveAfterMs(pb.workspace?.archive_after ?? defaults.workspace?.archive_after),
       title: pb.workspace?.title ?? defaults.workspace?.title ?? null,
+      ...(singleton ? {} : { base: pb.workspace?.base ?? defaults.workspace?.base }),
       metadata: { ...(defaults.workspace?.metadata ?? {}), ...(pb.workspace?.metadata ?? {}) },
     },
     isolation,
@@ -3071,6 +3116,11 @@ function parseSourceRef(ref: string): SourceRef | null {
   return null;
 }
 
+function stepAttemptRef(ref: string) {
+  const match = /^steps\.([a-z][a-z0-9_.-]*)\.attempt\.(number|outcome)$/.exec(ref);
+  return match && { step: match[1]!, field: match[2] as "number" | "outcome" };
+}
+
 function wireStep(
   step: Step,
   raw: z.infer<typeof RawStepSchema>,
@@ -3095,6 +3145,21 @@ function wireStep(
     }
     if (explicit !== null) {
       const refs = templateRefs(explicit);
+      const attemptRef = refs.find((ref) => stepAttemptRef(ref));
+      if (attemptRef !== undefined) {
+        const attempt = stepAttemptRef(attemptRef)!;
+        const producer = byId.get(attempt.step);
+        if (singleRef(explicit) !== attemptRef) {
+          err(`${where}: inputs.${name}: an attempt source must be the whole input value`);
+        } else if (!ancestors.has(attempt.step) && !after?.mainIds.has(attempt.step)) {
+          err(`${where}: inputs.${name}: step "${attempt.step}" is not one this step needs (directly or not)`);
+        } else if (producer?.kind !== "script" && !(producer?.kind === "agent" && producer.role)) {
+          err(`${where}: inputs.${name}: step "${attempt.step}" must be a role or script step to read its attempt`);
+        } else {
+          step.inputs[name] = wiring(explicit, false, attemptRef, attempt.field === "number" ? "number" : "string");
+        }
+        continue;
+      }
       let type: VarType | undefined = "string";
       let ok = true;
       for (const ref of refs) {
@@ -3170,6 +3235,13 @@ function wireStep(
     }
     else if (ref.startsWith("inputs.") && !(ref.slice("inputs.".length) in declared)) {
       err(`${where}: prompt uses "{{ ${ref} }}" but the step declares no such input`);
+    }
+  }
+  for (const [field, template] of Object.entries(step.route ?? {})) {
+    if (typeof template !== "string") continue;
+    for (const ref of templateRefs(template)) {
+      const match = /^inputs\.([A-Za-z_][\w-]*)$/.exec(ref);
+      if (!match || !(match[1]! in declared)) err(`${where}: role.route.${field} uses "{{ ${ref} }}"; routes may only use declared step inputs`);
     }
   }
   for (const ref of templateRefs(step.timeout ?? "")) {
@@ -3312,6 +3384,8 @@ function expandBlocks(
       }
       const step = /^steps\.([a-z][a-z0-9_.-]*)\.outputs\.([A-Za-z_][\w-]*)$/.exec(ref);
       if (step) return `{{ steps.${blockId}.${step[1]}.outputs.${step[2]} }}`;
+      const attempt = stepAttemptRef(ref);
+      if (attempt) return `{{ steps.${blockId}.${attempt.step}.attempt.${attempt.field} }}`;
       const outcome = /^steps\.([a-z][a-z0-9_.-]*)\.outcome$/.exec(ref);
       return outcome ? `{{ steps.${blockId}.${outcome[1]}.outcome }}` : null;
     });

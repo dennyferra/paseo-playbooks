@@ -7,6 +7,7 @@ export interface ProjectCounts {
   waiting: number;
   running: number;
   failed: number;
+  canceled: number;
 }
 
 export interface ProjectSection {
@@ -18,10 +19,11 @@ export interface ProjectSection {
 
 /** Each run counts once, in the first state that fits: failed, needs a human, waiting on dependencies, running. Paused and done runs count nowhere. */
 export function projectCounts(runs: RunSummary[]): ProjectCounts {
-  const counts: ProjectCounts = { needsYou: 0, waiting: 0, running: 0, failed: 0 };
+  const counts: ProjectCounts = { needsYou: 0, waiting: 0, running: 0, failed: 0, canceled: 0 };
   for (const run of runs) {
     if (isPipeline(run)) continue;
-    if (run.status === "failed" || run.status === "canceled") counts.failed += 1;
+    if (run.status === "failed") counts.failed += 1;
+    else if (run.status === "canceled") counts.canceled += 1;
     else if (!isActive(run) || isPaused(run)) continue;
     else if (run.gates.some(waitsForHuman)) counts.needsYou += 1;
     else if (run.dependencyWait) counts.waiting += 1;
@@ -39,7 +41,7 @@ export function groupByProject(runs: RunSummary[], projectOf: (run: RunSummary) 
   const sections = new Map<string, ProjectSection>();
   for (const run of runs) {
     const id = projectOf(run);
-    const section = sections.get(id) ?? { id, label: labelOf(run), runs: [], counts: { needsYou: 0, waiting: 0, running: 0, failed: 0 } };
+    const section = sections.get(id) ?? { id, label: labelOf(run), runs: [], counts: { needsYou: 0, waiting: 0, running: 0, failed: 0, canceled: 0 } };
     section.runs.push(run);
     sections.set(id, section);
   }

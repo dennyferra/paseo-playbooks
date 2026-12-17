@@ -1,0 +1,10 @@
+title: Route a role to a chosen model
+hidden: true
+steps:
+  - id: select
+    role: { name: implementer, prompt: "Select a provider, model, thinking option and mode available on this daemon and report their IDs." }
+    outputs: { provider: {}, model: {}, thinking: {}, mode: {} }
+  - id: work
+    needs: [select]
+    inputs: [provider, model, thinking, mode]
+    role: { name: implementer, route: { provider: "{{ inputs.provider }}", model: "{{ inputs.model }}", thinking: "{{ inputs.thinking }}", mode: "{{ inputs.mode }}", require_mode: true } }

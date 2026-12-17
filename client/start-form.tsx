@@ -100,11 +100,12 @@ export function StartForm(props: {
   const defaultPriority = playbookPriority(playbook);
   const [priority, setPriority] = useState(() => draftOf(defaultPriority));
   const [priorityHint, setPriorityHint] = useState(false);
-  const current = props.target === "current";
+  const deferred = Boolean(playbook.startAfter?.length);
+  const current = props.target === "current" && !deferred;
   /** A manager.mode: none playbook has no agent to choose: the plugin drives it, in this workspace for the "current" target. */
   const managerless = playbook.managerMode === "none";
-  /** The current agent: the most recent agent of the workspace that manages no active run. */
-  const manager = current && !managerless ? agents.data?.agents.find((agent) => !agent.managing) ?? null : null;
+  /** The current agent: the most recent eligible conversation can manage multiple runs. */
+  const manager = current && !managerless ? agents.data?.agents[0] ?? null : null;
   const blocked = current && !managerless && (agents.isLoading || manager === null);
   /** Descriptions the user opened with the (i) icon: shown inline under the row, until toggled again. */
   const [info, setInfo] = useState<Set<string>>(() => new Set());
@@ -141,7 +142,7 @@ export function StartForm(props: {
         playbook: playbook.id,
         inputs,
         force,
-        sameWorkspace: props.target === "agent" || (current && managerless),
+        sameWorkspace: !deferred && (props.target === "agent" || (current && managerless)),
         ...(props.target === "workspace" && sanitizeWorkspaceName(workspaceName) ? { workspaceName: sanitizeWorkspaceName(workspaceName)! } : {}),
         ...(canOverrideExecution && execution ? { executionId: execution.id } : {}),
         ...(agentId ? { agentId } : {}),
@@ -149,6 +150,11 @@ export function StartForm(props: {
       });
       if (result.status === "duplicate") {
         setDuplicate(result.message);
+        return;
+      }
+      if (result.status === "deferred") {
+        toast.show(t("form.waitingForPrerequisites"));
+        props.onClose();
         return;
       }
       if (result.status === "preparing") {
@@ -207,6 +213,9 @@ export function StartForm(props: {
                 ? t(manager.status === "running" ? "form.currentAgentBusyNote" : "form.currentAgentNote", { agent: manager.title ?? manager.id.slice(0, 8) })
                 : t("form.noAgent")}
         </Text>
+        {!current && !managerless && (!playbook.manager.mode || ["default", "acceptEdits", "plan"].includes(playbook.manager.mode)) ? (
+          <Text style={{ color: semanticColor(theme, "waiting"), fontSize: 12 }}>{t("cards.launch.modeWarning")}</Text>
+        ) : null}
         {canOverrideExecution && (executionChoices.length > 0 || execution) ? (
           <View style={{ gap: 4 }}>
             <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>{t("form.executionIsolation")}</Text>

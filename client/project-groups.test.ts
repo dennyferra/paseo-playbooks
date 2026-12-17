@@ -18,9 +18,9 @@ function run(id: string, project: string, extra: Partial<{ status: string; gate:
 }
 
 describe("projectCounts", () => {
-  it("counts each run once: failed, needs you, waiting, running", () => {
-    const counts = projectCounts([run("a", "p"), run("b", "p", { gate: true }), run("c", "p", { wait: true }), run("d", "p", { status: "failed" }), run("e", "p", { paused: true }), run("f", "p", { status: "completed" })]);
-    expect(counts).toEqual({ needsYou: 1, waiting: 1, running: 1, failed: 1 });
+  it("counts each run once: failed, canceled, needs you, waiting, running", () => {
+    const counts = projectCounts([run("a", "p"), run("b", "p", { gate: true }), run("c", "p", { wait: true }), run("d", "p", { status: "failed" }), run("e", "p", { paused: true }), run("f", "p", { status: "completed" }), run("g", "p", { status: "canceled" })]);
+    expect(counts).toEqual({ needsYou: 1, waiting: 1, running: 1, failed: 1, canceled: 1 });
   });
 });
 

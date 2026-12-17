@@ -10,6 +10,7 @@ import { parse as parseYaml, stringify as toYaml } from "yaml";
 import type { DismissedFinding, GateWaitCondition, PoolPass, AfterTask, AskChoice, Attempt, AttemptAgent, FanoutChild, FanoutState, Gate, GateDecider, Job, Playbook, RateHold, Run, RunDefinition, RunStep, RunWorktree, Step, Transition, VarValue, When } from "../shared/types";
 import { isActive, isUnavailableHold, isAgentlessAttempt, isFanoutAttempt, isManagerless, MAX_FANOUT_PAST, MAX_POOL_PASSES, isPaused, isPipeline, isStepDone, isStepLive, isTerminal, restartBlocker, runningAfterTasks } from "../shared/types";
 import { coerceValue, formatValue, type ListItem, lookup, parseDuration, parseList, renderTemplate, replaceRefs, resolveValue, singleRef, templateRefs } from "../shared/vars";
+import { stepPromptBindings, type StepPromptMaterial } from "./step-prompt-delta";
 
 export class EngineError extends Error {}
 
@@ -227,6 +228,7 @@ function createRun(input: NewRunInput, inputs: Record<string, VarValue>, kind: "
     archivedAt: null,
     seenAt: null,
     pausedAt: null,
+    providerSafetyStop: null,
     rateHold: null,
     waitedMs: 0,
     waitingSince: null,
@@ -287,6 +289,7 @@ export function refreshReady(run: Run, now: string, fx?: Effects): { ready: stri
   const ready: string[] = [];
   const queued: string[] = [];
   if (run.status === "boarding" || isPipeline(run)) return { ready, queued };
+  const localFx = fx ?? effects();
   const limited = Object.entries(run.playbook.blocks).filter(([, block]) => block.concurrency !== undefined);
   // A skipped step (its `when` did not match) counts as done, so the steps after it may move too.
   // A branch step that is reached picks its case and completes at once; the steps of the other cases then skip.
@@ -307,6 +310,10 @@ export function refreshReady(run: Run, now: string, fx?: Effects): { ready: stri
     for (const step of run.playbook.steps) {
       const state = run.steps[step.id]!;
       if (state.status !== "pending" || (!step.when && !step.branch) || !isStepLive(run, step.id)) continue;
+      if (state.waitUntil !== null) {
+        if (Date.parse(state.waitUntil) > Date.parse(now)) continue;
+        state.waitUntil = null;
+      }
       if (!step.needs.every((need) => isStepDone(run.steps[need]?.status ?? "pending"))) continue;
       const missed = unmetWhen(run, step);
       if (missed !== null) {
@@ -328,9 +335,9 @@ export function refreshReady(run: Run, now: string, fx?: Effects): { ready: stri
     }
   }
   // A case that ends the flow (the run, or its block) does so now: the steps after it never run.
-  if (ending && fx) {
+  if (ending) {
     log(run, now, "branch_end", ending.stepId, ending.outcome ?? "end");
-    endFrom(run, ending.stepId, ending.outcome, now, fx);
+    endFrom(run, ending.stepId, ending.outcome, now, localFx);
     return { ready, queued };
   }
   for (const step of run.playbook.steps) {
@@ -364,13 +371,14 @@ export function delayedSteps(run: Run): Array<{ stepId: string; due: string }> {
   });
 }
 
-/** Makes ready the steps whose delay is over (a no-op for the others). Returns the steps that became ready. */
-export function releaseDelayed(run: Run, now: string): string[] {
+/** Makes ready the steps whose delay is over (a no-op for the others). Returns the steps that became ready and the effects to apply. */
+export function releaseDelayed(run: Run, now: string): { ready: string[]; effects: Effects } {
   const due = delayedSteps(run).filter((entry) => Date.parse(entry.due) <= Date.parse(now)).map((entry) => entry.stepId);
-  if (due.length === 0) return [];
-  const { ready } = refreshReady(run, now);
+  const fx = effects();
+  if (due.length === 0) return { ready: [], effects: fx };
+  const { ready } = refreshReady(run, now, fx);
   for (const stepId of due) log(run, now, "delay_over", stepId, "the loop-back delay is over");
-  return ready.filter((id) => due.includes(id));
+  return { ready: ready.filter((id) => due.includes(id)), effects: fx };
 }
 
 /** Why a step's `when` does not hold now (e.g. `when env is dev, not prd`), or null when it does. */
@@ -526,10 +534,20 @@ function updateStatus(run: Run): void {
 }
 
 function baseContext(run: Run): Record<string, unknown> & { run: Record<string, unknown> } {
+  const gateStepIds = new Set(run.playbook.steps.filter((step) => step.kind === "gate").map((step) => step.id));
   return {
     playbook: { inputs: run.inputs },
     steps: Object.fromEntries(
-      Object.entries(run.steps).map(([id, state]) => [id, { outputs: state.outputs, summary: state.summary, outcome: state.branch ?? state.attempts.at(-1)?.outcome ?? "" }]),
+      Object.entries(run.steps).map(([id, state]) => {
+        const latest = state.attempts.at(-1);
+        const settled = state.status === "completed" || state.status === "failed";
+        const attempt = settled && latest?.outcome != null && latest.loop === state.loop
+          ? { number: latest.n, outcome: latest.outcome }
+          : undefined;
+        const gate = gateStepIds.has(id) ? run.gates.findLast((candidate) => candidate.stepId === id && candidate.kind === "gate" && candidate.decidedVia !== null) : undefined;
+        const gateOutcome = gate && gate.status !== "pending" ? gate.status : undefined;
+        return [id, { outputs: state.outputs, summary: state.summary, outcome: state.branch ?? gateOutcome ?? latest?.outcome ?? "", attempt }];
+      }),
     ),
     run: { id: run.id, status: run.status, failure: run.failure },
   };
@@ -581,13 +599,14 @@ export interface StartedStep {
   attempt: Attempt;
   /** First prompt for the step agent: rendered step prompt, inputs, feedback and brief. */
   prompt: string;
+  material?: StepPromptMaterial;
 }
 
 /** Records a new attempt for a ready agent step. `guardUnarmed`: the readonly guard's starting snapshot could not be read. */
 export function startAttempt(
   run: Run,
   stepId: string,
-  input: { agentId: string; brief: string; now: string; readonlySnapshot: string | null; guardUnarmed?: boolean },
+  input: { agentId: string; brief: string; now: string; readonlySnapshot: string | null; guardUnarmed?: boolean; reportToken?: string },
 ): StartedStep {
   assertLive(run, stepId);
   const step = stepDef(run, stepId);
@@ -605,12 +624,14 @@ export function startAttempt(
   const n = state.attempts.length + 1;
   const attempt: Attempt = {
     n,
+    loop: state.loop,
     agentId: input.agentId,
     startedAt: input.now,
     endedAt: null,
     brief: input.brief,
     inputs: Object.fromEntries(Object.entries(values).map(([name, entry]) => [name, { value: formatValue(entry.value), source: entry.source }])),
     report: null,
+    ...(input.reportToken ? { reportToken: input.reportToken } : {}),
     lastMessage: null,
     outcome: null,
     turnEnd: null,
@@ -623,6 +644,7 @@ export function startAttempt(
     timeoutMs: timeout.timeoutMs ?? null,
     checks: 0,
     nextCheckAt: null,
+    progress: null,
     dependencyWait: null,
     waitedMs: 0,
     job: null,
@@ -634,7 +656,6 @@ export function startAttempt(
     waiting: null,
     agents: [],
   };
-  state.nextRetry = null;
   const context = {
     inputs: Object.fromEntries(Object.entries(values).map(([name, entry]) => [name, entry.value])),
     run: { id: run.id, status: run.status, failure: run.failure, jobs: jobsText(run) },
@@ -645,18 +666,32 @@ export function startAttempt(
   const sections: string[] = [];
   const rendered = renderTemplate(step.prompt, context).trim();
   if (rendered) sections.push(rendered);
-  if (Object.keys(values).length > 0 && !step.prompt.includes("{{")) {
+  const reentry = step.reuseAgentOnReentry && n > 1;
+  const fullIncludesInputs = reentry || !step.prompt.includes("{{");
+  if (Object.keys(values).length > 0 && fullIncludesInputs) {
     sections.push(["Inputs:", ...Object.entries(values).map(([name, entry]) => `- ${name}: ${formatValue(entry.value)}`)].join("\n"));
   }
-  if (state.feedback) sections.push(`Feedback to address (from the previous round):\n${state.feedback}`);
-  if (input.brief.trim()) sections.push(`Brief from the Playbook Manager:\n${input.brief.trim()}`);
+  const outputs = reentry ? state.attempts.findLast((prior) => prior.savedOutputs && Object.keys(prior.savedOutputs).length > 0)?.savedOutputs : undefined;
+  if (outputs) sections.push(["Latest saved outputs for this step:", ...Object.entries(outputs).map(([name, value]) => `- ${name}: ${formatValue(value)}`)].join("\n"));
+  const attemptNotice = input.reportToken ? `This is attempt ${n}. Include attemptToken="${input.reportToken}" when you call report_step_result for this attempt.` : `This is attempt ${n}.`;
+  if (input.reportToken) sections.push(attemptNotice);
+  const { feedback } = state;
+  const brief = input.brief.trim();
+  const material = step.reuseAgentOnReentry ? {
+    template: step.prompt, rendered, bindings: stepPromptBindings(step.prompt, context),
+    inputs: values, outputs: outputs ?? {}, fullIncludesInputs: Boolean(fullIncludesInputs),
+    feedback, brief, attempt: attemptNotice,
+  } : undefined;
+  state.nextRetry = null;
+  if (feedback) sections.push(`Feedback to address (from the previous round):\n${feedback}`);
+  if (brief) sections.push(`Brief from the Playbook Manager:\n${brief}`);
   state.attempts.push(attempt);
   state.status = "running";
   state.feedback = null;
   log(run, input.now, "step_started", stepId, `attempt ${n}, agent ${input.agentId}`);
   if (input.guardUnarmed) log(run, input.now, "guard_not_armed", stepId, `attempt ${n}: the readonly guard is not armed: the checkout could not be read at the start of the step (even after retries), so its changes are not checked at the end`);
   attempt.prompt = sections.join("\n\n");
-  return { attempt, prompt: attempt.prompt };
+  return { attempt, prompt: attempt.prompt, ...(material ? { material } : {}) };
 }
 
 /**
@@ -681,6 +716,7 @@ export function failOverAttempt(run: Run, stepId: string, input: { target: strin
 
 /** Records the agent an attempt now runs on (its first one, or one replacing the previous agent). */
 export function setAttemptAgent(attempt: Attempt, agent: AttemptAgent): void {
+  if (attempt.agentId !== agent.agentId) delete attempt.reentryContext;
   attempt.agentId = agent.agentId;
   attempt.target = agent.target;
   attempt.agents.push(agent);
@@ -814,10 +850,18 @@ export function recordReport(
   agentId: string,
   report: { outcome: string; summary: string; outputs: Record<string, unknown> },
   now: string,
+  attemptToken?: string,
 ): { stepId: string } {
   const found = findAttemptByAgent(run, agentId);
   if (!found) throw new EngineError("this agent is not the current attempt of any step");
   const { stepId, attempt } = found;
+  if (attempt.reportToken) {
+    if (attempt.reportToken !== attemptToken) {
+      throw new EngineError("report refused: use the attemptToken from your current attempt's instructions");
+    }
+    const status = runStep(run, stepId).status;
+    if (status !== "running" && status !== "reported") throw new EngineError("this attempt is no longer accepting reports");
+  }
   assertLive(run, stepId);
   const step = stepDef(run, stepId);
   if (attempt.endedAt !== null && attempt.report !== null) throw new EngineError("this attempt already reported");
@@ -977,7 +1021,7 @@ function endFlow(run: Run, step: Step, status: "completed" | "failed", detail: s
 
 // ---------------------------------------------------------------- after-tasks
 
-function launchTask(run: Run, taskId: string, now: string): string[] {
+function launchTask(run: Run, taskId: string, now: string, fx: Effects): string[] {
   const task = afterTaskDef(run, taskId);
   run.after[taskId] = { status: "running", startedAt: now, endedAt: null, detail: null };
   log(run, now, "after_started", null, taskId);
@@ -988,7 +1032,7 @@ function launchTask(run: Run, taskId: string, now: string): string[] {
     state.branch = null;
     state.completedSeq = null;
   }
-  const { ready } = refreshReady(run, now);
+  const { ready } = refreshReady(run, now, fx);
   return ready.filter((id) => task.steps.includes(id));
 }
 
@@ -1000,7 +1044,7 @@ function afterNote(run: Run, started: string[], ready: string[]): string {
 function startAutoTasks(run: Run, now: string, fx: Effects): void {
   const auto = run.playbook.after.filter((task) => task.trigger === "auto" && run.after[task.id]?.status === "pending");
   if (auto.length === 0) return;
-  const ready = auto.flatMap((task) => launchTask(run, task.id, now));
+  const ready = auto.flatMap((task) => launchTask(run, task.id, now, fx));
   fx.notes.push(afterNote(run, auto.map((task) => task.id), ready));
 }
 
@@ -1055,8 +1099,9 @@ export function startAfterTask(run: Run, taskId: string, now: string): Effects {
   if (status !== "pending") throw new EngineError(`after-task "${taskId}" is ${status}; it runs once`);
   // A pause left on the ended run must not hold the task a human starts now.
   run.pausedAt = null;
+  run.providerSafetyStop = null;
   const fx = effects();
-  const ready = launchTask(run, taskId, now);
+  const ready = launchTask(run, taskId, now, fx);
   fx.notes.push(afterNote(run, [taskId], ready));
   return fx;
 }
@@ -1071,13 +1116,13 @@ function setCompleted(run: Run, stepId: string, now: string, fx: Effects): void 
   state.status = "completed";
   state.completedSeq = run.seq + 1;
   log(run, now, "step_completed", stepId, state.attempts.at(-1)?.outcome ?? "approved");
-  archiveDone(run, stepId, fx);
+  if (!stepDef(run, stepId).reuseAgentOnReentry) archiveDone(run, stepId, fx);
 }
 
 /** A completed step's agents are no longer needed. */
 function archiveDone(run: Run, stepId: string, fx: Effects): void {
   if (stepDef(run, stepId).archiveAgents === false) return;
-  fx.archiveAgents.push(...run.steps[stepId]!.attempts.map((attempt) => attempt.agentId).filter((agentId) => !isAgentlessAttempt(agentId)));
+  fx.archiveAgents.push(...new Set(run.steps[stepId]!.attempts.map((attempt) => attempt.agentId).filter((agentId) => !isAgentlessAttempt(agentId))));
 }
 
 /**
@@ -1087,7 +1132,7 @@ function archiveDone(run: Run, stepId: string, fx: Effects): void {
  */
 function archiveEnded(run: Run, stepIds: readonly string[], fx: Effects): void {
   for (const stepId of stepIds) {
-    if (run.steps[stepId]!.status !== "completed") archiveDone(run, stepId, fx);
+    if (run.steps[stepId]!.status !== "completed" || stepDef(run, stepId).reuseAgentOnReentry) archiveDone(run, stepId, fx);
   }
 }
 
@@ -1101,8 +1146,9 @@ function advance(run: Run, stepId: string, now: string, fx: Effects): void {
     return;
   }
   const { ready, queued } = refreshReady(run, now, fx);
-  if (isTerminal(run.status)) return;
-  // Skipped steps (`when`) may have finished the flow.
+  // A branch can finish the flow inside refreshReady. After-tasks have their own status.
+  if (task ? run.after[task]?.status !== "running" : isTerminal(run.status)) return;
+  // Skipped steps (`when`) may leave the flow with nothing more to run.
   if (flow.every((step) => isStepDone(run.steps[step.id]!.status))) {
     if (task) finishTask(run, task, "completed", "", now, fx);
     else completeRun(run, now, fx);
@@ -1125,7 +1171,7 @@ function endFrom(run: Run, stepId: string, outcome: string | undefined, now: str
   const prefix = scopeOf(run, step, stepId);
   if (prefix === null) {
     run.steps[stepId]!.status = "completed";
-    archiveDone(run, stepId, fx);
+    if (!step.reuseAgentOnReentry) archiveDone(run, stepId, fx);
     if (outcome) log(run, now, "run_outcome", stepId, outcome);
     endFlow(run, step, "completed", "", now, fx);
     return;
@@ -1192,15 +1238,26 @@ function endBlock(run: Run, step: Step, prefix: string, outcome: string | undefi
 }
 
 /**
- * A goto from outside a block into it starts the block afresh: the loop counters (and
- * granted allowances) of the transitions inside it go back to 0, so a `max_loops` inside a
- * block holds per pass, not per run. `loopTotals` keeps the cumulative counts.
+ * A goto that crosses a block boundary starts the entered or exited block afresh: the loop
+ * counters (and granted allowances) of the transitions inside it go back to 0, so a
+ * `max_loops` inside a block holds per pass, not per run. A goto inside the same block never
+ * resets it. `loopTotals` keeps the cumulative counts.
  */
 function resetBlockLoops(run: Run, source: string, target: string): void {
-  const parts = target.split(".");
-  for (let i = 1; i < parts.length; i++) {
-    const prefix = `${parts.slice(0, i).join(".")}.`;
-    if (source.startsWith(prefix)) continue;
+  const prefixes = new Set<string>();
+  // A block whose pass already finished starts afresh the next time the flow reaches it,
+  // even when the goto lands on a step before the block instead of inside it.
+  for (const prefix of Object.keys(run.playbook.blocks)) {
+    if (blockStepIds(run.playbook, prefix).every((id) => isStepDone(run.steps[id]!.status))) prefixes.add(`${prefix}.`);
+  }
+  for (const [path, other] of [[target, source], [source, target]] as const) {
+    const parts = path.split(".");
+    for (let i = 1; i < parts.length; i++) {
+      const prefix = `${parts.slice(0, i).join(".")}.`;
+      if (!other.startsWith(prefix)) prefixes.add(prefix);
+    }
+  }
+  for (const prefix of prefixes) {
     for (const counters of [run.loops, run.loopAllowance]) {
       for (const key of Object.keys(counters)) if (key.startsWith(prefix)) delete counters[key];
     }
@@ -1228,6 +1285,7 @@ function performGoto(run: Run, source: string, target: string, feedback: string,
     state.branch = null;
     state.completedSeq = null;
     state.loop += 1;
+    if (stepDef(run, stepId).reuseAgentOnReentry) state.nextRetry = null;
     state.waitUntil = null;
   }
   // The target is held back until the delay is over (refreshReady); the plugin releases it then.
@@ -1346,6 +1404,9 @@ export function completeStep(
       if (!checked.ok) throw new EngineError(`cannot complete "${stepId}": ${checked.errors.join("; ")}`);
       state.outputs = checked.outputs;
     }
+  }
+  if (step.reuseAgentOnReentry && (transition.kind === "complete" || transition.kind === "end" || transition.kind === "goto")) {
+    attempt.savedOutputs = state.outputs;
   }
   if (state.status === "running") {
     fx.cancelAgents.push(attempt.agentId);
@@ -1659,7 +1720,10 @@ export function decideGate(run: Run, ref: string, decision: GateDecision): { gat
     const state = run.steps[gate.stepId]!;
     if (outputs) state.outputs = outputs;
     const attempt = state.attempts.at(-1);
-    if (attempt) attempt.outcome = picked.outcome;
+    if (attempt) {
+      attempt.outcome = picked.outcome;
+      if (step.reuseAgentOnReentry && outputs) attempt.savedOutputs = outputs;
+    }
     log(run, decision.now, "step_outcome", gate.stepId, `${picked.outcome} (${gate.id}: ${choice.id})`);
     fx.notes.push(`Gate ${gate.id}: the human chose "${choice.id}", so "${gate.stepId}" ends with "${picked.outcome}" without running again.`);
     followOutcome(run, step, picked.outcome, state.summary ?? "", decision.now, fx);
@@ -1719,6 +1783,7 @@ export function decideGate(run: Run, ref: string, decision: GateDecision): { gat
 export function cancelRun(run: Run, reason: string, now: string): Effects {
   const fx = effects();
   run.pausedAt = null;
+  run.providerSafetyStop = null;
   if (!isTerminal(run.status)) {
     finish(run, "canceled", reason, now, fx);
     skipAutoTasks(run, "the run was canceled", now, true);
@@ -1771,6 +1836,7 @@ export function restartRun(run: Run, stepId: string, input: { comment: string | 
   run.failure = null;
   run.outputs = null;
   run.pausedAt = null;
+  run.providerSafetyStop = null;
   run.archivedAt = null;
   run.workspaceArchive = null;
   run.seenAt = null;
@@ -1787,6 +1853,7 @@ export function restartRun(run: Run, stepId: string, input: { comment: string | 
 export function failRun(run: Run, reason: string, now: string): Effects {
   const fx = effects();
   run.pausedAt = null;
+  run.providerSafetyStop = null;
   if (!isTerminal(run.status)) {
     finish(run, "failed", reason, now, fx);
     skipAutoTasks(run, reason, now);
@@ -1812,11 +1879,13 @@ export function failCompletedRun(run: Run, reason: string, now: string): boolean
  * already running finish their turn; their reports wait in the inbox. Returns false if it
  * was already paused.
  */
-export function pauseRun(run: Run, now: string): boolean {
+export function pauseRun(run: Run, now: string, safetyStop: Run["providerSafetyStop"] = null): boolean {
   if (!isActive(run)) throw new EngineError(`run ${run.id} is ${run.status}; only an active run can be paused`);
-  if (isPaused(run)) return false;
-  run.pausedAt = now;
-  log(run, now, "run_paused", null, "paused by a human");
+  if (isPaused(run) && (!safetyStop || run.providerSafetyStop)) return false;
+  run.pausedAt ??= now;
+  run.providerSafetyStop = safetyStop;
+  log(run, now, "run_paused", safetyStop?.stepId ?? null,
+    safetyStop ? `provider safety stop for agent ${safetyStop.agentId}; operator review required` : "paused by a human");
   return true;
 }
 
@@ -1878,9 +1947,11 @@ export function dismissFinding(run: Run, entry: Omit<DismissedFinding, "at">, no
 export function resumeRun(run: Run, now: string): boolean {
   if (!isPaused(run)) {
     run.pausedAt = null;
+    run.providerSafetyStop = null;
     return false;
   }
   run.pausedAt = null;
+  run.providerSafetyStop = null;
   log(run, now, "run_resumed", null, "resumed by a human");
   return true;
 }
@@ -2653,8 +2724,8 @@ export function reopenJob(pipeline: Run, jobId: string, reason: string, now: str
  * A job whose hand-off is pending: detached (nobody was told how it ended), settled with an outcome other than the singleton's
  * first (the normal finish: ejected, no_deploy...) and no follow-up recorded. Only the batch's manager can start what follows.
  */
-export function needsFollowUp(pipeline: Run, job: Job): boolean {
-  return job.detached && job.status === "settled" && job.outcome !== null && job.outcome !== pipeline.playbook.outcomes[0] && job.followUps.length === 0;
+export function needsFollowUp(pipeline: Run, job: Job, hasRun: (id: string) => boolean = () => true): boolean {
+  return job.detached && job.status === "settled" && job.outcome !== null && job.outcome !== pipeline.playbook.outcomes[0] && !job.followUps.some(({ runId }) => runId === null || hasRun(runId));
 }
 
 /**

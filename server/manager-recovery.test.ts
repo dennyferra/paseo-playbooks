@@ -385,3 +385,72 @@ describe("automatic retry of a quota-blocked manager", () => {
   });
 });
 
+
+describe("provider safety stops", () => {
+  const diagnostic = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
+
+  it("pauses on a manager safety stop and holds its pending inbox until operator resume", async () => {
+    const f = await setup();
+    const gate = GateSchema.parse({
+      id: "qa", kind: "gate", stepId: "release", status: "pending",
+      gotoTarget: null, comment: null, decidedBy: null, decidedVia: null, decidedAt: null,
+      message: "Verify QA", requestedAt: new Date().toISOString(), decider: { by: "human" },
+    });
+    await f.store.mutate("run_x", (run) => { run.gates.push(gate); });
+    f.setEntries([]);
+    await f.runtime.onTurnEnded("m", "failed", null, diagnostic);
+    const paused = f.store.get("run_x")!;
+    expect(paused.pausedAt).toEqual(expect.any(String));
+    expect(paused.providerSafetyStop).toEqual({ agentId: "m", stepId: null });
+    expect(paused.steps.release!.status).toBe("running");
+    expect(paused.steps.prior!.status).toBe("completed");
+    expect(paused.inbox).toContain("A pending report notice");
+    expect(paused.gates).toEqual([gate]);
+    const reloaded = new RunStore(path.join(f.dir, "runs"));
+    await reloaded.init();
+    expect(reloaded.get("run_x")!.providerSafetyStop).toEqual(paused.providerSafetyStop);
+    await f.runtime.deliver("run_x");
+    expect(f.sent).toEqual([]);
+    expect(f.created).toEqual([]);
+    await f.retry();
+    expect(f.sent).toEqual([]);
+    expect(f.created).toEqual([]);
+
+    await f.runtime.resumeRun("run_x");
+    expect(f.store.get("run_x")!.providerSafetyStop).toBeNull();
+    expect(f.sent[0]?.text).toContain("The provider interrupted the previous manager turn");
+  });
+
+  it("recognizes the prefixed manager safety notice recorded as assistant text", async () => {
+    const f = await setup();
+    f.setEntries([{ item: { type: "assistant_message", text: `[System Error] ${diagnostic}` } }]);
+    await f.runtime.onTurnEnded("m", "completed");
+    expect(f.store.get("run_x")!.providerSafetyStop).toEqual({ agentId: "m", stepId: null });
+    expect(f.sent).toEqual([]);
+  });
+
+  it("records the interrupted step and suppresses the report reminder", async () => {
+    const f = await setup();
+    f.setEntries([{ item: { type: "error", message: diagnostic } }]);
+    await f.runtime.onTurnEnded("step-1", "completed");
+    const paused = f.store.get("run_x")!;
+    expect(paused.providerSafetyStop).toEqual({ agentId: "step-1", stepId: "release" });
+    expect(paused.steps.release).toMatchObject({
+      status: "reported",
+      attempts: [{ agentId: "step-1", reminded: false, report: null }],
+    });
+    expect(f.sent).toEqual([]);
+    expect(f.created).toEqual([]);
+  });
+
+  it("ignores an earlier turn's safety error and a quoted diagnostic in assistant text", async () => {
+    const f = await setup();
+    f.setEntries([
+      { item: { type: "error", message: diagnostic } },
+      { item: { type: "user_message", text: "Review the run status" } },
+      { item: { type: "assistant_message", text: `The previous turn said: [System Error] ${diagnostic}` } },
+    ]);
+    await f.runtime.onTurnEnded("m", "completed");
+    expect(f.store.get("run_x")!.pausedAt).toBeNull();
+  });
+});

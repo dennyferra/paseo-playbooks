@@ -17,7 +17,7 @@ afterEach(async () => {
 const manager = { id: "m", workspaceId: "ws", cwd: "/" };
 const now = () => new Date().toISOString();
 
-function fakePaseo(dir: string, options: { failCreate?: boolean; handoffRefusals?: number } = {}) {
+function fakePaseo(dir: string, options: { failCreate?: boolean; handoffRefusals?: number; sandbox?: { ready: boolean; opened: number; closed: number } } = {}) {
   let handoffRefusals = options.handoffRefusals ?? 0;
   const created: string[] = [];
   const sent: Array<{ agentId: string; text: string }> = [];
@@ -31,6 +31,19 @@ function fakePaseo(dir: string, options: { failCreate?: boolean; handoffRefusals
     id: "ws",
     projectId: "p",
     workspaceDirectory: dir,
+    ...(options.sandbox && {
+      metadata: { "kubernetes-sandbox.execution": { connectionId: "gateway", profile: "stack" } },
+      terminals: {
+        create: async ({ args }: { args: string[] }) => {
+          const sandbox = options.sandbox!;
+          sandbox.opened++;
+          return {
+            capture: async () => ({ lines: sandbox.ready ? [args.at(-1)!] : [] }),
+            kill: async () => { sandbox.closed++; },
+          };
+        },
+      },
+    }),
     agents: {
       create: async () => {
         if (handoffRefusals > 0) {
@@ -49,7 +62,7 @@ function fakePaseo(dir: string, options: { failCreate?: boolean; handoffRefusals
   return { paseo: { agents: { ref }, workspaces: { ref: () => ({ ...workspace, refresh: async () => workspace }) }, providers }, created, sent };
 }
 
-async function setup(playbook: string, options: { failCreate?: boolean; handoffRefusals?: number } = {}) {
+async function setup(playbook: string, options: { failCreate?: boolean; handoffRefusals?: number; sandbox?: { ready: boolean; opened: number; closed: number } } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "autostart-ready-"));
   temps.push(dir);
   const root = path.join(dir, ".paseo/plugins/playbooks");
@@ -92,6 +105,33 @@ steps:
 `;
 
 describe("ready agent steps start by themselves", () => {
+  it("waits for a sandbox before starting the original step once", async () => {
+    const sandbox = { ready: false, opened: 0, closed: 0 };
+    const { loaded, store, runtime, created } = await setup(AFTER_SCRIPT, { sandbox });
+    const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
+    await until(() => sandbox.opened === 1);
+    expect(store.get(run.id)!.steps.babysit!.attempts).toEqual([]);
+    expect(created).toEqual([]);
+    await until(() => sandbox.closed === 1, 8_000);
+    expect(store.get(run.id)!.steps.babysit!.attempts).toEqual([]);
+    sandbox.ready = true;
+    await until(() => store.get(run.id)!.steps.babysit!.status === "running");
+    expect(created).toHaveLength(1);
+    expect(sandbox.closed).toBe(2);
+  }, 12_000);
+
+  it("closes a waiting sandbox probe on cancellation without creating an agent", async () => {
+    const sandbox = { ready: false, opened: 0, closed: 0 };
+    const { loaded, store, runtime, created } = await setup(AFTER_SCRIPT, { sandbox });
+    const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
+    await until(() => sandbox.opened === 1);
+    await runtime.cancelRun(run.id, "cancel the capacity wait", null);
+    sandbox.ready = true;
+    await until(() => sandbox.closed === 1);
+    expect(store.get(run.id)!.status).toBe("canceled");
+    expect(created).toEqual([]);
+  });
+
   it("after a script step, with an empty brief and no wake-up of the manager", async () => {
     const { loaded, store, runtime, created, sent } = await setup(AFTER_SCRIPT);
     const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });

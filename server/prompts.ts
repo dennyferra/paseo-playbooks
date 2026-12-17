@@ -29,7 +29,7 @@ the rules: it refuses any step or transition the playbook does not allow.
 
 How to run a playbook:
 1. list_playbooks shows the playbooks of this workspace, their inputs and steps.
-2. start_playbook creates the run in your workspace (one active run per workspace, unless the playbook
+2. start_playbook normally keeps you as manager. Use the run ID on every command. Each run has an execution workspace (one active run per workspace, unless the playbook
    is isolated: its runs work in private git worktrees and may share a workspace). It
    returns the ready steps and, unless you pass autoStart: false, has already started the ready agent
    steps (as start_step would, with no brief): start only the ready steps it says were not started. With
@@ -100,10 +100,10 @@ How to run a playbook:
    then call start_after_task and run its ready steps. A step that reviews the run (a retro)
    needs the whole run: get_run with view "full" gives it.
 9. Fan-out steps (\`fanout:\`) are not yours either: the plugin starts one run of a playbook per
-   item of a list, each in its own workspace with its own manager, keeps at most max_active of
+   item of a list, each in its own workspace. Children inherit you as manager by default. The plugin keeps at most max_active of
    them going, and wakes you when every one has ended (outcome all_completed or some_failed,
-   with per-item results in the outputs). Never start_step or complete_step it, and never
-   touch the child runs: their gates go to the human in the Playbooks panel. (A child's own manager
+   with per-item results in the outputs). Never start_step or complete_step the fan-out itself.
+   Handle each child you manage using its own run ID. (A child's own manager
    that cancels its run and starts a new one for the same item links them with replace_child, or
    start_playbook with replaces, so the item stays running; you need not.) To add one more item
    to a running fan-out (a ticket created after it started), call add_fanout_item: it joins under
@@ -148,11 +148,14 @@ export function worktreePreamble(run: Pick<Run, "worktree" | "workspaceDir">): s
   const wt = run.worktree;
   if (!wt) return "";
   const subs = wt.linked.length > 0 ? ` Submodules linked there: ${wt.linked.join(", ")}.` : "";
+  const protectedPaths = wt.sourceRepo && wt.sourceRepo !== run.workspaceDir
+    ? `${wt.sourceRepo} or the caller workspace at ${run.workspaceDir}`
+    : run.workspaceDir;
   return `ISOLATED RUN. This run works ONLY in its own git worktree: ${wt.path} (branch ${wt.branch}, created from ${wt.base}).${subs}
-Your shell starts in ${run.workspaceDir}, the original workspace checkout: do not use it.
+Your shell starts in ${run.workspaceDir}${wt.sourceRepo ? `. The source Git checkout is ${wt.sourceRepo}.` : ", the original workspace checkout: do not use it."}
 - Run every command from the worktree: \`cd ${wt.path} && <command>\` in the same command, or \`git -C ${wt.path} ...\`; the shell resets to the workspace directory between commands, so a bare \`cd\` does not stick.
 - Use absolute paths under ${wt.path} for Read, Edit and Write. A relative path in your instructions means a path inside the worktree.
-- Never edit, create or delete files in ${run.workspaceDir}, and never commit there or switch its branch. Never run \`git checkout\`, \`git reset\` or \`git pull\` in it. The plugin checks that checkout when you finish and fails the step if it changed.
+- Never edit, create or delete files in ${protectedPaths}, and never commit there or switch its branch. Never run \`git checkout\`, \`git reset\` or \`git pull\` in it. The plugin checks ${wt.sourceRepo ? "the source Git checkout" : "that checkout"} when you finish and fails the step if it changed.
 - Never use \`git stash\`: the stash stack is shared with the original checkout and every other worktree, so you could take or bury someone else's changes. Set work aside with a temporary WIP commit on the run's branch instead.
 - ${GIT_STAGING_RULE} The plugin also fails a step whose branch deletes a submodule entry.
 - A submodule directory that is empty in the worktree is not initialised: run \`git -C ${wt.path} submodule update --init -- <path>\` for the ones you need.`;
@@ -237,12 +240,19 @@ function describeOutputs(step: Step): string {
 }
 
 /** System prompt for a step agent: role instructions plus the step protocol. */
+function roleInstructions(role: Role, run?: Pick<Run, "worktree" | "workspaceDir">): string {
+  const text = run ? withWorktree(role.instructions, run) : role.instructions;
+  if (!role.allowedSkills) return text;
+  const scope = role.allowedSkills.length ? "Use only these skills: " + role.allowedSkills.join(", ") + "." : "Do not use any skills.";
+  return `Playbook skill policy: ${scope} Ignore automatic skill triggers and do not open or follow other skill instructions, even if referenced below. This does not restrict tools or workflow dispatch.\n\n${text}`;
+}
+
 export function stepSystemPrompt(playbook: Playbook, step: Step, role: Role, run?: Pick<Run, "worktree" | "workspaceDir">): string {
   const managerless = playbook.managerMode === "none";
   const readonly = role.readonly
     ? `\n\nThis role is READONLY: do not edit, create or delete tracked files, do not commit and do not switch branches. The plugin checks the checkout when you finish and fails the step if anything changed. Build output in ignored files is fine.`
     : "";
-  const instructions = run ? withWorktree(role.instructions, run) : role.instructions;
+  const instructions = roleInstructions(role, run);
   const preamble = run ? worktreePreamble(run) : "";
   const staging = preamble ? "" : `\n\n${GIT_STAGING_RULE}`;
   const rules = agentRulesText(playbook);
@@ -269,7 +279,7 @@ woken again.`;
 /** System prompt for a gate's role decider: role instructions plus the decider protocol. */
 export function gateDeciderSystemPrompt(playbook: Playbook, gate: Gate, role: Role, choices: GateChoice[], run?: Pick<Run, "worktree" | "workspaceDir">): string {
   const preamble = run ? worktreePreamble(run) : "";
-  return `${preamble ? `${preamble}\n\n` : ""}${run ? withWorktree(role.instructions, run) : role.instructions}${agentRulesText(playbook) ? `\n\n${agentRulesText(playbook)}` : ""}
+  return `${preamble ? `${preamble}\n\n` : ""}${roleInstructions(role, run)}${agentRulesText(playbook) ? `\n\n${agentRulesText(playbook)}` : ""}
 
 This role is READONLY: do not edit, create or delete tracked files, do not commit and do not switch branches.
 
@@ -363,7 +373,8 @@ export function singletonKickoff(run: Run, ready: string[]): string {
 You are the Playbook Manager of run ${run.id}: a batch of stage "${run.batch?.stage ?? "?"}" of the singleton
 pipeline "${run.batch?.playbook ?? run.playbook.id}", in the pipeline's shared workspace. The run already exists: do not
 call start_playbook for it. To start another playbook (for example rework for a job you eject), call
-start_playbook with newWorkspace: true: it gets its own workspace and manager, and you do not manage it.
+start_playbook with newWorkspace: true and managerMode: "dedicated" for a separate manager. Otherwise you manage it by default.
+Use notify_origin for an informational update only. You still own the follow-up. Use forJob or record_followup to record it.
 If that call times out, the run was probably created anyway: list_runs before retrying (a retry with the same inputs returns the existing run, reused: true; pass a request_id to make it exact).
 
 This batch carries jobs, handed off by other runs. A hand-off gives the task away: the run that handed a job off is not

@@ -9,10 +9,10 @@ import { isActive, isPaused, isPipeline, type PlaybookSummary, type RunSummary, 
  */
 
 /** What a step, a block of steps or a run is doing, in the tones of the panel (blue running, amber waiting, teal dependency, violet paused, green done, red failed). */
-export type CollapseState = "failed" | "waiting" | "running" | "dependency" | "paused" | "done" | "pending";
+export type CollapseState = "failed" | "waiting" | "running" | "dependency" | "paused" | "done" | "canceled" | "pending";
 
 /** Worst first: what a collapsed block or playbook shows when its parts differ. A step waiting on a human is never outranked by one that runs. */
-const WORST: readonly CollapseState[] = ["failed", "waiting", "running", "dependency", "paused", "done", "pending"];
+const WORST: readonly CollapseState[] = ["failed", "waiting", "running", "dependency", "paused", "done", "canceled", "pending"];
 
 /** The worst of the states; `pending` when there are none. */
 export function worstState(states: Iterable<CollapseState>): CollapseState {
@@ -152,7 +152,7 @@ export function columnState(runs: readonly RunSummary[], column: Column): Collap
 
 /** The state of a whole run: what a person sees first. A completed run that is still wrapping up (an after-task) runs. */
 export function runState(run: RunSummary): CollapseState {
-  if (run.status === "failed" || run.status === "canceled") return "failed";
+  if (run.status === "failed" || run.status === "canceled") return run.status;
   if (run.status === "completed") return isActive(run) ? "running" : "done";
   if (isPaused(run)) return "paused";
   if (run.gates.some(waitsForHuman)) return "waiting";
@@ -175,6 +175,7 @@ export interface GroupSummary {
   running: number;
   paused: number;
   failed: number;
+  canceled: number;
   done: number;
   /** The worst state among the runs: the tone of the row. */
   worst: CollapseState;
@@ -192,7 +193,7 @@ export const ATTENTION_SHOWN = 3;
  * `expanded` is the set of the playbook's block ids the user unfolded: a block not in it names the current place.
  */
 export function summarizeGroup(runs: readonly RunSummary[], expanded: ReadonlySet<string> = new Set()): GroupSummary {
-  const summary: GroupSummary = { runs: 0, needsYou: 0, queued: 0, dependency: 0, running: 0, paused: 0, failed: 0, done: 0, worst: "pending", current: null, attention: [] };
+  const summary: GroupSummary = { runs: 0, needsYou: 0, queued: 0, dependency: 0, running: 0, paused: 0, failed: 0, canceled: 0, done: 0, worst: "pending", current: null, attention: [] };
   const states: CollapseState[] = [];
   let latest: RunSummary | null = null;
   for (const run of runs) {
@@ -201,12 +202,13 @@ export function summarizeGroup(runs: readonly RunSummary[], expanded: ReadonlySe
     const state = runState(run);
     states.push(state);
     if (state === "failed") summary.failed += 1;
+    else if (state === "canceled") summary.canceled += 1;
     else if (state === "done") summary.done += 1;
     else if (state === "paused") summary.paused += 1;
     else if (state === "dependency") summary.dependency += 1;
     else if (state === "waiting") (run.gates.some(waitsForHuman) ? (summary.needsYou += 1) : (summary.queued += 1));
     else summary.running += 1;
-    if (state !== "done" && state !== "failed" && (latest === null || run.updatedAt > latest.updatedAt)) latest = run;
+    if (state !== "done" && state !== "failed" && state !== "canceled" && (latest === null || run.updatedAt > latest.updatedAt)) latest = run;
     for (const step of mainSteps(run)) {
       const stepWait = stepState(run, step.id);
       if (stepWait !== "failed" && !(stepWait === "waiting" && run.gates.some((gate) => gate.stepId === step.id && waitsForHuman(gate)))) continue;
