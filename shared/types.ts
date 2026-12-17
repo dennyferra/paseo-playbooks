@@ -828,10 +828,24 @@ export const ScriptProgressSchema = z.object({
 });
 export type ScriptProgress = z.infer<typeof ScriptProgressSchema>;
 
+export const ReviewReceiptSchema = z.strictObject({
+  decision: z.string().regex(/^\S+$/),
+  revision: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  reviewer: z.string().regex(/^\S+$/),
+  attempt: z.number().int().positive(),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export const RejectionSchema = z.strictObject({
+  key: z.string().regex(/^[a-f0-9]{64}$/),
+  at: z.iso.datetime({ precision: 3 }),
+  reason: z.string(),
+});
+
 export const AttemptSchema = z.object({
-  // Refuse to silently strip review constraints this reader cannot enforce.
-  reviewReceipt: z.never().optional(),
-  rejection: z.never().optional(),
+  /** Bound at review start, consumed at implementation start. Neither is authority on its own. */
+  reviewReceipt: ReviewReceiptSchema.optional(),
+  /** Survives report replacement, goto, re-entry and restart with the original attempt. */
+  rejection: RejectionSchema.optional(),
   n: z.number().int().positive(),
   /** The step's loop counter when the attempt started. Older attempts have no recorded pass. */
   loop: z.number().int().nonnegative().optional(),
@@ -1407,7 +1421,7 @@ export const RunSchema = z.object({
   loopTotals: z.record(z.string(), z.number().int()).default({}),
   gates: z.array(GateSchema),
   /** A guarded cancellation committed before cleanup. Reconcile this even on inactive runs. */
-  cancellationCleanup: z.object({
+  cancellationCleanup: z.strictObject({
     cancelAgents: z.array(z.string()),
     archiveAgents: z.array(z.string()),
     /** History positions at cancellation. A later restart supersedes that child's stop. */

@@ -57,11 +57,6 @@ function scope(run: Run) {
   return { investigation: inv.id, review: review.id, check: check.id };
 }
 
-export function hasReviewGuard(run: Run): boolean {
-  return run.history?.some(e => e.type === "review_blocked") ||
-    Object.values(run.steps).some(s => s.attempts.some(a => "rejection" in a || "reviewReceipt" in a));
-}
-
 function checkHistory(run: Run) {
   requireProof(run.history[0]?.type === "run_started" && run.seq === run.history.length &&
     run.history.every((event, i) => event.seq === i + 1), "incomplete run history");
@@ -102,7 +97,6 @@ function verifyAttempts(run: Run, investigation: string, review: string, check: 
 /** Admission happens while holding the same per-run queue as every attempt reservation.
  * No pending dispatch is grandfathered. A previous loop may have proved non-adoption. */
 export function enablePlanningOnly(run: Run, actor: string, expectedSeq: number, expectedSha: string, reason: string, now: string) {
-  requireProof(!hasReviewGuard(run), "unsupported review evidence");
   requireProof(actor && actor === run.managerAgentId && !isManagerless(run), "only the current manager can restrict this run");
   requireProof(run.definition?.source === "origin" && run.definition.sha === expectedSha, "verify the pinned origin revision");
   requireProof(!run.planningOnly && !run.history.some(e => e.type === ENABLED), "already restricted");
@@ -135,7 +129,6 @@ export function enablePlanningOnly(run: Run, actor: string, expectedSeq: number,
 /** Check before repair/recovery and on writes. A missing policy with an activation
  * receipt is corruption, never a legacy unrestricted run. */
 export function validatePlanningOnly(run: Run) {
-  requireProof(!hasReviewGuard(run), "unsupported review evidence");
   const p = run.planningOnly;
   if (!p) {
     requireProof(!run.history?.some(e => e.type.startsWith("planning_only_")), "missing restriction");

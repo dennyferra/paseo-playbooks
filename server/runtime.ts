@@ -1201,14 +1201,33 @@ export class Runtime {
     }
   }
 
+  /** A replacement or resumed worker can run the original instructions again.
+   * Check the actual checkout after async setup, then the live decision before send. */
+  private async sendStepContinuation(runId: string, stepId: string, agentId: string, send: () => Promise<unknown>): Promise<void> {
+    const run = this.store.get(runId)!;
+    const receipt = engine.requireReview(run, stepId, nowIso(), true);
+    if (receipt) {
+      const checkout = await checkoutSnapshot(engine.workDir(run));
+      const latest = this.store.get(runId)!;
+      const access = engine.requireReview(latest, stepId, nowIso(), true);
+      if (checkout !== receipt.revision + "\n" || access?.fingerprint !== receipt.fingerprint
+        || engine.workDir(latest) !== engine.workDir(run) || !isActive(latest) || isPaused(latest)
+        || latest.steps[stepId]?.status !== "running" || engine.currentAttempt(latest, stepId)?.agentId !== agentId
+        || engine.currentAttempt(latest, stepId)?.n !== engine.currentAttempt(run, stepId)?.n) {
+        throw new UserError("Checkout or authorization changed before continuation. Repeat review.");
+      }
+    }
+    await send();
+  }
+
   private guardDispatch(runId: string, stepId: string, agentId: string, attemptNo: number) {
     const run = this.store.get(runId);
     if (!run) throw new UserError("Unknown run before dispatch");
     guardPlanning(run, stepId);
-    if (!run.planningOnly) return;
+    if (!run.planningOnly && !run.steps[stepId]?.attempts.at(-1)?.reviewReceipt) return;
     const state = run.steps[stepId];
     if (state?.status !== "running" || state.attempts.at(-1)?.agentId !== agentId || state.attempts.at(-1)?.n !== attemptNo) {
-      throw new UserError("Planning only: stale dispatch");
+      throw new UserError("Guarded step: stale dispatch");
     }
   }
 
@@ -1217,11 +1236,11 @@ export class Runtime {
   private async replaceAttemptAgent(runId: string, stepId: string, previous: Attempt, replacement: string, change: (run: Run) => void) {
     try {
       await this.store.mutate(runId, current => {
-        if (current.planningOnly) {
+        if (current.planningOnly || previous.reviewReceipt) {
           const state = current.steps[stepId];
           const live = state?.attempts.at(-1);
           if (!live || live.n !== previous.n || live.agentId !== previous.agentId || live.report ||
-            (state?.status !== "running" && state?.status !== "reported")) throw new UserError("Planning only: stale replacement");
+            (state?.status !== "running" && state?.status !== "reported")) throw new UserError("Guarded step: stale replacement");
         }
         change(current);
       });
@@ -1240,8 +1259,9 @@ export class Runtime {
       const attempt = run?.steps[stepId]?.attempts.at(-1);
       this.guardDispatch(runId, stepId, agentId, attemptNo);
       const message = resumeAfterRestart(stepId);
-      await this.api().agents.ref(agentId).send(run && attempt?.reportToken
-        ? withPreamble(`${message}\n\n${attempt.prompt}`, run) : message);
+      await this.sendStepContinuation(runId, stepId, agentId, () =>
+        this.api().agents.ref(agentId).send(run && attempt?.reportToken
+          ? withPreamble(`${message}\n\n${attempt.prompt}`, run) : message));
     } catch (error) {
       console.error(`[playbooks] could not resume step "${stepId}" of ${runId}:`, errorText(error));
       return false;
@@ -5813,6 +5833,7 @@ export class Runtime {
     if (run.steps[stepId]!.status !== "ready" || !isStepLive(run, stepId)) {
       throw new UserError(`step "${stepId}" is ${run.steps[stepId]!.status}, not ready (ready now: ${engine.readySteps(run).join(", ") || "none"})`);
     }
+    engine.requireReview(run, stepId, nowIso());
     // The plugin's own start and the manager's can meet: only one creates the agent.
     const startKey = `${runId}/${stepId}`;
     if (this.startingSteps.has(startKey)) throw new UserError(`step "${stepId}" is being started right now (the plugin starts ready agent steps by itself)`);
@@ -5871,13 +5892,18 @@ export class Runtime {
       await this.store.mutate(run.id, (current) => void (current.worktree = worktree));
       run = this.store.get(run.id)!;
     }
+    const reviewed = engine.requireReview(run, stepId, nowIso());
+    if (reviewed && await checkoutSnapshot(engine.workDir(run)) !== reviewed.revision + "\n") {
+      throw new UserError("Implementation checkout changed. Restore the authorized clean revision and repeat review.");
+    }
     const snapshot = role.readonly ? await checkoutSnapshot(engine.workDir(run)) : null;
     const guardUnarmed = role.readonly && snapshot === null;
     if (run.planningOnly && guardUnarmed) throw new UserError("Planning only: the read-only checkout guard is unavailable");
     const state = run.steps[stepId]!;
     const attemptNo = state.attempts.length + 1;
     const previous = state.attempts.at(-1);
-    const reentry = step.reuseAgentOnReentry && previous;
+    // A previous implementation conversation can carry instructions outside this decision.
+    const reentry = !reviewed && step.reuseAgentOnReentry && previous;
     const reentryContext = step.reuseAgentOnReentry ? await this.stepReentryContext(run, config) : undefined;
     const createAgent = async () => {
       guardPlanning(this.store.get(run.id)!, stepId);
@@ -5935,6 +5961,10 @@ export class Runtime {
           || current.steps[stepId]!.loop !== state.loop) {
           throw new UserError(`step "${stepId}" changed while its agent was starting`);
         }
+        const currentReview = engine.requireReview(current, stepId, nowIso());
+        if (reviewed?.fingerprint !== currentReview?.fingerprint) {
+          throw new UserError("Authorization changed while the worker was starting.");
+        }
         const begun = engine.startAttempt(current, stepId, {
           agentId: agent.id, brief, now: nowIso(), readonlySnapshot: snapshot, guardUnarmed,
           reportToken: reused ? randomBytes(16).toString("hex") : undefined,
@@ -5954,6 +5984,7 @@ export class Runtime {
       });
     } catch (error) {
       if (!reused) await this.archiveStepAgent(agent.id).catch(() => undefined);
+      if (reviewed) await this.store.mutate(run.id, current => engine.recheckReviews(current, nowIso()));
       throw error;
     }
     if (fallback) {
@@ -5970,6 +6001,34 @@ export class Runtime {
     const prompt = preamble ? `${preamble}\n\n${started.prompt}` : started.prompt;
     // Keep the full prompt on the attempt. A replacement or daemon recovery has no delta baseline.
     const send = async (target: typeof agent, continuation: string | null, identity: string | null) => {
+      if (reviewed) {
+        try {
+          // Workspace preparation and agent creation are asynchronous. Re-read both
+          // the checkout and live authorization immediately before handing off work.
+          const checkout = await checkoutSnapshot(engine.workDir(run));
+          const latest = this.store.get(run.id)!;
+          const access = engine.requireReview(latest, stepId, nowIso(), true);
+          const active = engine.currentAttempt(latest, stepId);
+          if (access?.fingerprint !== reviewed.fingerprint || checkout !== reviewed.revision + "\n"
+            || engine.workDir(latest) !== engine.workDir(run) || !isActive(latest) || isPaused(latest)
+            || active?.n !== attemptNo || active.agentId !== target.id || latest.steps[stepId]?.status !== "running") {
+            throw new UserError("Checkout or authorization changed before dispatch. Repeat review.");
+          }
+        } catch (error) {
+          await this.store.mutate(run.id, current => {
+            const state = current.steps[stepId]!;
+            const attempt = state.attempts.at(-1);
+            if (state.status !== "running" || attempt?.n !== attemptNo || attempt.agentId !== target.id) return;
+            attempt.turnEnd = "canceled";
+            attempt.endedAt = nowIso();
+            state.status = "pending";
+            state.summary = errorText(error);
+            engine.noteEvent(current, "review_blocked", stepId, state.summary, attempt.endedAt);
+          });
+          await this.archiveStepAgent(target.id).catch(() => undefined);
+          throw error;
+        }
+      }
       this.guardDispatch(run.id, stepId, target.id, attemptNo);
       await target.send(continuation ?? prompt);
       const current = this.store.get(run.id);
@@ -6588,7 +6647,7 @@ export class Runtime {
   }
 
   private async finishCancellation(runId: string): Promise<void> {
-    await this.store.mutate(runId, (run) => { delete run.cancellationCleanup; }, { requirePersistence: true });
+    await this.store.mutate(runId, (run) => { delete run.cancellationCleanup; }, { requirePersistence: true, finishCancellation: true });
   }
 
   /** `by` (e.g. "from the panel") tells the manager who canceled; null when the manager did it or is gone. */
@@ -6927,6 +6986,9 @@ export class Runtime {
     if (!state || !attempt) throw new UserError(`step "${stepId}" has no attempt to nudge`);
     if (isAgentlessAttempt(attempt.agentId)) throw new UserError(`step "${stepId}" is a ${isScriptAttempt(attempt.agentId) ? "script" : isFanoutAttempt(attempt.agentId) ? "fan-out" : "hand-off"} step: there is no agent to nudge`);
     if (!isStepLive(run, stepId)) throw new UserError(`step "${stepId}" can no longer change: run ${run.id} is ${run.status}`);
+    if (engine.requireReview(run, stepId, nowIso(), true)) {
+      throw new UserError("Unreviewed implementation instructions. Include them in a fresh plan review.");
+    }
     if (model) return this.moveStep(runId, stepId, message, await this.checkModel(model), attempt);
     if (state.status === "reported") {
       // The agent works again: its next turn end reports again (after a timeout, its report replaces the timeout failure).
@@ -6941,6 +7003,7 @@ export class Runtime {
       if (ask) throw new UserError(`step "${stepId}" asks (${ask.id}): answer it through its ask with resume, never with nudge_step`);
       throw new UserError(`step "${stepId}" is ${state.status}; only a running or reported step can be nudged`);
     }
+    engine.requireReview(this.store.get(runId)!, stepId, nowIso(), true);
     this.guardDispatch(runId, stepId, attempt.agentId, attempt.n);
     await this.api().agents.ref(attempt.agentId).send(message, { activeTurnBehavior: "steer" });
   }
@@ -6976,6 +7039,7 @@ export class Runtime {
     });
     const handover = `A previous agent of this attempt (agent ${oldAgent}, on ${attempt.target || "another model"}) stopped before reporting; you take over on ${config.provider}. Check what it already did (git log, git status, the PRs) before redoing work. Its conversation can be read with read_agent_conversation.`;
     const prompt = [attempt.prompt, handover, message.trim() ? `Message from the Playbook Manager:\n${message.trim()}` : ""].filter(Boolean).join("\n\n");
+    engine.requireReview(this.store.get(runId)!, stepId, nowIso(), true);
     this.guardDispatch(runId, stepId, agent.id, attempt.n);
     await agent.send(withPreamble(prompt, this.store.get(runId)!));
     this.armTimeout(this.store.get(runId)!, stepId);
@@ -7786,7 +7850,17 @@ export class Runtime {
       engine.failOverAttempt(current, stepId, { target: exhausted, agentId: agent.id, newTarget: config.provider ?? "", now: nowIso(), reason, resumed: options.resuming === true });
     });
     this.guardDispatch(runId, stepId, agent.id, attempt.n);
-    await agent.send(withPreamble(attempt.prompt, this.store.get(runId)!)).catch((error: unknown) => console.error(`[playbooks] could not brief ${agent.id}:`, errorText(error)));
+    try {
+      await this.sendStepContinuation(runId, stepId, agent.id, () =>
+        agent.send(withPreamble(attempt.prompt, this.store.get(runId)!)).catch((error: unknown) => console.error(`[playbooks] could not brief ${agent.id}:`, errorText(error))));
+    } catch (error) {
+      await this.archiveStepAgent(agent.id).catch(() => undefined);
+      if (!(error instanceof UserError || error instanceof engine.EngineError)) throw error;
+      await this.store.mutate(runId, current => engine.noteEvent(current, "review_blocked", stepId, errorText(error), nowIso()));
+      if (engine.currentAttempt(this.store.get(runId)!, stepId)?.agentId !== agent.id) return false;
+      await this.onStepTurnEnded(runId, agent.id, "lost");
+      return true;
+    }
     this.armTimeout(this.store.get(runId)!, stepId);
     await this.archiveStepAgent(agentId);
     if (options.resuming) {
@@ -7844,7 +7918,7 @@ export class Runtime {
     });
     try {
       this.guardDispatch(runId, stepId, agentId, attemptNo);
-      await this.api().agents.ref(agentId).send(reportReminder(stepId));
+      await this.sendStepContinuation(runId, stepId, agentId, () => this.api().agents.ref(agentId).send(reportReminder(stepId)));
     } catch (error) {
       console.error(`[playbooks] could not remind step "${stepId}" of ${runId} to report:`, errorText(error));
       return false;
@@ -8215,7 +8289,7 @@ export class Runtime {
     if (!marked) return;
     try {
       this.guardDispatch(runId, stepId, agentId, attempt.n);
-      await this.api().agents.ref(agentId).send(silenceReminder(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" });
+      await this.sendStepContinuation(runId, stepId, agentId, () => this.api().agents.ref(agentId).send(silenceReminder(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" }));
     } catch (error) {
       console.error(`[playbooks] could not remind silent step "${stepId}" of ${runId}:`, errorText(error));
       return;

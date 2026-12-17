@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { link, lstat, mkdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { hasReviewGuard } from "./planning-only";
+import { hasReviewGuard, validateReviewLedger } from "./review-authority";
 import type { Run } from "../shared/types";
 
 const digest = (body: string) => createHash("sha256").update(body).digest("hex");
@@ -106,7 +106,9 @@ export class RunSnapshots {
       await mkdir(lock);
       const next = path.join(lock, "next");
       try {
-        if (digest(await readGuarded(file)) !== version.hash) throw new Error("Stale guarded writer");
+        const prior = await readGuarded(file);
+        if (digest(prior) !== version.hash) throw new Error("Stale guarded writer");
+        validateReviewLedger(run, JSON.parse(prior));
         await writeFile(next, digest(body) + "\n" + body, { flag: "wx" });
         await rename(next, current(file));
       } finally {

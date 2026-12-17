@@ -1,7 +1,8 @@
 import { mkdir, readdir } from "node:fs/promises";
 import { RunSnapshots } from "./guarded-snapshot";
-import { hasReviewGuard, validatePlanningOnly } from "./planning-only";
-import { repairRun } from "./engine";
+import { validatePlanningOnly } from "./planning-only";
+import { repairRun, recheckReviews } from "./engine";
+import { bindReviewAuthority, hasReviewGuard, validateReviewLedger, type ReviewAuthority } from "./review-authority";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
 import { pluginDataDir } from "./data-dir";
@@ -17,6 +18,8 @@ import { jobsArea } from "./job-events";
 export const EVENT_AREAS: readonly Area[] = [jobsArea];
 
 export interface StoreOptions {
+  /** Supplied only by an authenticated host integration. Absent by default. */
+  reviewAuthority?: ReviewAuthority;
   /** `event_core` of the user config; tests may set `parity: "throw"` (or env `PLAYBOOKS_EVENT_PARITY=throw`). */
   eventCore?: Partial<Omit<EventCoreConfig, "parity">> & { parity?: EventCoreConfig["parity"] | "throw" };
   /** A stream above this many bytes is compacted at its next append. */
@@ -47,7 +50,9 @@ export class RunStore {
   private readonly settings: { log: boolean; parity: "warn" | "off" | "throw"; compactBytes: number };
   private readonly listeners: EventListener[] = [];
 
+  private readonly reviewAuthority?: ReviewAuthority;
   constructor(readonly dir: string, options: StoreOptions = {}) {
+    this.reviewAuthority = options.reviewAuthority;
     this.log = new EventLog(dir);
     const parity = options.eventCore?.parity ?? (process.env.PLAYBOOKS_EVENT_PARITY === "throw" ? "throw" : DEFAULT_EVENT_CORE.parity);
     this.settings = { log: options.eventCore?.log ?? DEFAULT_EVENT_CORE.log, parity, compactBytes: options.compactBytes ?? DEFAULT_COMPACT_BYTES };
@@ -78,11 +83,14 @@ export class RunStore {
       if (!name.endsWith(".json")) continue;
       try {
         const raw = await this.snapshots.read(path.join(this.dir, name));
-        if (hasReviewGuard(raw)) throw new Error("Unsupported review evidence. Use a compatible reader.");
+        validateReviewLedger(raw);
         const run = RunSchema.parse(upcastRunNames(raw));
         if (name !== run.id + ".json") throw new Error("Run identity does not match its file");
+        validateReviewLedger(run, raw);
         validatePlanningOnly(run);
         const added = repairRun(run);
+        bindReviewAuthority(run, this.reviewAuthority);
+        recheckReviews(run, new Date().toISOString());
         if (added.length) this.repaired.add(run.id);
         if (added.length > 0) console.warn(`[playbooks] ${run.id}: added the missing state of ${added.length} step(s): ${added.slice(0, 5).join(", ")}${added.length > 5 ? ", ..." : ""}`);
         this.runs.set(run.id, run);
@@ -119,22 +127,30 @@ export class RunStore {
   }
 
   /** Runs one mutation at a time per run, then persists. The callback's result is returned. */
-  mutate<T>(id: string, fn: (run: Run) => T | Promise<T>, options?: { requirePersistence: boolean }): Promise<T> {
+  mutate<T>(id: string, fn: (run: Run) => T | Promise<T>, options?: { requirePersistence: boolean; finishCancellation?: boolean }): Promise<T> {
     const previous = this.queues.get(id) ?? Promise.resolve();
     const next = previous.then(async () => {
       const run = this.runs.get(id);
       if (!run) throw new Error(`unknown run "${id}"`);
-      if (hasReviewGuard(run)) throw new Error("Unsupported review evidence");
+      validateReviewLedger(run);
+      validatePlanningOnly(run);
       const working = structuredClone(run);
       repairRun(working);
+      bindReviewAuthority(working, this.reviewAuthority);
       const result = await fn(working);
       if (working.id !== id) throw new Error("Cannot change run identity");
-      if (hasReviewGuard(working)) throw new Error("Unsupported review evidence");
+      RunSchema.shape.cancellationCleanup.parse(working.cancellationCleanup);
+      if (run.cancellationCleanup && !isDeepStrictEqual(run.cancellationCleanup, working.cancellationCleanup)
+          && !(options?.finishCancellation && !working.cancellationCleanup)) {
+        throw new Error("Cannot erase or replace pending cancellation cleanup");
+      }
       if (run.planningOnly || working.planningOnly) {
         if (this.closed || this.repaired.has(id)) throw new Error("Cannot verify planning-only persistence or original step state");
         if (run.planningOnly && !working.planningOnly) throw new Error("Cannot clear planning only");
-        validatePlanningOnly(working);
       }
+      validatePlanningOnly(working);
+      recheckReviews(working, new Date().toISOString());
+      validateReviewLedger(working, run);
       accrueWaits(working, new Date().toISOString());
       const events = takeEvents(working);
       // A mutation that changed nothing (a tick with nothing to do) writes nothing: same file, same snapshot.
@@ -161,6 +177,10 @@ export class RunStore {
   async create(run: Run): Promise<void> {
     if (this.runs.has(run.id)) throw new Error(`run "${run.id}" already exists`);
     validatePlanningOnly(run);
+    RunSchema.shape.cancellationCleanup.parse(run.cancellationCleanup);
+    bindReviewAuthority(run, this.reviewAuthority);
+    recheckReviews(run, new Date().toISOString());
+    validateReviewLedger(run);
     await this.write(run, true);
     this.runs.set(run.id, run);
   }
@@ -231,6 +251,7 @@ export class RunStore {
   }
 
   private async write(run: Run, create = false): Promise<void> {
+    if (this.closed && (hasReviewGuard(run) || run.cancellationCleanup)) throw new Error("Cannot persist guards on a closed store");
     if (this.closed && run.planningOnly) throw new Error("Cannot persist planning only on a closed store");
     if (this.closed) return;
     const file = path.join(this.dir, `${run.id}.json`);

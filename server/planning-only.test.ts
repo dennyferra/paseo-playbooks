@@ -710,6 +710,45 @@ describe("guarded snapshots", () => {
     }
   });
 
+  it("retains a real rejection through planning, cancellation cleanup and compatible recovery", async () => {
+    const run = await fixture();
+    const inputs = engine.stepDef(run, review).inputs;
+    inputs.verification_map = structuredClone(inputs.plan!);
+    finish(run, inv, "fix_needed", plan);
+    finish(run, check, "review", { adopted: "false", pr_urls: "none" });
+    finish(run, review, "revise");
+    const rejection = structuredClone(run.steps[review]!.attempts[0]!.rejection);
+    expect(rejection?.reason).toBe("revise");
+    engine.releaseDelayed(run, later);
+    restrict(run);
+    finish(run, inv, "fix_needed", plan);
+    finish(run, review, "approved");
+    held(run);
+    const { store } = await setup(run);
+    const cleanup = { cancelAgents: ["worker"], archiveAgents: ["prior"], childSeq: { child: 3 } };
+    await store.mutate(run.id, live => {
+      engine.cancelRun(live, "stop", now, { expectedSeq: live.seq, actor: "owner" });
+      live.cancellationCleanup = cleanup;
+    });
+    await store.close();
+    for (let pass = 0; pass < 2; pass++) {
+      const current = new RunStore(store.dir);
+      await current.init();
+      const saved = current.get(run.id)!;
+      validatePlanningOnly(saved);
+      expect(saved.planningOnly).toEqual(run.planningOnly);
+      expect(saved.steps[review]!.attempts[0]!.rejection).toEqual(rejection);
+      expect(saved.cancellationCleanup).toEqual(cleanup);
+      expect(engine.readySteps(saved)).toEqual([]);
+      expect(() => engine.restartRun(saved, inv, { by: "owner", comment: null, now })).toThrow(/cleanup/);
+      await expect(current.mutate(run.id, r => { delete r.cancellationCleanup; })).rejects.toThrow(/cleanup/);
+      await expect(current.mutate(run.id, r => { delete r.planningOnly; })).rejects.toThrow(/planning only/);
+      await expect(current.mutate(run.id, r => { delete r.steps[review]!.attempts[0]!.rejection; })).rejects.toThrow(/review evidence/);
+      await current.mutate(run.id, r => r.inbox.push("notice"));
+      await current.close();
+    }
+  });
+
   it("keeps suppression and cleanup with the restriction through reload, unrelated writes and restart", async () => {
     const run = await fixture();
     restrict(run);
@@ -742,6 +781,8 @@ describe("guarded snapshots", () => {
         const late = () => runtime.startStep("owner", run.id, "retro.report", "delayed");
         await next.mutate(run.id, live => {
           delete live.cancellationCleanup;
+        }, { requirePersistence: true, finishCancellation: true });
+        await next.mutate(run.id, live => {
           engine.restartRun(live, inv, { by: "owner", comment: null, now: later });
         });
         await expect(late()).rejects.toThrow(/Planning only/);
