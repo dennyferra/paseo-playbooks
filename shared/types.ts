@@ -375,6 +375,8 @@ export const StepSchema = z.object({
   script: z.string().optional(),
   /** Hand-off steps: the singleton playbook the step hands a job to. */
   handoff: z.string().optional(),
+  /** Detached admission acknowledges only the queued job, never its future result. */
+  handoffReceipt: z.boolean().optional(),
   /** Runs the step only when every condition holds; otherwise it is skipped. Unset = always. */
   when: z.array(WhenSchema).optional(),
   /**
@@ -397,6 +399,8 @@ export const StepSchema = z.object({
       workspaceName: z.string().optional(),
       /** At most this many child runs active at once. */
       maxActive: z.number().int().positive(),
+      /** Limit all outstanding work, including pending children, from a declared input. */
+      admission: z.object({ limitInput: z.string(), keysInput: z.string().optional(), manual: z.boolean() }).optional(),
       /** Cancel the still-active child runs when the parent run is canceled or fails, or the step is reset. */
       cancelChildren: z.boolean(),
       /** Create background workspaces for items and refill runs. */
@@ -410,6 +414,8 @@ export const StepSchema = z.object({
           inputs: z.record(z.string(), z.string()),
           /** The pass playbook's output holding the list of items. */
           itemsOutput: z.string(),
+          /** Check an empty starting list with a first pass. */
+          initial: z.boolean().optional(),
           /** Which child endings trigger a pass: `completed` (successes only) or `ended` (also failed and canceled). */
           after: z.enum(["completed", "ended"]),
           /** At most this many passes. */
@@ -633,6 +639,8 @@ export const PlaybookSchema = z.object({
     .default({}),
   /** `manager.mode`: `none` = no manager agent, the plugin drives the run. Unset on runs from before it (= always_on). */
   startAfter: StartAfterSchema.optional(),
+  /** Project-scoped claim shared by new-workspace launchers. */
+  startClaim: z.object({ group: z.string(), input: z.string() }).optional(),
   managerMode: ManagerModeSchema.default("always_on"),
   /** How long an exhausted `provider/model` is skipped before it is tried again (`providers.exhausted_for`), in ms. */
   exhaustedForMs: z.number().default(DEFAULT_EXHAUSTED_FOR_MS),
@@ -834,7 +842,24 @@ export const ScriptProgressSchema = z.object({
 });
 export type ScriptProgress = z.infer<typeof ScriptProgressSchema>;
 
+export const ReviewReceiptSchema = z.strictObject({
+  decision: z.string().regex(/^\S+$/),
+  revision: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  reviewer: z.string().regex(/^\S+$/),
+  attempt: z.number().int().positive(),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export const RejectionSchema = z.strictObject({
+  key: z.string().regex(/^[a-f0-9]{64}$/),
+  at: z.iso.datetime({ precision: 3 }),
+  reason: z.string(),
+});
+
 export const AttemptSchema = z.object({
+  /** Bound at review start, consumed at implementation start. Neither is authority on its own. */
+  reviewReceipt: ReviewReceiptSchema.optional(),
+  /** Survives report replacement, goto, re-entry and restart with the original attempt. */
+  rejection: RejectionSchema.optional(),
   n: z.number().int().positive(),
   /** The step's loop counter when the attempt started. Older attempts have no recorded pass. */
   loop: z.number().int().nonnegative().optional(),
@@ -1001,6 +1026,10 @@ export const FanoutStateSchema = z.object({
   loop: z.number().int().min(0).default(0),
   startedAt: z.string().default(""),
   children: z.array(FanoutChildSchema),
+  /** Resolved once for this attempt. Older fan-outs only cap active children. */
+  admissionLimit: z.number().int().positive().max(50).optional(),
+  /** Fixed scope for a bounded batch. No more passes when every key has a child. */
+  admissionKeys: z.array(z.string()).optional(),
   /** Work pool steps: the refill passes' state. Null for a batch. */
   pool: PoolStateSchema.nullable().default(null),
 });
@@ -1308,7 +1337,23 @@ export const DismissedFindingSchema = z.object({
 });
 export type DismissedFinding = z.infer<typeof DismissedFindingSchema>;
 
+/** One-way authority reduction on an existing, pinned run. Never a playbook default. */
+export const PlanningOnlySchema = z.strictObject({
+  runId: z.string().min(1),
+  actor: z.string().min(1),
+  at: z.string().datetime(),
+  reason: z.string().trim().min(1).max(500),
+  sha: z.string().regex(/^[0-9a-f]{40}$/),
+  binding: z.string().regex(/^[0-9a-f]{64}$/),
+  investigation: z.string().min(1),
+  review: z.string().min(1),
+  seq: z.number().int().positive(),
+  held: z.string().min(1).nullable(),
+});
+export type PlanningOnly = z.infer<typeof PlanningOnlySchema>;
+
 export const RunSchema = z.object({
+  planningOnly: PlanningOnlySchema.optional(),
   version: z.literal(1),
   id: z.string(),
   playbook: PlaybookSchema,
@@ -1387,12 +1432,21 @@ export const RunSchema = z.object({
   /** The warden's findings for this run (empty unless `warden.enabled`). */
   warden: WardenStateSchema.default({ findings: {} }),
   steps: z.record(z.string(), RunStepSchema),
+  /** Explicit exits of expanded playbooks in the current pass. */
+  blockOutcomes: z.record(z.string(), z.string()).optional(),
   /** Times each goto edge fired, keyed "source->target", and extra loops granted at a loop-limit gate. */
   loops: z.record(z.string(), z.number().int()),
   loopAllowance: z.record(z.string(), z.number().int()),
   /** Cumulative times each goto edge fired; `loops` is reset when an outer goto re-enters the block holding the edge. */
   loopTotals: z.record(z.string(), z.number().int()).default({}),
   gates: z.array(GateSchema),
+  /** A guarded cancellation committed before cleanup. Reconcile this even on inactive runs. */
+  cancellationCleanup: z.strictObject({
+    cancelAgents: z.array(z.string()),
+    archiveAgents: z.array(z.string()),
+    /** History positions at cancellation. A later restart supersedes that child's stop. */
+    childSeq: z.record(z.string(), z.number().int()),
+  }).optional(),
   /** State of each after-task, by id. Runs created before after-tasks have none. */
   after: z.record(z.string(), RunAfterTaskSchema).default({}),
   inbox: z.array(z.string()),
@@ -1735,9 +1789,11 @@ export function isPaused(run: { status: RunStatus; after: Record<string, { statu
  * restart unarchives it.
  */
 export function restartBlocker(run: Run, stepId: string): string | null {
+  if (run.planningOnly && stepId !== run.planningOnly.investigation) return "Planning only. Restart from the investigation to prepare a new plan.";
   const step = run.playbook.steps.find((candidate) => candidate.id === stepId);
   if (!step) return `unknown step "${stepId}"`;
   if (!isTerminal(run.status)) return `run ${run.id} is ${run.status}; only a finished run can be restarted`;
+  if (run.cancellationCleanup) return `run ${run.id} is finishing cancellation cleanup`;
   if (startedAfterTasks(run).length > 0) return `run ${run.id} is wrapping up (after-tasks running); wait or cancel them first`;
   if (step.afterTask) return `"${stepId}" belongs to the after-task "${step.afterTask}"; restart from a step of the main graph`;
   const missing = step.needs.filter((need) => !isStepDone(run.steps[need]?.status ?? "pending"));

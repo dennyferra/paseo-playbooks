@@ -32,6 +32,16 @@ The launch option `managerMode` overrides `manager.mode` in YAML, then `manager.
 manager: { mode: dedicated }
 ```
 
+### Restricting a pinned run to planning
+
+With explicit authorization, the current manager can call `restrict_to_planning` once. Read `get_run` first. Supply the exact `runId`, `expectedSeq` from `seq`, `expectedSha` from `definition.sha`, a nonempty `reason` and `confirmPlanningOnly: true`. If the run changed, inspect it again. The tool leaves pending gates untouched.
+
+This supports a single PR investigation, standalone or nested, with a pinned origin definition, read-only investigator and advisor, an adoption check and a conditional plan review. Activate while the investigation is ready, reported or waiting for input. The manager must verify preflight and prior non-adoption evidence. Running work or ambiguous history blocks activation.
+
+Only investigation and review can run. Check `planningOnly.held` in `get_run` for the stopping reason. An existing PR stops before the adoption script. Approval, rejection and other final outcomes stop without delivery or after-tasks. A review can still request revision. The restriction persists across restarts. There is no resume or approval that grants execution. Obtain separate authorization outside this run for delivery.
+
+Guarded snapshots require a compatible reader. Keep one dispatcher and back up the complete data directory. After a guarded write, restore with a verified compatible build against the latest state. See [guarded snapshot recovery](docs/adrs/2026-12-17-guarded-snapshots.md) before upgrading or recovering. Unsupported review evidence is preserved and excluded from scheduling.
+
 ## Managing runs from another conversation
 
 Use the same local `projectId` for `list_playbooks`, `validate_playbooks` and `start_playbook`. They read the target's verified origin default branch. The caller stays in its own conversation. Omit workspace and checkout arguments when specifying a project. A project coordinator can only target its own project.
@@ -53,6 +63,49 @@ Use `list_runs` with `managedByMe: true` or `orphaned: true` to find work. For a
 Adoption preserves paused state, pending gates, steps and outputs. Read `get_run` for the current batches, approvals and pending follow-ups. Gate requests, failures, escalations and outstanding follow-ups carry run and job IDs. Enqueueing alone does not wake the owner.
 
 Jobs expose `fromRunId`, `fromStepId`, `fromPlaybook` and `fromManagerAgentId`. For older jobs the plugin uses the source record when available. The pipeline or responsible batch manager may call `notify_origin({jobId, message})`. The result reports `delivered`, `archived` or `unavailable`. The release manager remains responsible for recording follow-up via `forJob` or `record_followup`.
+
+### Monitor a batch
+
+Call `get_run` with `{"runId":"run_abcdef","view":"batch","watch":true}` as soon as the launch returns a run ID.
+A pending launch returns its status and subscription ID with an empty page. Reconcile on `launch.changed`
+or `batch.changed` and check for a subscription ID before relying on notifications.
+One reusable idle subscription covers current and future descendants, including pipeline batches.
+Read pending gates, child states, job receipts and follow-ups. For more than 40 items pass `nextOffset` as
+`offset` until it is null. Use `list_events` with `treeRunId` and `since` set to the first page’s `lastSeq` to
+inspect changes. Refresh the snapshot after notifications or gaps. Use `unsubscribe_events` with the returned
+subscription ID when done. A detached job belongs to its destination pipeline, which has its own watch.
+
+### Route results and track delivery
+
+Use `when: { steps.merge.outcome: head_changed }` to route a nested playbook’s result. Pass the same result
+as an input with `"{{ steps.merge.outcome }}"`. A retry clears the previous result.
+For a detached submission, `handoff: { name: release_trains, receipt: true }` returns `queued` with a
+`job_id` and `pipeline_id`. Only the destination job can confirm delivery.
+
+### Cancel a run without its automatic retrospective
+
+In the run menu choose **Cancel run…** and then **Cancel and skip automatic retro**.
+The extra action is available when the saved definition has one pending automatic
+`retro` task backed by the `retro` playbook with `auto.on_canceled: true`.
+
+For agents, first check that the current `cancel_run` schema supports
+`skipAutomaticRetro` and read `seq` with `get_run`. For example, if it returns 42,
+send the following arguments to `cancel_run`.
+
+```json
+{"runId":"run_abcdef","reason":"Stopped before work began","skipAutomaticRetro":true,"expectedSeq":42}
+```
+
+Check for `skippedAutomaticRetro: true`. Older tools can ignore unknown fields.
+Never send this request to an older daemon. On refusal or uncertain delivery,
+read the run again. Ordinary cancellation on an ended run can stop its other
+tasks. Omission or false keeps normal behavior regardless of the reason.
+
+This works with pinned runs without refreshing them. Other tasks keep their
+triggers. A restart restores normal retrospective behavior. The run records
+the skip in the task detail and history. If `get_run` shows
+`cancellationCleanupPending`, check the plugin logs and allow recovery to finish
+before restarting the run or rolling back the plugin.
 
 ## Example
 
@@ -89,6 +142,12 @@ steps:
 More: [the PR workflow](examples/.paseo/plugins/playbooks/pr.yaml),
 [the release workflow](examples/.paseo/plugins/playbooks/release.yaml) and
 [all example playbooks](examples/.paseo/plugins/playbooks/).
+
+## Bounded batches
+
+To cap queued and running work together, add `fanout.admission: { limit_input: slots, keys_input: candidates, manual: false }`. The step inputs supply a positive integer up to `max_active` and an optional fixed list of allowed keys. Only the initial list and the refill playbook can admit work with manual additions disabled. Use `pool.refill.initial: true` to check an empty starting list. See the [queue example](examples/.paseo/plugins/playbooks/queue.yaml).
+
+For playbooks with `start.after`, `start.claim: { group: delivery, input: ticket }` reserves one required string key across cooperating entry points in a project. A bounded fan-out can launch that child when its key matches and its single installed check returns ready. Waiting or failed checks leave a visible `not_started` item. Standalone launches keep their deferred checks.
 
 ## Core concepts
 
