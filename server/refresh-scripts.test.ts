@@ -211,6 +211,10 @@ describe("refresh_scripts", () => {
     await reopened.init();
     expect(reopened.get(run.id)!.scripts).toMatchObject({ dir });
 
+    // Pause first: the step's script polls every second with the worktree as its cwd, so deleting the
+    // worktree under it would make the script fail and fail the run before the cancel below.
+    await ctx.runtime.pauseRun(run.id);
+
     // A recreated worktree keeps the refreshed copy.
     await rm(run.worktree!.path, { recursive: true, force: true });
     await git(ctx.dir, "worktree", "prune");
